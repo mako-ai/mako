@@ -32,6 +32,7 @@ import { signInstallState } from "../integrations/github/install-state";
 import { getGitHubAppSlug } from "../integrations/github/config";
 import { listBranches as listGithubBranches } from "../integrations/github/github-api";
 import { isValidRepoSegment } from "../services/workspace-repos.service";
+import { RepoRequiredError } from "../apps/config";
 import {
   DEFAULT_BRANCH,
   repoDirFor,
@@ -83,12 +84,22 @@ function actingUserId(c: AuthenticatedContext): string {
   return c.get("user")?.id ?? "api-key";
 }
 
-function handleError(c: AuthenticatedContext, error: unknown) {
+export function handleWorkspaceRepoError(
+  c: AuthenticatedContext,
+  error: unknown,
+) {
   if (error instanceof WorktreeConflictError) {
     return fail(c, 409, error.message);
   }
+  if (error instanceof RepoRequiredError) {
+    return fail(c, error.status as 412, error.message, { code: error.code });
+  }
   logger.error("Workspace repo route error", { error });
   return failFromThrown(c, error, "Internal error");
+}
+
+function handleError(c: AuthenticatedContext, error: unknown) {
+  return handleWorkspaceRepoError(c, error);
 }
 
 const SafeRepoPath = z
