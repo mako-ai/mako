@@ -1,10 +1,4 @@
-/** Workflow recorded writes, model catalog snapshots and the box policy. The cutover fence selects the authoritative store. */
-import { createControlPlaneRepo } from "../control-plane-fence";
-import {
-  MongoAppsBoxPolicyRepository,
-  MongoModelCatalogSnapshotsRepository,
-  MongoWorkflowRecordedWritesRepository,
-} from "./mongo.repo";
+/** Postgres-only workflow recorded writes, model catalog snapshots and box policy. */
 import {
   PgAppsBoxPolicyRepository,
   PgModelCatalogSnapshotsRepository,
@@ -29,25 +23,10 @@ export {
 } from "./pg.repo";
 
 export const workflowRecordedWritesRepo: WorkflowRecordedWritesRepository =
-  createControlPlaneRepo<WorkflowRecordedWritesRepository>(
-    "workflow_recorded_writes",
-    new PgWorkflowRecordedWritesRepository(),
-    new MongoWorkflowRecordedWritesRepository(),
-    ["countWrites", "listWrites"],
-  );
+  new PgWorkflowRecordedWritesRepository();
 
 export const modelCatalogSnapshotsRepo: ModelCatalogSnapshotsRepository =
-  createControlPlaneRepo<ModelCatalogSnapshotsRepository>(
-    "model_catalog_snapshots",
-    new PgModelCatalogSnapshotsRepository(),
-    new MongoModelCatalogSnapshotsRepository(),
-    ["findSnapshot", "findSnapshots"],
-  );
+  new PgModelCatalogSnapshotsRepository();
 
 export const appsBoxPolicyRepo: AppsBoxPolicyRepository =
-  createControlPlaneRepo<AppsBoxPolicyRepository>(
-    "apps_box_policy",
-    new PgAppsBoxPolicyRepository(),
-    new MongoAppsBoxPolicyRepository(),
-    ["readSince"],
-  );
+  new PgAppsBoxPolicyRepository();

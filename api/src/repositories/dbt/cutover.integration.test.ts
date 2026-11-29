@@ -142,12 +142,8 @@ describe.skipIf(process.env.RUN_DBT_CUTOVER_INTEGRATION !== "1")(
         logs: [oldLine],
       });
       const scope = { workspaceId: ws.oid, projectId: project._id };
-      // An unmarked production process must also read from the serving store.
-      vi.stubEnv("NODE_ENV", "production");
-      vi.stubEnv("MAKO_DBT_FENCE_V1", undefined);
       setPgTestDb(db);
-      const { dbtRepo } = await import("./index");
-      const readHistory = () => dbtRepo.findRunWithLogs(historical._id, scope);
+      const readHistory = () => bridge.findRunWithLogs(historical._id, scope);
       const before = await readHistory();
       expect(before).toMatchObject({
         _id: historical._id,

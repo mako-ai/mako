@@ -63,6 +63,7 @@ export default defineConfig({
       "src/routes/workflows-run-starter.test.ts",
       // Platform Postgres (Neon): bijective ID codec, TTL reaper, schema & repo contracts.
       "src/database/pg/**/*.test.ts",
+      "src/database/retired-mongo-autocreate.test.ts",
       "src/repositories/**/*.test.ts",
       // The shared PGlite harness every migrated suite uses.
       "src/test-support/pg-test.test.ts",

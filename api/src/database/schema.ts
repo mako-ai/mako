@@ -597,6 +597,56 @@ export const ModelCatalogSnapshot =
   );
 
 /**
+ * Active MongoDB collections (ingestion engine, CDC, webhooks, flows, runtime
+ * locks/migrations). Every other Mongoose model has migrated to Neon Postgres
+ * or Redis and must not auto-create empty collections or indexes on boot.
+ */
+export const ACTIVE_MONGO_COLLECTIONS: ReadonlySet<string> = new Set([
+  "flows",
+  "flow_executions",
+  "flow_execution_locks",
+  "flow_data_diffs",
+  "webhookevents",
+  "migrations",
+  "worker_locks",
+  "v1_artifact_purge_backlog",
+  "migration_writer_fences",
+]);
+
+export const ACTIVE_MONGO_PREFIXES: readonly string[] = [
+  "cdc_",
+  "backfill_tmp_",
+  "poll_tmp_",
+  "connector_box",
+];
+
+export function isActiveMongoCollection(collectionName: string): boolean {
+  return (
+    ACTIVE_MONGO_COLLECTIONS.has(collectionName) ||
+    ACTIVE_MONGO_PREFIXES.some(prefix => collectionName.startsWith(prefix))
+  );
+}
+
+/**
+ * Disable Mongoose `autoCreate` and `autoIndex` on every registered model whose
+ * collection has been retired to Postgres or Redis so Cloud Run cold starts
+ * never recreate empty 0-document MongoDB shells or redundant indexes.
+ */
+export function disableRetiredMongoAutoCreate(): string[] {
+  const disabled: string[] = [];
+  for (const model of Object.values(mongoose.models)) {
+    const collectionName = model.collection.collectionName;
+    if (isActiveMongoCollection(collectionName)) {
+      continue;
+    }
+    model.schema.set("autoCreate", false);
+    model.schema.set("autoIndex", false);
+    disabled.push(collectionName);
+  }
+  return disabled;
+}
+
+/**
  * Database connection helper
  */
 export async function connectDatabase(): Promise<void> {
@@ -606,6 +656,7 @@ export async function connectDatabase(): Promise<void> {
   }
 
   registerMongooseConnectionListeners();
+  disableRetiredMongoAutoCreate();
 
   if (mongoose.connection.readyState === 1) {
     mongooseLogger.info("MongoDB already connected", {
