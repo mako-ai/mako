@@ -1,5 +1,5 @@
 /**
- * Writes an agent's run recorded (recorded-writes.ts), in in-memory Mongo:
+ * Writes an agent's run recorded (recorded-writes.ts), in PGlite:
  * the per-run cap holds under parallel writes; a run's answer
  * (`withRecordedWrites`, what workflows_status adds) carries the count, one
  * bounded page and where the next starts, and a line in each step's logs;
@@ -9,14 +9,19 @@
  * Run with: pnpm --filter api exec tsx src/workflows/recorded-writes.db.test.ts
  */
 import assert from "node:assert/strict";
-import { MongoMemoryServer } from "mongodb-memory-server";
-import mongoose, { Types } from "mongoose";
+import { eq, sql } from "drizzle-orm";
+import { Types } from "mongoose";
 
+import { generateUuidv7, newDualId } from "../database/pg/id-codec";
+import {
+  users,
+  workflowRecordedWrites,
+  workspaces,
+} from "../database/pg/schema";
+import { setupPgTestDb } from "../test-support/pg-test";
 import {
   MAX_RECORDED_PER_RUN,
   RECORDED_PAGE_SIZE,
-  WorkflowRecordedRun,
-  WorkflowRecordedWrite,
   keepRecordedWrite,
   recordedWritesOf,
   withRecordedWrites,
@@ -34,17 +39,21 @@ const post = (text: string) => ({
 });
 
 async function main() {
-  // Legacy Mongo suite: the repo proxy falls back to Mongo only without
-  // Postgres. The Postgres path is covered by
-  // repositories/control-plane-app/control-plane-app.repo.contract.test.ts.
-  delete process.env.POSTGRES_URL;
-  process.env.MAKO_TEST_MONGO_FALLBACK = "1";
-  const mongo = await MongoMemoryServer.create();
-  await mongoose.connect(mongo.getUri());
-  await WorkflowRecordedWrite.init();
-  await WorkflowRecordedRun.init();
+  const pg = await setupPgTestDb();
   try {
-    const ws = String(new Types.ObjectId());
+    const userId = generateUuidv7();
+    const wsId = newDualId();
+    const ws2Id = newDualId();
+    await pg.db.insert(users).values({
+      id: userId,
+      email: "recorded-writes-test@example.com",
+    });
+    await pg.db.insert(workspaces).values([
+      { id: wsId.uuid, name: "ws1", slug: "ws1", createdBy: userId },
+      { id: ws2Id.uuid, name: "ws2", slug: "ws2", createdBy: userId },
+    ]);
+    const ws = wsId.oid;
+    const ws2 = ws2Id.oid;
 
     // A run that recorded nothing is answered as it is.
     const plain = { status: "COMPLETED", steps: [{ step: "send", logs: [] }] };
@@ -66,15 +75,12 @@ async function main() {
       MAX_RECORDED_PER_RUN,
     );
     assert.equal(outcomes.filter(o => o === "full").length, 15);
-    assert.equal(
-      await WorkflowRecordedWrite.countDocuments({ runId: RUN }),
-      MAX_RECORDED_PER_RUN,
-    );
-    const seqs = (
-      await WorkflowRecordedWrite.find({ runId: RUN }).select("seq").lean()
-    )
-      .map(row => row.seq)
-      .sort((a, b) => a - b);
+    const rows = await pg.db
+      .select({ seq: workflowRecordedWrites.seq })
+      .from(workflowRecordedWrites)
+      .where(eq(workflowRecordedWrites.runId, RUN));
+    assert.equal(rows.length, MAX_RECORDED_PER_RUN);
+    const seqs = rows.map(row => row.seq).sort((a, b) => a - b);
     assert.deepEqual(
       seqs,
       Array.from({ length: MAX_RECORDED_PER_RUN }, (_, i) => i),
@@ -97,11 +103,15 @@ async function main() {
     });
     assert.equal(last.writes.length, 5);
     assert.equal(last.next, undefined);
+
     // A page stops near its character budget; `full` bodies stay whole.
-    await WorkflowRecordedWrite.updateMany(
-      { runId: RUN },
-      { $set: { "request.body": { text: "y".repeat(30_000) } } },
-    );
+    const bigBody = JSON.stringify({ text: "y".repeat(30_000) });
+    await pg.db
+      .update(workflowRecordedWrites)
+      .set({
+        request: sql`jsonb_set(${workflowRecordedWrites.request}, '{body}', ${bigBody}::jsonb)`,
+      })
+      .where(eq(workflowRecordedWrites.runId, RUN));
     const big = await recordedWritesOf(ws, RUN, { full: true });
     assert.ok(big.writes.length >= 1 && big.writes.length < 5);
     assert.deepEqual(big.writes[0].body, { text: "y".repeat(30_000) });
@@ -112,7 +122,6 @@ async function main() {
 
     // Each step's logs say how many of its writes were recorded, when the
     // page holds them all.
-    const ws2 = String(new Types.ObjectId());
     for (const step of ["send", "send", "notify"]) {
       await keepRecordedWrite(ws2, { runId: RUN, step }, slack, post(step));
     }
@@ -153,8 +162,7 @@ async function main() {
 
     console.info("recorded writes tests passed");
   } finally {
-    await mongoose.disconnect();
-    await mongo.stop();
+    await pg.close();
   }
 }
 

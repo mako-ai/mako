@@ -19,6 +19,8 @@ import {
   MongoWorkflowRecordedWritesRepository,
   PgAppsBoxPolicyRepository,
   PgWorkflowRecordedWritesRepository,
+  type AppsBoxPolicyRepository,
+  type WorkflowRecordedWritesRepository,
   appsBoxPolicyRepo as exportedAppsBoxPolicyRepo,
   modelCatalogSnapshotsRepo as exportedModelCatalogSnapshotsRepo,
   workflowRecordedWritesRepo as exportedWorkflowRecordedWritesRepo,
@@ -28,14 +30,15 @@ import {
   notificationsRepo as exportedNotificationsRepo,
 } from "./notifications";
 
-const workflowRecordedWritesRepo = createControlPlaneRepo(
-  "workflow_recorded_writes",
-  new PgWorkflowRecordedWritesRepository(),
-  new MongoWorkflowRecordedWritesRepository(),
-  ["countWrites", "listWrites"],
-);
+const workflowRecordedWritesRepo =
+  createControlPlaneRepo<WorkflowRecordedWritesRepository>(
+    "workflow_recorded_writes",
+    new PgWorkflowRecordedWritesRepository(),
+    new MongoWorkflowRecordedWritesRepository(),
+    ["countWrites", "listWrites"],
+  );
 
-const appsBoxPolicyRepo = createControlPlaneRepo(
+const appsBoxPolicyRepo = createControlPlaneRepo<AppsBoxPolicyRepository>(
   "apps_box_policy",
   new PgAppsBoxPolicyRepository(),
   new MongoAppsBoxPolicyRepository(),
