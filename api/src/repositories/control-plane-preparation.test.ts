@@ -10,11 +10,46 @@ import {
   workflowRecordedWrites,
 } from "../database/pg/schema";
 import { setupPgTestDb } from "../test-support/pg-test";
-import { activateControlPlane } from "./control-plane-fence";
 import {
-  appsBoxPolicyRepo,
-  workflowRecordedWritesRepo,
+  activateControlPlane,
+  createControlPlaneRepo,
+} from "./control-plane-fence";
+import {
+  MongoAppsBoxPolicyRepository,
+  MongoWorkflowRecordedWritesRepository,
+  PgAppsBoxPolicyRepository,
+  PgWorkflowRecordedWritesRepository,
+  appsBoxPolicyRepo as exportedAppsBoxPolicyRepo,
+  modelCatalogSnapshotsRepo as exportedModelCatalogSnapshotsRepo,
+  workflowRecordedWritesRepo as exportedWorkflowRecordedWritesRepo,
 } from "./control-plane-app";
+import {
+  PgNotificationsRepository,
+  notificationsRepo as exportedNotificationsRepo,
+} from "./notifications";
+
+const workflowRecordedWritesRepo = createControlPlaneRepo(
+  "workflow_recorded_writes",
+  new PgWorkflowRecordedWritesRepository(),
+  new MongoWorkflowRecordedWritesRepository(),
+  ["countWrites", "listWrites"],
+);
+
+const appsBoxPolicyRepo = createControlPlaneRepo(
+  "apps_box_policy",
+  new PgAppsBoxPolicyRepository(),
+  new MongoAppsBoxPolicyRepository(),
+  ["readSince"],
+);
+
+it("exports direct Postgres repositories for production control-plane singletons", () => {
+  expect(exportedWorkflowRecordedWritesRepo).toBeInstanceOf(
+    PgWorkflowRecordedWritesRepository,
+  );
+  expect(exportedAppsBoxPolicyRepo).toBeInstanceOf(PgAppsBoxPolicyRepository);
+  expect(exportedNotificationsRepo).toBeInstanceOf(PgNotificationsRepository);
+  expect(exportedModelCatalogSnapshotsRepo).toBeDefined();
+});
 
 it("commits the Mongo fence, run counter and write together on a prepared service with PG available", async () => {
   const mongo = await MongoMemoryReplSet.create({ replSet: { count: 1 } });

@@ -1,14 +1,9 @@
 import { afterEach, expect, it, vi } from "vitest";
 
-// The native handoff fixture exercises both real stores. These distinct reads
-// catch release wiring that would route a production or preview request wrongly.
-vi.mock("./cutover", () => ({
-  createDbtCutoverRepo: () => ({ workspaceHasProject: () => true }),
-}));
 vi.mock("./pg.repo", () => ({
   PgDbtRepository: class {
     workspaceHasProject() {
-      return false;
+      return "pg_direct";
     }
   },
 }));
@@ -17,19 +12,19 @@ vi.mock("./mongo.repo", () => ({ MongoDbtRepository: class {} }));
 afterEach(() => vi.unstubAllEnvs());
 
 it.each([
-  ["mako", undefined, true],
-  ["mako-canary", undefined, true],
-  [undefined, undefined, true],
-  ["mako-pr-1571", undefined, false],
-  ["mako-pr-1571", "1", true],
+  ["mako", undefined],
+  ["mako-canary", undefined],
+  [undefined, undefined],
+  ["mako-pr-1571", undefined],
+  ["mako-pr-1571", "1"],
 ] as const)(
-  "routes production service %s with fence marker %s",
-  async (service, marker, fenced) => {
+  "routes service %s (marker=%s) directly to PgDbtRepository after cutover retirement",
+  async (service, marker) => {
     vi.stubEnv("NODE_ENV", "production");
     vi.stubEnv("K_SERVICE", service);
     vi.stubEnv("MAKO_DBT_FENCE_V1", marker);
     vi.resetModules();
     const { dbtRepo } = await import("./index");
-    expect(await dbtRepo.workspaceHasProject("workspace")).toBe(fenced);
+    expect(await dbtRepo.workspaceHasProject("workspace")).toBe("pg_direct");
   },
 );
