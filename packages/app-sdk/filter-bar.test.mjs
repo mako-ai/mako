@@ -27,6 +27,33 @@ test("filter bar: the house spec (small-caps label, 34px row, hairline, phones a
   assert.match(SRC, /data-slot="filter-slot" className="contents"/, "tab fields join the bar's flex row");
 });
 
+test("filter bar: SelectTrigger inside FilterBar matches MultiSelect in light and dark mode, leaving stock Select untouched", () => {
+  const css = readFileSync(new URL("./tailwind.css", import.meta.url), "utf8");
+  const select = readFileSync(new URL("./components/select.tsx", import.meta.url), "utf8");
+  assert.match(
+    css,
+    /\[data-slot="filter-bar"\] \[data-slot="select-trigger"\]\s*\{[^}]*height:\s*32px;[^}]*background-color:\s*var\(--background\);[^}]*border-color:\s*var\(--border\);[^}]*font-weight:\s*500;/s,
+    "FilterBar normalises SelectTrigger to 32px height, --background, --border, and 500 weight",
+  );
+  assert.match(
+    css,
+    /\[data-slot="filter-bar"\] \[data-slot="select-trigger"\]:hover:not\(:disabled\)\s*\{[^}]*background-color:\s*var\(--accent\);/s,
+    "FilterBar normalises SelectTrigger hover to --accent",
+  );
+  assert.match(
+    css,
+    /\[data-slot="filter-bar"\] \[data-slot="select-trigger"\]:focus-visible\s*\{[^}]*border-color:\s*var\(--ring\);/s,
+    "focus-visible still shows --ring border",
+  );
+  assert.match(
+    css,
+    /\[data-slot="filter-bar"\] \[data-slot="select-trigger"\]\[aria-invalid="true"\]\s*\{[^}]*border-color:\s*var\(--destructive\);/s,
+    "aria-invalid still shows --destructive border",
+  );
+  assert.match(select, /data-\[size=default\]:h-9/, "stock SelectTrigger keeps its default h-9 outside FilterBar");
+  assert.match(select, /dark:bg-input\/30/, "stock SelectTrigger keeps its dark fill outside FilterBar");
+});
+
 async function setup(t) {
   let esbuild, React, client, JSDOM;
   try {
