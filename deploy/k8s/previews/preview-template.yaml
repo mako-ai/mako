@@ -76,6 +76,8 @@ spec:
               value: "true"
             - name: LANGFUSE_RELEASE
               value: "pr-${PR_NUMBER}"
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "http://tempo.monitoring.svc.cluster.local:4318"
             - name: REDIS_URL
               value: "redis://mako-valkey.mako.svc.cluster.local:6379"
             - name: HATCHET_API_URL
