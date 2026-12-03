@@ -1,0 +1,200 @@
+name: Deploy Production (mako-k8s)
+
+# Production CD workflow for mako-k8s (namespace `mako-prod`, ARC runner `mako-k8s`).
+# - Builds & pushes europe-west1-docker.pkg.dev/mako-ai-prod/mako/mako:<TAG> using
+#   the same prebuilt workspace + Docker Buildx + GCP auth pattern as deploy-app.yml
+#   (skipped when an explicit `image_tag` input is provided).
+# - Updates deploy/mako-api in namespace `mako-prod` and waits for rollout.
+# - Verifies https://prod-k8s.mako.ai/health after rollout.
+
+on:
+  # Enable automatic deploys on master once DNS cutover is complete:
+  # push:
+  #   branches:
+  #     - master
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Existing GAR image tag to roll out (skips build; defaults to commit SHA)"
+        required: false
+        default: ""
+        type: string
+      enable_crons:
+        description: "Enable scheduled syncs and webhook processing in mako-prod"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: deploy-k8s-prod
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  GCP_PROJECT_ID: mako-ai-prod
+  GCP_REGION: europe-west1
+  GCP_ARTIFACT_REPOSITORY: mako
+  IMAGE_NAME: mako
+  BASE_URL: https://app.mako.ai
+  CLIENT_URL: https://app.mako.ai
+  VITE_API_URL: https://app.mako.ai/api
+  VITE_GTM_ID: ${{ vars.VITE_GTM_ID }}
+
+jobs:
+  deploy-k8s-prod:
+    name: Build & Deploy Production (mako-k8s)
+    runs-on: mako-k8s
+    environment:
+      name: production
+      url: https://prod-k8s.mako.ai
+    steps:
+      - name: Resolve release parameters
+        id: vars
+        env:
+          INPUT_IMAGE_TAG: ${{ inputs.image_tag }}
+          INPUT_ENABLE_CRONS: ${{ inputs.enable_crons }}
+        run: |
+          IMAGE_URI="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/${GCP_ARTIFACT_REPOSITORY}/${IMAGE_NAME}"
+          if [ -n "${INPUT_IMAGE_TAG}" ]; then
+            TAG="${INPUT_IMAGE_TAG}"
+            SKIP_BUILD="true"
+          else
+            TAG="${GITHUB_SHA}"
+            SKIP_BUILD="false"
+          fi
+          if [ "${INPUT_ENABLE_CRONS}" = "true" ]; then
+            DISABLE_CRONS="false"
+          else
+            DISABLE_CRONS="true"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "skip_build=${SKIP_BUILD}" >> "$GITHUB_OUTPUT"
+          echo "image_uri=${IMAGE_URI}" >> "$GITHUB_OUTPUT"
+          echo "image_ref=${IMAGE_URI}:${TAG}" >> "$GITHUB_OUTPUT"
+          echo "latest_ref=${IMAGE_URI}:latest" >> "$GITHUB_OUTPUT"
+          echo "cache_uri=${IMAGE_URI}:buildcache" >> "$GITHUB_OUTPUT"
+          echo "disable_crons=${DISABLE_CRONS}" >> "$GITHUB_OUTPUT"
+          echo "Deploying ${IMAGE_URI}:${TAG} (skip_build=${SKIP_BUILD}, disable_crons=${DISABLE_CRONS})"
+
+      - name: Checkout
+        if: steps.vars.outputs.skip_build != 'true'
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Install pnpm
+        if: steps.vars.outputs.skip_build != 'true'
+        uses: pnpm/action-setup@v5
+
+      - name: Setup Node.js
+        if: steps.vars.outputs.skip_build != 'true'
+        uses: actions/setup-node@v5
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - name: Install dependencies
+        if: steps.vars.outputs.skip_build != 'true'
+        run: pnpm install --frozen-lockfile
+
+      - name: Build workspaces
+        if: steps.vars.outputs.skip_build != 'true'
+        run: pnpm run build:ci
+        env:
+          BASE_URL: ${{ env.BASE_URL }}
+          CLIENT_URL: ${{ env.CLIENT_URL }}
+          NODE_ENV: production
+          VITE_API_URL: ${{ env.VITE_API_URL }}
+          VITE_GTM_ID: ${{ env.VITE_GTM_ID }}
+          VITE_BUILD_ID: ${{ github.sha }}
+
+      - name: Authenticate to Google Cloud
+        if: steps.vars.outputs.skip_build != 'true'
+        uses: google-github-actions/auth@v3
+        with:
+          credentials_json: ${{ secrets.GCP_PROD_SERVICE_ACCOUNT }}
+
+      - name: Setup gcloud
+        if: steps.vars.outputs.skip_build != 'true'
+        uses: google-github-actions/setup-gcloud@v3
+        with:
+          project_id: ${{ env.GCP_PROJECT_ID }}
+
+      - name: Configure Docker auth
+        if: steps.vars.outputs.skip_build != 'true'
+        run: gcloud auth configure-docker ${{ env.GCP_REGION }}-docker.pkg.dev --quiet
+
+      - name: Set up Docker Buildx
+        if: steps.vars.outputs.skip_build != 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push Docker image
+        if: steps.vars.outputs.skip_build != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ steps.vars.outputs.image_ref }}
+            ${{ steps.vars.outputs.latest_ref }}
+          build-args: |
+            USE_PREBUILT=1
+          cache-from: type=registry,ref=${{ steps.vars.outputs.cache_uri }}
+          cache-to: type=registry,ref=${{ steps.vars.outputs.cache_uri }},mode=max
+          provenance: false
+          sbom: false
+
+      - name: Install kubectl
+        run: |
+          if ! command -v kubectl >/dev/null 2>&1; then
+            curl -fsSL "https://dl.k8s.io/release/$(curl -fsSL https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl" -o /tmp/kubectl
+            chmod +x /tmp/kubectl
+            sudo mv /tmp/kubectl /usr/local/bin/kubectl
+          fi
+
+      - name: Roll out mako-api to mako-prod
+        env:
+          MAKO_K8S_KUBECONFIG: ${{ secrets.MAKO_K8S_KUBECONFIG }}
+          IMAGE_REF: ${{ steps.vars.outputs.image_ref }}
+          DISABLE_CRONS: ${{ steps.vars.outputs.disable_crons }}
+        run: |
+          set -euo pipefail
+          if [ -n "${MAKO_K8S_KUBECONFIG}" ]; then
+            KUBECONFIG_PATH="${RUNNER_TEMP}/kubeconfig"
+            if echo "${MAKO_K8S_KUBECONFIG}" | grep -q "apiVersion:"; then
+              printf '%s\n' "${MAKO_K8S_KUBECONFIG}" > "${KUBECONFIG_PATH}"
+            else
+              printf '%s' "${MAKO_K8S_KUBECONFIG}" | base64 -d > "${KUBECONFIG_PATH}"
+            fi
+            chmod 600 "${KUBECONFIG_PATH}"
+            export KUBECONFIG="${KUBECONFIG_PATH}"
+          else
+            echo "MAKO_K8S_KUBECONFIG not set; using ARC runner in-cluster ServiceAccount."
+          fi
+
+          kubectl -n mako-prod set env deploy/mako-api \
+            DISABLE_SCHEDULED_SYNC="${DISABLE_CRONS}" \
+            DISABLE_WEBHOOK_PROCESSING="${DISABLE_CRONS}"
+          kubectl -n mako-prod set image deploy/mako-api "mako-api=${IMAGE_REF}"
+          kubectl -n mako-prod rollout status deploy/mako-api --timeout=180s
+          kubectl -n mako-prod get pods -l app=mako-api
+
+      - name: Verify production health endpoint
+        run: |
+          set -euo pipefail
+          HEALTH_URL="https://prod-k8s.mako.ai/health"
+          echo "Verifying ${HEALTH_URL}..."
+          for attempt in 1 2 3 4 5 6; do
+            if BODY=$(curl -fsSL --max-time 10 "${HEALTH_URL}"); then
+              echo "Health check passed (attempt ${attempt}/6): ${BODY}"
+              exit 0
+            fi
+            echo "Attempt ${attempt}/6 failed; retrying in 5s..."
+            sleep 5
+          done
+          echo "::error::Health check failed for ${HEALTH_URL} after 6 attempts"
+          exit 1

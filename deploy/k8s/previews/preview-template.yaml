@@ -40,6 +40,7 @@ spec:
         mako.ai/pr-number: "${PR_NUMBER}"
     spec:
       imagePullSecrets:
+        - name: gcp-gar-pull
         - name: ghcr-pull
       containers:
         - name: mako-api
