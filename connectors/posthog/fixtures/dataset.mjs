@@ -242,6 +242,49 @@ function annotation(random, id) {
   };
 }
 
+function hogqlEvent(random, index, overrides = {}) {
+  const ts =
+    index < 3
+      ? Date.UTC(2025, 10, 1 + index, 12, 0, 0)
+      : Date.UTC(2026, 2, 1 + (index - 3), 12, 0, 0);
+  const id = uuid(random);
+  const eventNames = ["$pageview", "lead_created", "valuation_completed"];
+  return {
+    uuid: id,
+    event: eventNames[index % eventNames.length],
+    distinct_id: `user_${(index % 4) + 1}`,
+    timestamp: iso(ts),
+    properties: JSON.stringify({
+      $current_url: `https://realadvisor.example/page/${index + 1}`,
+      $lib: "web",
+      step: index + 1,
+    }),
+    elements_chain: index % 2 === 0 ? `button:attr__id="cta-${index}"` : "",
+    person_id: `01900000-0000-7000-a000-00000000000${(index % 4) + 1}`,
+    created_at: iso(ts + 500),
+    ...overrides,
+  };
+}
+
+function hogqlPerson(index, overrides = {}) {
+  const personNum = Math.floor(index / 2) + 1;
+  const created =
+    personNum <= 2
+      ? Date.UTC(2025, 8, personNum, 9, 0, 0)
+      : Date.UTC(2026, 3, personNum, 9, 0, 0);
+  return {
+    person_id: `01900000-0000-7000-a000-00000000000${personNum}`,
+    distinct_id:
+      index % 2 === 0 ? `user_${personNum}` : `anon_${personNum}_${index}`,
+    properties: JSON.stringify({
+      email: `person${personNum}@example.com`,
+      plan: personNum % 2 === 0 ? "pro" : "free",
+    }),
+    created_at: iso(created),
+    ...overrides,
+  };
+}
+
 export function buildDataset() {
   const random = rng(20261117);
   const surveys = Array.from({ length: 6 }, (_, i) =>
@@ -262,6 +305,17 @@ export function buildDataset() {
     }
     surveyResponses.set(s.id, rows);
   });
+  // Synthetic events include two rows sharing the exact same timestamp to
+  // exercise (timestamp, uuid) keyset tie-breaking.
+  const tiedTimestamp = iso(Date.UTC(2026, 2, 5, 12, 0, 0));
+  const events = Array.from({ length: 9 }, (_, i) =>
+    hogqlEvent(
+      random,
+      i,
+      i === 5 || i === 6 ? { timestamp: tiedTimestamp } : {},
+    ),
+  );
+  const persons = Array.from({ length: 7 }, (_, i) => hogqlPerson(i));
   return {
     lists: {
       surveys,
@@ -276,5 +330,7 @@ export function buildDataset() {
       ),
     },
     surveyResponses,
+    events,
+    persons,
   };
 }

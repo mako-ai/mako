@@ -153,6 +153,33 @@ export const ANNOTATION_SCHEMA: Record<string, ConnectorFieldSchema> = {
   ...MAKO_SYSTEM_FIELDS,
 };
 
+export const EVENT_SCHEMA: Record<string, ConnectorFieldSchema> = {
+  id: { type: "string", required: true },
+  uuid: s(false),
+  event: s(false),
+  distinct_id: s(false),
+  timestamp: ts(false),
+  properties: j(),
+  elements_chain: s(),
+  elements: s(),
+  person_id: s(),
+  created_at: ts(),
+  team_id: n(),
+  ...MAKO_SYSTEM_FIELDS,
+};
+
+export const PERSON_SCHEMA: Record<string, ConnectorFieldSchema> = {
+  id: { type: "string", required: true },
+  person_id: s(false),
+  distinct_id: s(false),
+  properties: j(),
+  person_version: n(),
+  person_distinct_id_version: n(),
+  created_at: ts(),
+  team_id: n(),
+  ...MAKO_SYSTEM_FIELDS,
+};
+
 export const BUILTIN_ENTITY_SCHEMA_MAP: Record<
   string,
   Record<string, ConnectorFieldSchema>
@@ -162,6 +189,8 @@ export const BUILTIN_ENTITY_SCHEMA_MAP: Record<
   feature_flags: FEATURE_FLAG_SCHEMA,
   experiments: EXPERIMENT_SCHEMA,
   annotations: ANNOTATION_SCHEMA,
+  events: EVENT_SCHEMA,
+  persons: PERSON_SCHEMA,
 };
 
 export function resolvePosthogEntitySchema(

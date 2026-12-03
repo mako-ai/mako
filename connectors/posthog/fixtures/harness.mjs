@@ -197,7 +197,7 @@ async function startServer(answer) {
           "Personal API key found in request is invalid.",
         );
       } else {
-        response = answer(key, req.url ?? "/", apiKey);
+        response = answer(key, req.url ?? "/", apiKey, body);
       }
       res.writeHead(response.status, { "content-type": "application/json" });
       res.end(JSON.stringify(response.body));
@@ -242,8 +242,8 @@ export async function startReplayServer(interactions = loadCassettes()) {
  */
 export async function startRecordingServer(dataset) {
   const recorded = new Map();
-  const server = await startServer((key, rawUrl) => {
-    const response = emulate(dataset, rawUrl);
+  const server = await startServer((key, rawUrl, _apiKey, rawBody) => {
+    const response = emulate(dataset, rawUrl, rawBody);
     recorded.set(key, response);
     return response;
   });
@@ -262,7 +262,7 @@ const newestFirst = field => (a, b) => {
 /** `next` and `previous` name PostHog's host, so cassettes never hold a port. */
 const LINK_BASE = "https://us.posthog.com";
 
-function emulate(dataset, rawUrl) {
+function emulate(dataset, rawUrl, rawBody = "") {
   const url = new URL(rawUrl, "http://posthog.local");
   const query = Object.fromEntries(url.searchParams.entries());
   const match = /^\/api\/projects\/([^/]+)\/(.+?)\/?$/.exec(url.pathname);
@@ -281,6 +281,118 @@ function emulate(dataset, rawUrl) {
   const offset = Number(query.offset ?? 0);
 
   if (route === "query") {
+    let sql = "";
+    try {
+      sql = String(JSON.parse(rawBody)?.query?.query ?? "");
+    } catch {
+      sql = "";
+    }
+    const sqlLimitMatch = /\bLIMIT\s+(\d+)\b/i.exec(sql);
+    const sqlLimit = sqlLimitMatch ? Number(sqlLimitMatch[1]) : 100;
+
+    if (sql.includes("FROM events")) {
+      let rows = [...(dataset.events ?? [])].sort(
+        (a, b) =>
+          Date.parse(a.timestamp) - Date.parse(b.timestamp) ||
+          (a.uuid < b.uuid ? -1 : a.uuid > b.uuid ? 1 : 0),
+      );
+      const keysetTs = /timestamp > parseDateTime64BestEffort\('([^']+)'/i.exec(
+        sql,
+      );
+      const keysetUuid = /toString\(uuid\) > '([^']+)'/i.exec(sql);
+      if (keysetTs && keysetUuid) {
+        const tsMs = Date.parse(keysetTs[1]);
+        const lastUuid = keysetUuid[1];
+        rows = rows.filter(r => {
+          const rMs = Date.parse(r.timestamp);
+          return rMs > tsMs || (rMs === tsMs && r.uuid > lastUuid);
+        });
+      } else {
+        const lowerTs =
+          /timestamp >= parseDateTime64BestEffort\('([^']+)'/i.exec(sql);
+        if (lowerTs) {
+          const tsMs = Date.parse(lowerTs[1]);
+          rows = rows.filter(r => Date.parse(r.timestamp) >= tsMs);
+        }
+      }
+      const sliced = rows.slice(0, sqlLimit);
+      return {
+        status: 200,
+        body: {
+          columns: [
+            "uuid",
+            "event",
+            "distinct_id",
+            "timestamp",
+            "properties",
+            "elements_chain",
+            "person_id",
+            "created_at",
+          ],
+          results: sliced.map(r => [
+            r.uuid,
+            r.event,
+            r.distinct_id,
+            r.timestamp,
+            r.properties,
+            r.elements_chain,
+            r.person_id,
+            r.created_at,
+          ]),
+          hasMore: rows.length > sqlLimit,
+          is_cached: false,
+        },
+      };
+    }
+
+    if (sql.includes("FROM person_distinct_ids")) {
+      let rows = [...(dataset.persons ?? [])].sort(
+        (a, b) =>
+          (a.person_id < b.person_id
+            ? -1
+            : a.person_id > b.person_id
+              ? 1
+              : 0) ||
+          (a.distinct_id < b.distinct_id
+            ? -1
+            : a.distinct_id > b.distinct_id
+              ? 1
+              : 0),
+      );
+      const sinceMatch =
+        /person\.created_at >= parseDateTime64BestEffort\('([^']+)'/i.exec(sql);
+      if (sinceMatch) {
+        const sinceMs = Date.parse(sinceMatch[1]);
+        rows = rows.filter(r => Date.parse(r.created_at) >= sinceMs);
+      }
+      const keysetPid = /toString\(person_id\) > '([^']+)'/i.exec(sql);
+      const keysetDid = /distinct_id > '([^']+)'/i.exec(sql);
+      if (keysetPid && keysetDid) {
+        const lastPid = keysetPid[1];
+        const lastDid = keysetDid[1];
+        rows = rows.filter(
+          r =>
+            r.person_id > lastPid ||
+            (r.person_id === lastPid && r.distinct_id > lastDid),
+        );
+      }
+      const sliced = rows.slice(0, sqlLimit);
+      return {
+        status: 200,
+        body: {
+          columns: ["person_id", "distinct_id", "properties", "created_at"],
+          results: sliced.map(r => [
+            r.person_id,
+            r.distinct_id,
+            r.properties,
+            r.created_at,
+          ]),
+          hasMore: rows.length > sqlLimit,
+          is_cached: false,
+        },
+      };
+    }
+
     return {
       status: 200,
       body: {
@@ -434,25 +546,41 @@ const RESPONSE_KEYS = [
   "currentSurveyId",
   "surveysDone",
 ];
+const EVENTS_KEYS = ["lastTimestamp", "lastUuid"];
+const PERSONS_KEYS = ["lastPersonId", "lastDistinctId"];
+
+const METADATA_ENTITIES = new Set(["survey_responses", "events", "persons"]);
 
 /**
  * The resume position in a chunk's state, the same shape on both sides:
- * the in-process `FetchState` (offset, or the walk in `metadata`), or the
+ * the in-process `FetchState` (offset, or the cursor in `metadata`), or the
  * folder's stream state (directly, or inside `SandboxedConnector`'s).
  */
 export function chunkPosition(entity, state, hasMore) {
   const stream = state?.metadata?.stream?.stream_state;
   const source =
-    stream ?? (entity === "survey_responses" ? state?.metadata : state);
+    stream ?? (METADATA_ENTITIES.has(entity) ? state?.metadata : state);
   return streamPosition(entity, source, hasMore);
 }
 
 /** The same position, from a folder's own stream state. */
 export function streamPosition(entity, source, hasMore) {
-  const position =
-    entity === "survey_responses"
-      ? Object.fromEntries(RESPONSE_KEYS.map(k => [k, source?.[k] ?? null]))
-      : { offset: source?.offset ?? null };
+  let position;
+  if (entity === "survey_responses") {
+    position = Object.fromEntries(
+      RESPONSE_KEYS.map(k => [k, source?.[k] ?? null]),
+    );
+  } else if (entity === "events") {
+    position = Object.fromEntries(
+      EVENTS_KEYS.map(k => [k, source?.[k] ?? null]),
+    );
+  } else if (entity === "persons") {
+    position = Object.fromEntries(
+      PERSONS_KEYS.map(k => [k, source?.[k] ?? null]),
+    );
+  } else {
+    position = { offset: source?.offset ?? null };
+  }
   return { ...position, hasMore };
 }
 

@@ -47,8 +47,12 @@ import { posthogJsonSchema, posthogShorthandSchema } from "./schema.ts";
 /** The in-process defaults for `sync_batch_size` and `rate_limit_delay_ms`. */
 const PAGE_SIZE = 100;
 const RATE_LIMIT_DELAY_MS = 200;
+const DEFAULT_EVENTS_LOOKBACK_MINUTES = 15;
 
 interface PosthogConfig extends PosthogClientConfig {
+  start_date?: string;
+  events_lookback_minutes?: number;
+  event_names?: string | string[];
   /**
    * Rows per page. Not in the credential form: `SandboxedConnector` sets it
    * from the batch size the engine knows, as the in-process connector reads
@@ -327,6 +331,353 @@ const surveyResponses: EntityDefinition<PosthogConfig> = {
   },
 };
 
+interface HogqlResponse {
+  columns?: string[];
+  results?: unknown[][];
+}
+
+function escapeHogqlString(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+}
+
+function parseJsonProperty(value: unknown): unknown {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "object") return value;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (parsed !== null && typeof parsed === "object") return parsed;
+      return { raw: parsed };
+    } catch {
+      return { raw: value };
+    }
+  }
+  return null;
+}
+
+function parseEventNames(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw.map(v => String(v).trim()).filter(Boolean);
+  }
+  if (typeof raw === "string") {
+    return raw
+      .split(",")
+      .map(s => s.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+function parseOptionalDate(raw: unknown): Date | undefined {
+  if (typeof raw === "string" && raw.trim().length > 0) {
+    const parsed = new Date(raw.trim());
+    return Number.isNaN(parsed.getTime()) ? undefined : parsed;
+  }
+  return undefined;
+}
+
+function normalizeTimestamp(value: unknown): string | null {
+  if (value === null || value === undefined || value === "") return null;
+  return String(value);
+}
+
+function mapHogqlRows(response: HogqlResponse | null): JsonRecord[] {
+  const rows = Array.isArray(response?.results) ? response.results : [];
+  const columns = Array.isArray(response?.columns) ? response.columns : [];
+  if (columns.length === 0) {
+    return rows.map(r => ({ value: r }));
+  }
+  return rows.map(row => {
+    const obj: JsonRecord = {};
+    for (let i = 0; i < columns.length; i++) {
+      obj[columns[i] || `col_${i}`] = Array.isArray(row) ? row[i] : undefined;
+    }
+    return obj;
+  });
+}
+
+function teamIdOf(config: PosthogConfig): number | null {
+  const parsed = Number(config.project_id);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function lookbackMinutesOf(config: PosthogConfig): number {
+  const raw = config.events_lookback_minutes;
+  if (raw === undefined || raw === null) return DEFAULT_EVENTS_LOOKBACK_MINUTES;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0
+    ? parsed
+    : DEFAULT_EVENTS_LOOKBACK_MINUTES;
+}
+
+function buildEventsHogqlQuery(params: {
+  batchSize: number;
+  lowerBoundIso?: string;
+  lastTimestamp?: string;
+  lastUuid?: string;
+  eventNames?: string[];
+}): string {
+  const where: string[] = [];
+  if (params.lastTimestamp && params.lastUuid) {
+    const tsLit = `parseDateTime64BestEffort('${escapeHogqlString(params.lastTimestamp)}', 6, 'UTC')`;
+    const uuidLit = `'${escapeHogqlString(params.lastUuid)}'`;
+    where.push(
+      `timestamp >= ${tsLit} AND (timestamp > ${tsLit} OR (timestamp = ${tsLit} AND toString(uuid) > ${uuidLit}))`,
+    );
+  } else if (params.lowerBoundIso) {
+    where.push(
+      `timestamp >= parseDateTime64BestEffort('${escapeHogqlString(params.lowerBoundIso)}', 6, 'UTC')`,
+    );
+  }
+  if (params.eventNames && params.eventNames.length > 0) {
+    const inList = params.eventNames
+      .map(name => `'${escapeHogqlString(name)}'`)
+      .join(", ");
+    where.push(`event IN (${inList})`);
+  }
+  const whereClause = where.length > 0 ? ` WHERE ${where.join(" AND ")}` : "";
+  return (
+    `SELECT toString(uuid) AS uuid, event, distinct_id, timestamp, properties, elements_chain, toString(person_id) AS person_id, created_at` +
+    ` FROM events${whereClause}` +
+    ` ORDER BY timestamp ASC, toString(uuid) ASC` +
+    ` LIMIT ${params.batchSize}`
+  );
+}
+
+function buildPersonsHogqlQuery(params: {
+  batchSize: number;
+  sinceIso?: string;
+  lastPersonId?: string;
+  lastDistinctId?: string;
+}): string {
+  const where: string[] = [];
+  if (params.sinceIso) {
+    where.push(
+      `person.created_at >= parseDateTime64BestEffort('${escapeHogqlString(params.sinceIso)}', 6, 'UTC')`,
+    );
+  }
+  if (params.lastPersonId && params.lastDistinctId !== undefined) {
+    const pidLit = `'${escapeHogqlString(params.lastPersonId)}'`;
+    const didLit = `'${escapeHogqlString(params.lastDistinctId)}'`;
+    where.push(
+      `(toString(person_id) > ${pidLit} OR (toString(person_id) = ${pidLit} AND distinct_id > ${didLit}))`,
+    );
+  }
+  const whereClause = where.length > 0 ? ` WHERE ${where.join(" AND ")}` : "";
+  return (
+    `SELECT toString(person_id) AS person_id, distinct_id, person.properties AS properties, person.created_at AS created_at` +
+    ` FROM person_distinct_ids${whereClause}` +
+    ` ORDER BY toString(person_id) ASC, distinct_id ASC` +
+    ` LIMIT ${params.batchSize}`
+  );
+}
+
+function normalizeEventRow(row: JsonRecord, teamId: number | null): JsonRecord {
+  const uuid = String(row.uuid ?? "");
+  const elementsChain =
+    row.elements_chain !== null && row.elements_chain !== undefined
+      ? String(row.elements_chain)
+      : null;
+  const personId =
+    row.person_id !== null &&
+    row.person_id !== undefined &&
+    String(row.person_id).length > 0
+      ? String(row.person_id)
+      : null;
+  return {
+    id: uuid,
+    uuid,
+    event: String(row.event ?? ""),
+    distinct_id: String(row.distinct_id ?? ""),
+    timestamp: normalizeTimestamp(row.timestamp),
+    properties: parseJsonProperty(row.properties),
+    elements_chain: elementsChain,
+    elements: elementsChain,
+    person_id: personId,
+    created_at: normalizeTimestamp(row.created_at),
+    team_id: teamId,
+  };
+}
+
+function normalizePersonRow(
+  row: JsonRecord,
+  teamId: number | null,
+): JsonRecord {
+  const personId = String(row.person_id ?? "");
+  const distinctId = String(row.distinct_id ?? "");
+  return {
+    id: `${personId}:${distinctId}`,
+    person_id: personId,
+    distinct_id: distinctId,
+    properties: parseJsonProperty(row.properties),
+    is_deleted: Boolean(row.is_deleted ?? false),
+    person_version:
+      typeof row.person_version === "number" ? row.person_version : null,
+    person_distinct_id_version:
+      typeof row.person_distinct_id_version === "number"
+        ? row.person_distinct_id_version
+        : null,
+    created_at: normalizeTimestamp(row.created_at),
+    team_id: teamId,
+  };
+}
+
+const eventsEntity: EntityDefinition<PosthogConfig> = {
+  label: "Events",
+  description:
+    "PostHog events queried via HogQL with deterministic (timestamp, uuid) keyset pagination",
+  primaryKey: ["id"],
+  incremental: "native",
+  layout: {
+    partitionField: "timestamp",
+    partitionGranularity: "day",
+    clusterFields: ["_dataSourceId", "event", "id"],
+  },
+  schema: posthogShorthandSchema("events"),
+  discoverSchema: () => posthogJsonSchema("events") as unknown as EntitySchema,
+  async *read(ctx, rawState) {
+    const state = rawState as {
+      lastTimestamp?: unknown;
+      lastUuid?: unknown;
+      mako?: { since?: string };
+    };
+    const api = client(ctx);
+    const anchor = state.mako?.since;
+    const since = parseSince(anchor);
+    const limit = pageSize(ctx.config);
+    const delay = rateLimitDelay(ctx.config);
+    const teamId = teamIdOf(ctx.config);
+    const eventNames = parseEventNames(ctx.config.event_names);
+
+    let lowerBoundIso: string | undefined;
+    if (since) {
+      const lookbackMs = lookbackMinutesOf(ctx.config) * 60_000;
+      lowerBoundIso = new Date(since.getTime() - lookbackMs).toISOString();
+    } else {
+      const startDate = parseOptionalDate(ctx.config.start_date);
+      if (startDate) lowerBoundIso = startDate.toISOString();
+    }
+
+    let lastTimestamp =
+      typeof state.lastTimestamp === "string" ? state.lastTimestamp : undefined;
+    let lastUuid =
+      typeof state.lastUuid === "string" ? state.lastUuid : undefined;
+    let first = true;
+
+    while (true) {
+      if (!first) await sleep(delay);
+      first = false;
+
+      const sql = buildEventsHogqlQuery({
+        batchSize: limit,
+        lowerBoundIso,
+        lastTimestamp,
+        lastUuid,
+        eventNames,
+      });
+      const response = await api.postWithRetry<HogqlResponse | null>(
+        api.projectPath("query/"),
+        { query: { kind: "HogQLQuery", query: sql } },
+      );
+      const objects = mapHogqlRows(response);
+      const records = objects.map(row => normalizeEventRow(row, teamId));
+      if (objects.length > 0) {
+        const last = objects[objects.length - 1];
+        if (last?.timestamp != null && last?.uuid != null) {
+          lastTimestamp = String(last.timestamp);
+          lastUuid = String(last.uuid);
+        }
+      }
+      const hasMore = objects.length === limit;
+      yield {
+        records,
+        state: {
+          lastTimestamp: lastTimestamp ?? null,
+          lastUuid: lastUuid ?? null,
+          ...makoKey(anchor),
+        },
+        hasMore,
+      };
+      if (!hasMore) return;
+    }
+  },
+};
+
+const personsEntity: EntityDefinition<PosthogConfig> = {
+  label: "Persons",
+  description:
+    "PostHog person profiles and distinct_id mappings queried via HogQL",
+  primaryKey: ["id"],
+  incremental: "created-anchor",
+  layout: {
+    partitionField: "created_at",
+    partitionGranularity: "day",
+    clusterFields: ["_dataSourceId", "person_id", "id"],
+  },
+  schema: posthogShorthandSchema("persons"),
+  discoverSchema: () => posthogJsonSchema("persons") as unknown as EntitySchema,
+  async *read(ctx, rawState) {
+    const state = rawState as {
+      lastPersonId?: unknown;
+      lastDistinctId?: unknown;
+      mako?: { since?: string };
+    };
+    const api = client(ctx);
+    const anchor = state.mako?.since;
+    const since = parseSince(anchor);
+    const limit = pageSize(ctx.config);
+    const delay = rateLimitDelay(ctx.config);
+    const teamId = teamIdOf(ctx.config);
+    const sinceIso = since ? since.toISOString() : undefined;
+
+    let lastPersonId =
+      typeof state.lastPersonId === "string" ? state.lastPersonId : undefined;
+    let lastDistinctId =
+      typeof state.lastDistinctId === "string"
+        ? state.lastDistinctId
+        : undefined;
+    let first = true;
+
+    while (true) {
+      if (!first) await sleep(delay);
+      first = false;
+
+      const sql = buildPersonsHogqlQuery({
+        batchSize: limit,
+        sinceIso,
+        lastPersonId,
+        lastDistinctId,
+      });
+      const response = await api.postWithRetry<HogqlResponse | null>(
+        api.projectPath("query/"),
+        { query: { kind: "HogQLQuery", query: sql } },
+      );
+      const objects = mapHogqlRows(response);
+      const records = objects.map(row => normalizePersonRow(row, teamId));
+      if (objects.length > 0) {
+        const last = objects[objects.length - 1];
+        if (last?.person_id != null && last?.distinct_id != null) {
+          lastPersonId = String(last.person_id);
+          lastDistinctId = String(last.distinct_id);
+        }
+      }
+      const hasMore = objects.length === limit;
+      yield {
+        records,
+        state: {
+          lastPersonId: lastPersonId ?? null,
+          lastDistinctId: lastDistinctId ?? null,
+          ...makoKey(anchor),
+        },
+        hasMore,
+      };
+      if (!hasMore) return;
+    }
+  },
+};
+
 export default defineConnector<PosthogConfig>({
   name: "posthog",
   version: "1.0.0",
@@ -363,6 +714,28 @@ export default defineConnector<PosthogConfig>({
         default: "personal_api_key",
         enum: ["personal_api_key", "project_api_key"],
         order: 3,
+      },
+      start_date: {
+        type: "string",
+        title: "Start Date",
+        description:
+          "Optional ISO 8601 lower bound for initial events sync (e.g. 2024-01-01T00:00:00Z)",
+        order: 4,
+      },
+      events_lookback_minutes: {
+        type: "number",
+        title: "Events Lookback (Minutes)",
+        description:
+          "Overlap window subtracted from the incremental cursor when syncing events to catch late-arriving events (default: 15)",
+        default: DEFAULT_EVENTS_LOOKBACK_MINUTES,
+        order: 5,
+      },
+      event_names: {
+        type: "string",
+        title: "Event Names Filter",
+        description:
+          "Optional comma-separated list of event names to include when syncing events (leave blank for all events)",
+        order: 6,
       },
     },
   },
@@ -407,5 +780,7 @@ export default defineConnector<PosthogConfig>({
       "Annotations",
       "PostHog annotations (release markers and notes pinned to dates)",
     ),
+    events: eventsEntity,
+    persons: personsEntity,
   },
 });

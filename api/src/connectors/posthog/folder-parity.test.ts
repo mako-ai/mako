@@ -251,7 +251,9 @@ void test("same table layout and incremental mode for every entity", async () =>
     assert.equal(effective(boxCaps, entity), effective(inCaps, entity), entity);
   }
   assert.equal(effective(boxCaps, "survey_responses"), "native");
+  assert.equal(effective(boxCaps, "events"), "native");
   assert.equal(effective(boxCaps, "surveys"), "created-anchor");
+  assert.equal(effective(boxCaps, "persons"), "created-anchor");
 });
 
 void test("check agrees on a valid key, a key without survey scope and a revoked one", async () => {

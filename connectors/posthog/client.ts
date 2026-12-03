@@ -170,6 +170,15 @@ export class PosthogClient {
     );
   }
 
+  /** POST with the shared 429/5xx/network retry policy (used by HogQL entity reads). */
+  async postWithRetry<T>(
+    path: string,
+    body: unknown,
+    timeoutMs = REQUEST_TIMEOUT_MS,
+  ): Promise<T> {
+    return this.withRetry(path, () => this.post<T>(path, body, timeoutMs));
+  }
+
   private async once<T>(
     url: string,
     path: string,

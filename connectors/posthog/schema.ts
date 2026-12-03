@@ -163,12 +163,43 @@ const ANNOTATION: EntityFields = {
   },
 };
 
+const EVENT: EntityFields = {
+  idType: "string",
+  fields: {
+    uuid: s(false),
+    event: s(false),
+    distinct_id: s(false),
+    timestamp: ts(false),
+    properties: j(),
+    elements_chain: s(),
+    elements: s(),
+    person_id: s(),
+    created_at: ts(),
+    team_id: n(),
+  },
+};
+
+const PERSON: EntityFields = {
+  idType: "string",
+  fields: {
+    person_id: s(false),
+    distinct_id: s(false),
+    properties: j(),
+    person_version: n(),
+    person_distinct_id_version: n(),
+    created_at: ts(),
+    team_id: n(),
+  },
+};
+
 export const POSTHOG_ENTITY_FIELDS: Record<string, EntityFields> = {
   surveys: SURVEY,
   survey_responses: SURVEY_RESPONSE,
   feature_flags: FEATURE_FLAG,
   experiments: EXPERIMENT,
   annotations: ANNOTATION,
+  events: EVENT,
+  persons: PERSON,
 };
 
 const JSON_TYPES: Record<FieldType, Record<string, unknown>> = {

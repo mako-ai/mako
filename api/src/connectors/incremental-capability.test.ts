@@ -226,6 +226,10 @@ function testPosthogDeclaresNativeSincePlaceholder() {
   assert.equal(posthog.perEntity?.feature_flags?.mode, "created-anchor");
   assert.equal(posthog.perEntity?.experiments?.mode, "created-anchor");
   assert.equal(posthog.perEntity?.annotations?.mode, "created-anchor");
+  assert.equal(posthog.perEntity?.events?.mode, "native");
+  assert.equal(posthog.perEntity?.events?.anchorField, "timestamp");
+  assert.equal(posthog.perEntity?.persons?.mode, "created-anchor");
+  assert.equal(posthog.perEntity?.persons?.anchorField, "created_at");
 }
 
 function testCreatedAnchorConnectorsWarnAboutMissedUpdates() {

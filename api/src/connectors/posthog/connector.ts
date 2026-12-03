@@ -18,14 +18,141 @@ const logger = loggers.connector("posthog");
 
 type JsonRecord = Record<string, unknown>;
 
-/** Built-in REST entities (alongside user-defined HogQL query entities). */
+/** Built-in entities (alongside user-defined HogQL query entities). */
 export const POSTHOG_BUILTIN_ENTITIES = [
   "surveys",
   "survey_responses",
   "feature_flags",
   "experiments",
   "annotations",
+  "events",
+  "persons",
 ] as const;
+
+const DEFAULT_EVENTS_LOOKBACK_MINUTES = 15;
+
+export function escapeHogqlString(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+}
+
+export function scrubPosthogSecrets(text: string, apiKey?: string): string {
+  let result = text;
+  if (apiKey && apiKey.length > 0) {
+    result = result.split(apiKey).join("[REDACTED]");
+  }
+  return result.replace(/\bph[xc]_[A-Za-z0-9_-]+/g, "[REDACTED]");
+}
+
+function parseJsonProperty(value: unknown): unknown {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "object") return value;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (parsed !== null && typeof parsed === "object") return parsed;
+      return { raw: parsed };
+    } catch {
+      return { raw: value };
+    }
+  }
+  return null;
+}
+
+function parseEventNames(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw.map(v => String(v).trim()).filter(Boolean);
+  }
+  if (typeof raw === "string") {
+    return raw
+      .split(",")
+      .map(s => s.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+function parseOptionalDate(raw: unknown): Date | undefined {
+  if (raw instanceof Date) {
+    return Number.isNaN(raw.getTime()) ? undefined : raw;
+  }
+  if (typeof raw === "string" && raw.trim().length > 0) {
+    const parsed = new Date(raw.trim());
+    return Number.isNaN(parsed.getTime()) ? undefined : parsed;
+  }
+  return undefined;
+}
+
+function normalizeTimestamp(value: unknown): string | null {
+  if (value === null || value === undefined || value === "") return null;
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? null : value.toISOString();
+  }
+  return String(value);
+}
+
+export function buildEventsHogqlQuery(params: {
+  batchSize: number;
+  lowerBoundIso?: string;
+  lastTimestamp?: string;
+  lastUuid?: string;
+  eventNames?: string[];
+}): string {
+  const where: string[] = [];
+  if (params.lastTimestamp && params.lastUuid) {
+    const tsLit = `parseDateTime64BestEffort('${escapeHogqlString(params.lastTimestamp)}', 6, 'UTC')`;
+    const uuidLit = `'${escapeHogqlString(params.lastUuid)}'`;
+    where.push(
+      `timestamp >= ${tsLit} AND (timestamp > ${tsLit} OR (timestamp = ${tsLit} AND toString(uuid) > ${uuidLit}))`,
+    );
+  } else if (params.lowerBoundIso) {
+    where.push(
+      `timestamp >= parseDateTime64BestEffort('${escapeHogqlString(params.lowerBoundIso)}', 6, 'UTC')`,
+    );
+  }
+  if (params.eventNames && params.eventNames.length > 0) {
+    const inList = params.eventNames
+      .map(name => `'${escapeHogqlString(name)}'`)
+      .join(", ");
+    where.push(`event IN (${inList})`);
+  }
+  const whereClause = where.length > 0 ? ` WHERE ${where.join(" AND ")}` : "";
+  return (
+    `SELECT toString(uuid) AS uuid, event, distinct_id, timestamp, properties, elements_chain, toString(person_id) AS person_id, created_at` +
+    ` FROM events${whereClause}` +
+    ` ORDER BY timestamp ASC, toString(uuid) ASC` +
+    ` LIMIT ${params.batchSize}`
+  );
+}
+
+export function buildPersonsHogqlQuery(params: {
+  batchSize: number;
+  sinceIso?: string;
+  lastPersonId?: string;
+  lastDistinctId?: string;
+}): string {
+  const where: string[] = [];
+  if (params.sinceIso) {
+    where.push(
+      `person.created_at >= parseDateTime64BestEffort('${escapeHogqlString(params.sinceIso)}', 6, 'UTC')`,
+    );
+  }
+  if (params.lastPersonId && params.lastDistinctId !== undefined) {
+    const pidLit = `'${escapeHogqlString(params.lastPersonId)}'`;
+    const didLit = `'${escapeHogqlString(params.lastDistinctId)}'`;
+    where.push(
+      `(toString(person_id) > ${pidLit} OR (toString(person_id) = ${pidLit} AND distinct_id > ${didLit}))`,
+    );
+  }
+  const whereClause = where.length > 0 ? ` WHERE ${where.join(" AND ")}` : "";
+  return (
+    `SELECT toString(person_id) AS person_id, distinct_id, person.properties AS properties, person.created_at AS created_at` +
+    ` FROM person_distinct_ids${whereClause}` +
+    ` ORDER BY toString(person_id) ASC, distinct_id ASC` +
+    ` LIMIT ${params.batchSize}`
+  );
+}
 
 type BuiltinEntity = (typeof POSTHOG_BUILTIN_ENTITIES)[number];
 
@@ -96,6 +223,31 @@ export class PosthogConnector extends BaseConnector {
             },
           ],
         },
+        {
+          name: "start_date",
+          label: "Start Date",
+          type: "string",
+          required: false,
+          helperText:
+            "Optional ISO 8601 lower bound for initial events sync (e.g. 2024-01-01T00:00:00Z)",
+        },
+        {
+          name: "events_lookback_minutes",
+          label: "Events Lookback (Minutes)",
+          type: "number",
+          required: false,
+          default: DEFAULT_EVENTS_LOOKBACK_MINUTES,
+          helperText:
+            "Overlap window subtracted from the incremental cursor when syncing events to catch late-arriving events (default: 15)",
+        },
+        {
+          name: "event_names",
+          label: "Event Names Filter",
+          type: "string",
+          required: false,
+          helperText:
+            "Optional comma-separated list of event names to include when syncing events (leave blank for all events)",
+        },
       ],
       // Queries are configured at the Transfer level, not Connector level
       // This schema tells the UI what query fields to show
@@ -140,9 +292,9 @@ export class PosthogConnector extends BaseConnector {
   getMetadata() {
     return {
       name: "PostHog",
-      version: "1.2.0",
+      version: "1.3.0",
       description:
-        "Connector for PostHog REST entities (surveys, feature flags, experiments, annotations) and HogQL Query API (each query is an entity)",
+        "Connector for PostHog built-in entities (events, persons, surveys, feature flags, experiments, annotations) and custom HogQL Query API entities",
       supportedEntities: this.getAvailableEntities(),
     };
   }
@@ -218,10 +370,18 @@ export class PosthogConnector extends BaseConnector {
         message: "Successfully connected to PostHog API",
       };
     } catch (error) {
+      const rawMessage = axios.isAxiosError(error)
+        ? error.message
+        : String(error);
       return {
         success: false,
         message: "Failed to connect to PostHog API",
-        details: axios.isAxiosError(error) ? error.message : String(error),
+        details: scrubPosthogSecrets(
+          rawMessage,
+          typeof this.sourceConnection.config.api_key === "string"
+            ? this.sourceConnection.config.api_key
+            : undefined,
+        ),
       };
     }
   }
@@ -305,6 +465,28 @@ export class PosthogConnector extends BaseConnector {
           clusterFields: ["_dataSourceId", "id"],
         },
       },
+      {
+        name: "events",
+        label: "Events",
+        description:
+          "PostHog events queried via HogQL with deterministic (timestamp, uuid) keyset pagination",
+        layoutSuggestion: {
+          partitionField: "timestamp",
+          partitionGranularity: "day",
+          clusterFields: ["_dataSourceId", "event", "id"],
+        },
+      },
+      {
+        name: "persons",
+        label: "Persons",
+        description:
+          "PostHog person profiles and distinct_id mappings queried via HogQL",
+        layoutSuggestion: {
+          partitionField: "created_at",
+          partitionGranularity: "day",
+          clusterFields: ["_dataSourceId", "person_id", "id"],
+        },
+      },
     ];
 
     const queryEntities: EntityMetadata[] = this.getQueryEntityNames().map(
@@ -332,6 +514,12 @@ export class PosthogConnector extends BaseConnector {
 
     if (entity === "survey_responses") {
       return this.fetchSurveyResponsesChunk(options);
+    }
+    if (entity === "events") {
+      return this.fetchEventsChunk(options);
+    }
+    if (entity === "persons") {
+      return this.fetchPersonsChunk(options);
     }
     if (isBuiltinEntity(entity) && REST_LIST_PATHS[entity]) {
       return this.fetchRestListChunk(options, REST_LIST_PATHS[entity]);
@@ -615,6 +803,227 @@ export class PosthogConnector extends BaseConnector {
     };
   }
 
+  // --- Built-in HogQL entities (events, persons) ---
+
+  private getTeamId(): number | null {
+    const parsed = Number(this.getProjectId());
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+
+  private getEventsLookbackMinutes(): number {
+    const raw = this.sourceConnection.config.events_lookback_minutes;
+    if (raw === undefined || raw === null || raw === "") {
+      return DEFAULT_EVENTS_LOOKBACK_MINUTES;
+    }
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed >= 0
+      ? parsed
+      : DEFAULT_EVENTS_LOOKBACK_MINUTES;
+  }
+
+  private normalizeEventRow(
+    row: JsonRecord,
+    teamId: number | null,
+  ): JsonRecord {
+    const uuid = String(row.uuid ?? "");
+    const elementsChain =
+      row.elements_chain !== null && row.elements_chain !== undefined
+        ? String(row.elements_chain)
+        : null;
+    const personId =
+      row.person_id !== null &&
+      row.person_id !== undefined &&
+      String(row.person_id).length > 0
+        ? String(row.person_id)
+        : null;
+    return {
+      id: uuid,
+      uuid,
+      event: String(row.event ?? ""),
+      distinct_id: String(row.distinct_id ?? ""),
+      timestamp: normalizeTimestamp(row.timestamp),
+      properties: parseJsonProperty(row.properties),
+      elements_chain: elementsChain,
+      elements: elementsChain,
+      person_id: personId,
+      created_at: normalizeTimestamp(row.created_at),
+      team_id: teamId,
+    };
+  }
+
+  private normalizePersonRow(
+    row: JsonRecord,
+    teamId: number | null,
+  ): JsonRecord {
+    const personId = String(row.person_id ?? "");
+    const distinctId = String(row.distinct_id ?? "");
+    return {
+      id: `${personId}:${distinctId}`,
+      person_id: personId,
+      distinct_id: distinctId,
+      properties: parseJsonProperty(row.properties),
+      is_deleted: Boolean(row.is_deleted ?? false),
+      person_version:
+        typeof row.person_version === "number" ? row.person_version : null,
+      person_distinct_id_version:
+        typeof row.person_distinct_id_version === "number"
+          ? row.person_distinct_id_version
+          : null,
+      created_at: normalizeTimestamp(row.created_at),
+      team_id: teamId,
+    };
+  }
+
+  private async fetchEventsChunk(
+    options: ResumableFetchOptions,
+  ): Promise<FetchState> {
+    const { onBatch, onProgress, since, state } = options;
+    const maxIterations = options.maxIterations || 10;
+    const batchSize = options.batchSize || this.getBatchSize();
+    const rateDelay = options.rateLimitDelay || this.getRateLimitDelay();
+    const teamId = this.getTeamId();
+    const eventNames = parseEventNames(
+      this.sourceConnection.config.event_names,
+    );
+
+    let lowerBoundIso: string | undefined;
+    if (since instanceof Date) {
+      const lookbackMs = this.getEventsLookbackMinutes() * 60_000;
+      lowerBoundIso = new Date(since.getTime() - lookbackMs).toISOString();
+    } else {
+      const startDate = parseOptionalDate(
+        this.sourceConnection.config.start_date,
+      );
+      if (startDate) lowerBoundIso = startDate.toISOString();
+    }
+
+    let lastTimestamp =
+      typeof state?.metadata?.lastTimestamp === "string"
+        ? (state.metadata.lastTimestamp as string)
+        : undefined;
+    let lastUuid =
+      typeof state?.metadata?.lastUuid === "string"
+        ? (state.metadata.lastUuid as string)
+        : undefined;
+    let processed = state?.totalProcessed || 0;
+    let iterations = 0;
+    let hasMore = state?.hasMore !== false;
+
+    if (!state && onProgress) {
+      onProgress(0, undefined);
+    }
+
+    while (hasMore && iterations < maxIterations) {
+      const sql = buildEventsHogqlQuery({
+        batchSize,
+        lowerBoundIso,
+        lastTimestamp,
+        lastUuid,
+        eventNames,
+      });
+      const response = await this.executeWithRetry(() =>
+        this.executeQuery(sql),
+      );
+      const rows = this.extractRows(response);
+      const objects = this.mapRowsToObjects(rows, response) as JsonRecord[];
+      const records = objects.map(row => this.normalizeEventRow(row, teamId));
+
+      if (records.length > 0) {
+        await onBatch(records);
+        processed += records.length;
+        if (onProgress) onProgress(processed, undefined);
+        const last = objects[objects.length - 1];
+        if (last?.timestamp != null && last?.uuid != null) {
+          lastTimestamp = String(last.timestamp);
+          lastUuid = String(last.uuid);
+        }
+      }
+
+      hasMore = objects.length === batchSize;
+      iterations += 1;
+      if (!hasMore) break;
+      await this.sleep(rateDelay);
+    }
+
+    return {
+      totalProcessed: processed,
+      hasMore,
+      iterationsInChunk: iterations,
+      metadata: {
+        lastTimestamp: lastTimestamp ?? null,
+        lastUuid: lastUuid ?? null,
+      },
+    };
+  }
+
+  private async fetchPersonsChunk(
+    options: ResumableFetchOptions,
+  ): Promise<FetchState> {
+    const { onBatch, onProgress, since, state } = options;
+    const maxIterations = options.maxIterations || 10;
+    const batchSize = options.batchSize || this.getBatchSize();
+    const rateDelay = options.rateLimitDelay || this.getRateLimitDelay();
+    const teamId = this.getTeamId();
+    const sinceIso = since instanceof Date ? since.toISOString() : undefined;
+
+    let lastPersonId =
+      typeof state?.metadata?.lastPersonId === "string"
+        ? (state.metadata.lastPersonId as string)
+        : undefined;
+    let lastDistinctId =
+      typeof state?.metadata?.lastDistinctId === "string"
+        ? (state.metadata.lastDistinctId as string)
+        : undefined;
+    let processed = state?.totalProcessed || 0;
+    let iterations = 0;
+    let hasMore = state?.hasMore !== false;
+
+    if (!state && onProgress) {
+      onProgress(0, undefined);
+    }
+
+    while (hasMore && iterations < maxIterations) {
+      const sql = buildPersonsHogqlQuery({
+        batchSize,
+        sinceIso,
+        lastPersonId,
+        lastDistinctId,
+      });
+      const response = await this.executeWithRetry(() =>
+        this.executeQuery(sql),
+      );
+      const rows = this.extractRows(response);
+      const objects = this.mapRowsToObjects(rows, response) as JsonRecord[];
+      const records = objects.map(row => this.normalizePersonRow(row, teamId));
+
+      if (records.length > 0) {
+        await onBatch(records);
+        processed += records.length;
+        if (onProgress) onProgress(processed, undefined);
+        const last = objects[objects.length - 1];
+        if (last?.person_id != null && last?.distinct_id != null) {
+          lastPersonId = String(last.person_id);
+          lastDistinctId = String(last.distinct_id);
+        }
+      }
+
+      hasMore = objects.length === batchSize;
+      iterations += 1;
+      if (!hasMore) break;
+      await this.sleep(rateDelay);
+    }
+
+    return {
+      totalProcessed: processed,
+      hasMore,
+      iterationsInChunk: iterations,
+      metadata: {
+        lastPersonId: lastPersonId ?? null,
+        lastDistinctId: lastDistinctId ?? null,
+      },
+    };
+  }
+
   // --- HogQL query entities ---
 
   private async fetchHogqlChunk(
@@ -795,17 +1204,28 @@ export class PosthogConnector extends BaseConnector {
    * including 4xx that can never succeed.
    */
   private async executeWithRetry<T>(operation: () => Promise<T>): Promise<T> {
-    return withHttpRetry(operation, {
-      maxRetries: this.sourceConnection.settings?.max_retries || 3,
-      baseDelayMs: 1_000,
-      sleep: ms => this.sleep(ms),
-      onRetry: ({ status, attempt, delayMs }) =>
-        logger.warn("PostHog API rate limited or server error, retrying", {
-          status,
-          attempt,
-          delayMs,
-        }),
-    });
+    try {
+      return await withHttpRetry(operation, {
+        maxRetries: this.sourceConnection.settings?.max_retries || 3,
+        baseDelayMs: 1_000,
+        sleep: ms => this.sleep(ms),
+        onRetry: ({ status, attempt, delayMs }) =>
+          logger.warn("PostHog API rate limited or server error, retrying", {
+            status,
+            attempt,
+            delayMs,
+          }),
+      });
+    } catch (error) {
+      const apiKey =
+        typeof this.sourceConnection.config.api_key === "string"
+          ? this.sourceConnection.config.api_key
+          : undefined;
+      if (error instanceof Error) {
+        error.message = scrubPosthogSecrets(error.message, apiKey);
+      }
+      throw error;
+    }
   }
 
   getIncrementalCapabilities(): IncrementalCapabilities {
@@ -823,9 +1243,13 @@ export class PosthogConnector extends BaseConnector {
         annotations: { mode: "created-anchor", anchorField: "created_at" },
         // Responses API accepts a real `since` query parameter.
         survey_responses: { mode: "native", anchorField: "since" },
+        // Events are immutable and filtered natively by `timestamp` (with optional lookback overlap).
+        events: { mode: "native", anchorField: "timestamp" },
+        // Persons have `created_at` but no `updated_at`; edits to existing persons rely on full reconcile.
+        persons: { mode: "created-anchor", anchorField: "created_at" },
       },
       warning:
-        "Incremental substitutes $since/{{since}} in your HogQL. Queries without that placeholder still full-repull every poll — add the placeholder or use Full Refresh. Surveys, feature flags, experiments, and annotations only filter by created_at (edits need a full reconcile).",
+        "Incremental substitutes $since/{{since}} in your HogQL. Queries without that placeholder still full-repull every poll — add the placeholder or use Full Refresh. Surveys, feature flags, experiments, annotations, and persons only filter by created_at (edits need a full reconcile).",
     };
   }
 }
