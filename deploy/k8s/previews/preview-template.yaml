@@ -60,6 +60,22 @@ spec:
               value: "https://${PREVIEW_HOST}"
             - name: VITE_API_URL
               value: "https://${PREVIEW_HOST}/api"
+            - name: APPS_ORIGIN_BASE
+              value: ""
+            - name: DASHBOARD_ARTIFACT_STORE
+              value: "gcs"
+            - name: GCS_DASHBOARD_BUCKET
+              value: "mako-ai-prod-dashboard-artifacts"
+            - name: DASHBOARD_ARTIFACT_PREFIX
+              value: "dashboard-artifacts/prod"
+            - name: GOOGLE_APPLICATION_CREDENTIALS
+              value: "/var/secrets/google/key.json"
+            - name: DISABLE_SCHEDULED_SYNC
+              value: "true"
+            - name: DISABLE_WEBHOOK_PROCESSING
+              value: "true"
+            - name: LANGFUSE_RELEASE
+              value: "pr-${PR_NUMBER}"
             - name: REDIS_URL
               value: "redis://mako-valkey.mako.svc.cluster.local:6379"
             - name: HATCHET_API_URL
@@ -123,7 +139,14 @@ spec:
             - name: cnpg-ca
               mountPath: /etc/ssl/cnpg
               readOnly: true
+            - name: gcs-ro-key
+              mountPath: /var/secrets/google
+              readOnly: true
       volumes:
         - name: cnpg-ca
           secret:
             secretName: mako-pg-ca
+        - name: gcs-ro-key
+          secret:
+            secretName: mako-gcs-ro-key
+            optional: true

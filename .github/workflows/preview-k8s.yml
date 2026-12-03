@@ -128,7 +128,14 @@ jobs:
           IMAGE_REF: ${{ steps.vars.outputs.image_ref }}
           PREVIEW_HOST: ${{ steps.vars.outputs.preview_host }}
           PREVIEW_PG_DB: ${{ steps.vars.outputs.preview_pg_db }}
+          GHCR_ACTOR: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          kubectl create secret docker-registry ghcr-pull -n mako-previews \
+            --docker-server=ghcr.io \
+            --docker-username="${GHCR_ACTOR}" \
+            --docker-password="${GHCR_TOKEN}" \
+            --dry-run=client -o yaml | kubectl apply -f -
           envsubst < deploy/k8s/previews/preview-template.yaml | kubectl apply -f -
           kubectl rollout status "deploy/mako-pr-${PR_NUMBER}" -n mako-previews --timeout=180s
           kubectl get pods,svc -n mako-previews -l "mako.ai/pr-number=${PR_NUMBER}"
