@@ -53,6 +53,12 @@ overrides:
   # monaco-editor 0.55 pins dompurify 3.2.7 exactly (high advisory
   # GHSA-mrv2-3pqr-j5jr); Monaco only uses it to sanitize hover markdown.
   dompurify@<3.4.17: ^3.4.17
+  # Floor transitive prod advisories (cross-spawn via @ai-sdk/mcp, engine.io &
+  # ws via react-email>socket.io, tar via e2b's optional template-build helper).
+  'cross-spawn@>=7.0.0 <7.1.0': ^7.1.2
+  'engine.io@>=6.0.0 <6.6.12': ^6.6.13
+  'ws@>=8.0.0 <8.23.0': ^8.23.1
+  'e2b>tar': ^8.0.5
 # Audit exceptions. GHSA-fc5q-39xc-vjpf (picomatch ReDoS, high): docs-only
 # path via astro/starlight; remove when picomatch >4.0.7 ships a fix
 # (added 2026-11-17).
