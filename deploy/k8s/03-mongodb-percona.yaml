@@ -10,7 +10,7 @@ metadata:
   namespace: mako
 spec:
   crVersion: 1.23.1
-  image: percona/percona-server-mongodb:7.0.15-9
+  image: percona/percona-server-mongodb:8.0.38-16
   allowUnsafeConfigurations: false
   updateStrategy: SmartUpdate
   upgradeOptions:

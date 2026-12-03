@@ -69,7 +69,7 @@ services:
   # Local Valkey 8 (Redis-compatible drop-in) for rate limits, caching, and Inngest.
   #   REDIS_URL=redis://localhost:6379
   valkey:
-    image: valkey/valkey:8.0-alpine
+    image: valkey/valkey:9-alpine
     container_name: mako-valkey
     command: ["valkey-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
     ports:
