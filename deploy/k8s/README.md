@@ -13,8 +13,7 @@ Run the complete Mako stack on any Kubernetes cluster (Talos Linux, Hetzner Clou
 | **Hatchet** (`hatchet-stack 0.19.0`) | `04-hatchet-values.yaml` | Backed by CNPG Postgres (`SERVER_MSGQUEUE_KIND=postgres`, no RabbitMQ) |
 | **Self-Hosted Inngest** | `05-inngest.yaml` | Backed by CNPG `inngest` DB + Valkey |
 | **Mako Hono API** | `06-mako-api.yaml` | 2 warm replicas on port `8080`, `/health` probe |
-| **GitHub Actions ARC Runners** | `arc/` | Scale-to-zero `mako-k8s` runner scale set with low-priority class & DinD |
-| **PR Deploy Previews** | `previews/` | Ephemeral per-PR deployments in `mako-previews` namespace |
+| **PR Deploy Previews** | `previews/preview-template.yaml` | Ephemeral per-PR deployment template used by `.github/workflows/preview-k8s.yml` |
 
 ## Local Development First?
 
@@ -95,8 +94,6 @@ kubectl apply -f deploy/k8s/05-inngest.yaml
 kubectl apply -f deploy/k8s/06-mako-api.yaml
 ```
 
-## GitHub Actions ARC Runners & Ephemeral PR Previews
+## Ephemeral PR Previews
 
-See `deploy/k8s/arc/` and `deploy/k8s/previews/`:
-- ARC runners (`runs-on: mako-k8s`) scale `0 → 6` on-demand with `PriorityClass: mako-ci-low` and DinD enabled.
-- Each runner pod mounts the `mako-preview-deployer` ServiceAccount (RBAC scoped strictly to `mako-previews`), so `.github/workflows/preview-k8s.yml` deploys and cleans up PR previews in-cluster with zero kubeconfig secrets in GitHub.
+`.github/workflows/preview-k8s.yml` renders `deploy/k8s/previews/preview-template.yaml` into namespace `mako-previews` on each PR open/sync and deletes it on PR close. Cluster-specific ARC runner and RBAC manifests live in the private infrastructure repository.

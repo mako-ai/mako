@@ -1,5 +1,5 @@
-# CloudNativePG cluster for Mako (replaces mako-hatchet Cloud SQL + hosts Mako PG & Inngest DB)
-# Runs on OpenEBS ZFS LocalPV (16k recordsize, LZ4 compression).
+# CloudNativePG cluster for Mako (hosts Mako PG, Hatchet, and Inngest databases).
+# Uses the cluster's default StorageClass (e.g. openebs-zfs-pg on Talos/ZFS, gp3 on EKS, standard-rwo on GKE).
 # NOTE: Do NOT set shared_preload_libraries: pg_stat_statements — CNPG manages it automatically.
 ---
 apiVersion: postgresql.cnpg.io/v1
@@ -12,11 +12,10 @@ spec:
   imageName: ghcr.io/cloudnative-pg/postgresql:17.2
 
   storage:
-    storageClass: openebs-zfs-pg
+    # Omit storageClass to use the cluster default, or pin e.g. openebs-zfs-pg:
     size: 40Gi
 
   walStorage:
-    storageClass: openebs-zfs-pg
     size: 10Gi
 
   bootstrap:
