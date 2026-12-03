@@ -37,7 +37,7 @@ permissions:
   pull-requests: write
 
 env:
-  PREVIEW_DOMAIN: app.mako.ai
+  PREVIEW_DOMAIN: mako.ai
   IMAGE_REPO: ghcr.io/mako-ai/mako
 
 jobs:
@@ -66,7 +66,7 @@ jobs:
           fi
           echo "pr_number=${PR_NUM}" >> "$GITHUB_OUTPUT"
           echo "image_ref=${IMAGE_REPO}:pr-${PR_NUM}" >> "$GITHUB_OUTPUT"
-          echo "preview_host=preview-${PR_NUM}.${PREVIEW_DOMAIN}" >> "$GITHUB_OUTPUT"
+          echo "preview_host=pr-${PR_NUM}.${PREVIEW_DOMAIN}" >> "$GITHUB_OUTPUT"
           echo "has_migrations=${HAS_MIGRATIONS}" >> "$GITHUB_OUTPUT"
           echo "preview_pg_db=${PREVIEW_PG_DB}" >> "$GITHUB_OUTPUT"
           echo "PR #${PR_NUM} -> has_migrations=${HAS_MIGRATIONS}, db=${PREVIEW_PG_DB}"

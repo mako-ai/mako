@@ -9,7 +9,7 @@ metadata:
   namespace: mako
 spec:
   instances: 2
-  imageName: ghcr.io/cloudnative-pg/postgresql:17.2
+  imageName: ghcr.io/cloudnative-pg/postgresql:18
 
   storage:
     # Omit storageClass to use the cluster default, or pin e.g. openebs-zfs-pg:

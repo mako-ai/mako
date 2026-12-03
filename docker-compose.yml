@@ -27,7 +27,7 @@ services:
   # clashing with any local Postgres on 5432.
   #   POSTGRES_URL=postgresql://mako:mako@localhost:5433/mako
   postgres-platform:
-    image: pgvector/pgvector:pg17
+    image: pgvector/pgvector:pg18
     container_name: mako-postgres-platform
     ports:
       - "5433:5432"
