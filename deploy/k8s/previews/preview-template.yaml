@@ -39,6 +39,8 @@ spec:
         mako.ai/preview: "true"
         mako.ai/pr-number: "${PR_NUMBER}"
     spec:
+      imagePullSecrets:
+        - name: ghcr-pull
       containers:
         - name: mako-api
           image: ${IMAGE_REF}
@@ -48,6 +50,8 @@ spec:
           env:
             - name: NODE_ENV
               value: "production"
+            - name: NODE_EXTRA_CA_CERTS
+              value: "/etc/ssl/cnpg/ca.crt"
             - name: PORT
               value: "8080"
             - name: BASE_URL
@@ -83,7 +87,7 @@ spec:
                   name: mako-preview-shared-secrets
                   key: PG_APP_PASS
             - name: POSTGRES_URL
-              value: "postgresql://$(PG_APP_USER):$(PG_APP_PASS)@mako-pg-pooler-rw.mako.svc.cluster.local:5432/${PREVIEW_PG_DB}?sslmode=require"
+              value: "postgresql://$(PG_APP_USER):$(PG_APP_PASS)@mako-pg-rw.mako.svc.cluster.local:5432/${PREVIEW_PG_DB}?sslmode=require"
             - name: POSTGRES_DIRECT_URL
               value: "postgresql://$(PG_APP_USER):$(PG_APP_PASS)@mako-pg-rw.mako.svc.cluster.local:5432/${PREVIEW_PG_DB}?sslmode=require"
           envFrom:
@@ -115,3 +119,11 @@ spec:
               port: 8080
             initialDelaySeconds: 15
             periodSeconds: 15
+          volumeMounts:
+            - name: cnpg-ca
+              mountPath: /etc/ssl/cnpg
+              readOnly: true
+      volumes:
+        - name: cnpg-ca
+          secret:
+            secretName: mako-pg-ca
