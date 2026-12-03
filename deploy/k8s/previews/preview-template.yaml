@@ -44,6 +44,7 @@ spec:
       containers:
         - name: mako-api
           image: ${IMAGE_REF}
+          imagePullPolicy: Always
           ports:
             - containerPort: 8080
               name: http
