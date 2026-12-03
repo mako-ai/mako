@@ -50,6 +50,10 @@ spec:
           env:
             - name: NODE_ENV
               value: "production"
+            - name: MAKO_ENV
+              value: "pr-${PR_NUMBER}"
+            - name: LANGFUSE_TRACING_ENVIRONMENT
+              value: "pr-${PR_NUMBER}"
             - name: NODE_EXTRA_CA_CERTS
               value: "/etc/ssl/cnpg/ca.crt"
             - name: PORT
