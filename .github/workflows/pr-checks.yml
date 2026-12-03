@@ -20,6 +20,8 @@ jobs:
   lint:
     name: Lint
     runs-on: mako-k8s
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
     steps:
       - uses: actions/checkout@v5
       - uses: pnpm/action-setup@v5
