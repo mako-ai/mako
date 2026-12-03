@@ -5,13 +5,12 @@ name: Deploy Production (mako-k8s)
 #   the same prebuilt workspace + Docker Buildx + GCP auth pattern as deploy-app.yml
 #   (skipped when an explicit `image_tag` input is provided).
 # - Updates deploy/mako-api in namespace `mako-prod` and waits for rollout.
-# - Verifies https://prod-k8s.mako.ai/health after rollout.
+# - Verifies https://app.mako.ai/health after rollout.
 
 on:
-  # Enable automatic deploys on master once DNS cutover is complete:
-  # push:
-  #   branches:
-  #     - master
+  push:
+    branches:
+      - master
   workflow_dispatch:
     inputs:
       image_tag:
@@ -22,7 +21,7 @@ on:
       enable_crons:
         description: "Enable scheduled syncs and webhook processing in mako-prod"
         required: false
-        default: false
+        default: true
         type: boolean
 
 concurrency:
@@ -49,7 +48,7 @@ jobs:
     runs-on: mako-k8s
     environment:
       name: production
-      url: https://prod-k8s.mako.ai
+      url: https://app.mako.ai
     steps:
       - name: Resolve release parameters
         id: vars
@@ -65,10 +64,10 @@ jobs:
             TAG="${GITHUB_SHA}"
             SKIP_BUILD="false"
           fi
-          if [ "${INPUT_ENABLE_CRONS}" = "true" ]; then
-            DISABLE_CRONS="false"
-          else
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ "${INPUT_ENABLE_CRONS}" = "false" ]; then
             DISABLE_CRONS="true"
+          else
+            DISABLE_CRONS="false"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "skip_build=${SKIP_BUILD}" >> "$GITHUB_OUTPUT"
@@ -186,7 +185,7 @@ jobs:
       - name: Verify production health endpoint
         run: |
           set -euo pipefail
-          HEALTH_URL="https://prod-k8s.mako.ai/health"
+          HEALTH_URL="https://app.mako.ai/health"
           echo "Verifying ${HEALTH_URL}..."
           for attempt in 1 2 3 4 5 6; do
             if BODY=$(curl -fsSL --max-time 10 "${HEALTH_URL}"); then
