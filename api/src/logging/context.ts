@@ -1,6 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { randomBytes } from "node:crypto";
 import { getLogger, withContext } from "@logtape/logtape";
 import type { Context, Next } from "hono";
+import { routePath } from "hono/route";
 
 /**
  * A URL as it may be logged. A workflow's webhook URL ends in its secret
@@ -53,6 +55,8 @@ export interface RequestContext {
   path: string;
   /** Request start time */
   startTime: number;
+  /** Accumulated high-cardinality fields emitted on the canonical wide event */
+  wideEvent?: Record<string, unknown>;
 }
 
 /**
@@ -88,14 +92,26 @@ export const requestContextStorage = new AsyncLocalStorage<RequestContext>();
 
 /**
  * Extracts trace ID from distributed tracing headers
- * Supports X-Cloud-Trace-Context format: TRACE_ID/SPAN_ID;o=TRACE_TRUE
- * Also checks X-Trace-Id and X-Request-Id as fallbacks
+ * Supports:
+ * - W3C Trace Context (`traceparent`: `00-<traceId>-<spanId>-<flags>`)
+ * - GCP (`X-Cloud-Trace-Context`: `TRACE_ID/SPAN_ID;o=TRACE_TRUE`)
+ * - Custom (`X-Trace-Id`)
+ * Falls back to generating a 32-hex trace ID so every wide event is traceable.
  */
 function parseTraceContext(
+  traceparentHeader: string | undefined,
   cloudTraceHeader: string | undefined,
   traceIdHeader: string | undefined,
-): { traceId?: string; spanId?: string } {
-  // Try X-Cloud-Trace-Context first (GCP format)
+): { traceId: string; spanId?: string } {
+  // 1. W3C traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+  if (traceparentHeader) {
+    const parts = traceparentHeader.trim().split("-");
+    if (parts.length >= 3 && parts[1] && parts[2]) {
+      return { traceId: parts[1], spanId: parts[2] };
+    }
+  }
+
+  // 2. X-Cloud-Trace-Context (GCP format)
   if (cloudTraceHeader) {
     const parts = cloudTraceHeader.split("/");
     const traceId = parts[0];
@@ -104,15 +120,18 @@ function parseTraceContext(
       const spanParts = parts[1].split(";");
       spanId = spanParts[0];
     }
-    return { traceId, spanId };
+    if (traceId) {
+      return { traceId, spanId };
+    }
   }
 
-  // Fall back to X-Trace-Id (common header)
+  // 3. X-Trace-Id (common header)
   if (traceIdHeader) {
     return { traceId: traceIdHeader };
   }
 
-  return {};
+  // 4. Generate a W3C-compatible 128-bit hex trace ID
+  return { traceId: randomBytes(16).toString("hex") };
 }
 
 /**
@@ -186,6 +205,7 @@ export function loggingMiddleware(options: HttpLoggingOptions = {}) {
 
     // Parse trace context from distributed tracing headers
     const { traceId, spanId } = parseTraceContext(
+      c.req.header("traceparent"),
       c.req.header("x-cloud-trace-context"),
       c.req.header("x-trace-id"),
     );
@@ -201,20 +221,88 @@ export function loggingMiddleware(options: HttpLoggingOptions = {}) {
       method: c.req.method,
       path: withoutSecrets(c.req.path),
       startTime,
+      wideEvent: {},
     };
 
-    // Set response header for request tracking
+    // Set response headers for request & trace correlation
     c.header("x-request-id", requestId);
+    c.header("x-trace-id", traceId);
 
     // Run the request within the logging context
     // IMPORTANT: Pass the same context object reference to both withContext and
-    // requestContextStorage so that enrichContextWithUser/enrichContextWithWorkspace
-    // mutations are visible to LogTape's implicit context
+    // requestContextStorage so that enrichContextWithUser/enrichContextWithWorkspace/
+    // addWideEventFields mutations are visible to LogTape's implicit context
     return withContext(
       context as unknown as Record<string, unknown>,
       async () => {
         // Store context for other middleware to enrich (same object reference)
         requestContextStorage.enterWith(context);
+
+        const buildWideEventBase = (duration: number, status?: number) => {
+          let matchedRoute: string | undefined;
+          try {
+            matchedRoute = routePath(c);
+          } catch {
+            matchedRoute = undefined;
+          }
+          const remoteIp =
+            c.req.header("cf-connecting-ip") ||
+            c.req.header("x-forwarded-for");
+          const userAgent = c.req.header("user-agent");
+          const contentLength = c.res.headers.get("content-length");
+          const responseBytes =
+            contentLength && !Number.isNaN(Number(contentLength))
+              ? Number(contentLength)
+              : undefined;
+          const statusClass =
+            status !== undefined ? `${Math.floor(status / 100)}xx` : undefined;
+          const outcome =
+            status === undefined
+              ? "error"
+              : status >= 500
+                ? "server_error"
+                : status >= 400
+                  ? "client_error"
+                  : "ok";
+
+          return {
+            ...(context.wideEvent || {}),
+            event_type: "http.request",
+            outcome,
+            request_id: requestId,
+            requestId,
+            trace_id: traceId,
+            traceId,
+            span_id: spanId,
+            spanId,
+            user_id: context.userId,
+            userId: context.userId,
+            workspace_id: context.workspaceId,
+            workspaceId: context.workspaceId,
+            workflow: context.workflow,
+            workflow_run_id: context.workflowRun?.runId,
+            workflow_step: context.workflowRun?.step,
+            workflow_worker: context.workflowWorker,
+            system: context.system,
+            http_method: context.method,
+            http_path: context.path,
+            http_route: matchedRoute || context.path,
+            http_status: status,
+            http_status_class: statusClass,
+            remote_ip: remoteIp,
+            user_agent: userAgent,
+            response_bytes: responseBytes,
+            duration_ms: duration,
+            duration,
+            httpRequest: {
+              requestMethod: context.method,
+              requestUrl: withoutSecrets(c.req.url),
+              ...(status !== undefined ? { status } : {}),
+              userAgent,
+              remoteIp,
+            },
+          };
+        };
 
         try {
           await next();
@@ -229,7 +317,7 @@ export function loggingMiddleware(options: HttpLoggingOptions = {}) {
             return;
           }
 
-          // Canonical log line: "METHOD /path STATUS DURATIONms"
+          // Canonical wide event: "METHOD /path STATUS DURATIONms"
           // Add [SLOW] tag for requests exceeding threshold
           const isSlow = duration >= slowThreshold;
           const slowTag = isSlow ? " [SLOW]" : "";
@@ -245,45 +333,19 @@ export function loggingMiddleware(options: HttpLoggingOptions = {}) {
           getHttpLogger()[logLevel](
             `${method} ${path} ${status} ${duration}ms${slowTag}`,
             {
-              requestId,
-              traceId,
-              spanId,
-              userId: context.userId,
-              workspaceId: context.workspaceId,
-              httpRequest: {
-                requestMethod: method,
-                requestUrl: withoutSecrets(c.req.url),
-                status,
-                userAgent: c.req.header("user-agent"),
-                remoteIp:
-                  c.req.header("x-forwarded-for") ||
-                  c.req.header("cf-connecting-ip"),
-              },
-              duration,
+              ...buildWideEventBase(duration, status),
               slow: isSlow || undefined,
             },
           );
         } catch (error) {
           const duration = Date.now() - startTime;
           const { method, path } = context;
+          recordWideEventError(error);
 
-          // Always log errors with full context
+          // Always log errors with full wide-event context
           getHttpLogger().error(`${method} ${path} ERROR ${duration}ms`, {
-            requestId,
-            traceId,
-            spanId,
-            userId: context.userId,
-            workspaceId: context.workspaceId,
+            ...buildWideEventBase(duration),
             error,
-            httpRequest: {
-              requestMethod: method,
-              requestUrl: withoutSecrets(c.req.url),
-              userAgent: c.req.header("user-agent"),
-              remoteIp:
-                c.req.header("x-forwarded-for") ||
-                c.req.header("cf-connecting-ip"),
-            },
-            duration,
           });
 
           throw error;
@@ -330,6 +392,68 @@ export function enrichContextWithWorkspace(workspaceId: string): void {
   const context = requestContextStorage.getStore();
   if (context) {
     context.workspaceId = workspaceId;
+  }
+}
+
+/**
+ * Attach arbitrary high-cardinality attributes to the current request's
+ * canonical wide event (emitted once at request completion).
+ */
+export function addWideEventFields(fields: Record<string, unknown>): void {
+  const context = requestContextStorage.getStore();
+  if (!context) return;
+  if (!context.wideEvent) {
+    context.wideEvent = {};
+  }
+  for (const [key, value] of Object.entries(fields)) {
+    if (value !== undefined) {
+      context.wideEvent[key] = value;
+    }
+  }
+}
+
+/**
+ * Increment a numeric counter on the current request's canonical wide event
+ * (e.g. `db_queries`, `db_duration_ms`, `ai_tokens_total`, `tool_calls`).
+ */
+export function incrementWideEventCounter(key: string, delta = 1): void {
+  const context = requestContextStorage.getStore();
+  if (!context) return;
+  if (!context.wideEvent) {
+    context.wideEvent = {};
+  }
+  const current = context.wideEvent[key];
+  context.wideEvent[key] =
+    typeof current === "number" ? current + delta : delta;
+}
+
+/**
+ * Record structured error metadata onto the current request's wide event.
+ * Useful in Hono `app.onError` handlers that convert thrown errors into JSON responses.
+ */
+export function recordWideEventError(error: unknown, code?: string): void {
+  const fields: Record<string, unknown> = {};
+  if (error instanceof Error) {
+    fields.error_name = error.name;
+    fields.error_message = error.message;
+    const errCode =
+      code ?? (error as Error & { code?: string | number }).code;
+    if (errCode !== undefined) {
+      fields.error_code = String(errCode);
+    }
+  } else if (typeof error === "string") {
+    fields.error_name = "Error";
+    fields.error_message = error;
+    if (code) fields.error_code = code;
+  } else if (error && typeof error === "object") {
+    const obj = error as Record<string, unknown>;
+    if (typeof obj.name === "string") fields.error_name = obj.name;
+    if (typeof obj.message === "string") fields.error_message = obj.message;
+    const errCode = code ?? obj.code;
+    if (errCode !== undefined) fields.error_code = String(errCode);
+  }
+  if (Object.keys(fields).length > 0) {
+    addWideEventFields(fields);
   }
 }
 

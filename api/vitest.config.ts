@@ -26,6 +26,7 @@ export default defineConfig({
       // ChatGPT through the edge: discovery → login → consent → iss → refresh.
       "src/routes/mcp-oauth-chatgpt-flow.test.ts",
       "src/middleware/csp.test.ts",
+      "src/logging/context.test.ts",
       "src/integrations/github/**/*.test.ts",
       "src/routes/dbt.routes.integration.test.ts",
       "src/routes/connector-reveal-secret.test.ts",
