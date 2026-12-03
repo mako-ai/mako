@@ -72,6 +72,20 @@ spec:
               value: "/api/inngest"
             - name: MAKO_CONTROL_PLANE_PG_ACTIVE
               value: "true"
+            - name: PG_APP_USER
+              valueFrom:
+                secretKeyRef:
+                  name: mako-preview-shared-secrets
+                  key: PG_APP_USER
+            - name: PG_APP_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: mako-preview-shared-secrets
+                  key: PG_APP_PASS
+            - name: POSTGRES_URL
+              value: "postgresql://$(PG_APP_USER):$(PG_APP_PASS)@mako-pg-pooler-rw.mako.svc.cluster.local:5432/${PREVIEW_PG_DB}?sslmode=require"
+            - name: POSTGRES_DIRECT_URL
+              value: "postgresql://$(PG_APP_USER):$(PG_APP_PASS)@mako-pg-rw.mako.svc.cluster.local:5432/${PREVIEW_PG_DB}?sslmode=require"
           envFrom:
             - secretRef:
                 name: mako-preview-shared-secrets
