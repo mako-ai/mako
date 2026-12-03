@@ -1,0 +1,103 @@
+# Ephemeral PR preview template rendered via envsubst by `.github/workflows/preview-k8s.yml`.
+# Required env vars: PR_NUMBER, IMAGE_REF, PREVIEW_HOST
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mako-pr-${PR_NUMBER}
+  namespace: mako-previews
+  labels:
+    app: mako-pr-${PR_NUMBER}
+    mako.ai/preview: "true"
+    mako.ai/pr-number: "${PR_NUMBER}"
+spec:
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+  selector:
+    app: mako-pr-${PR_NUMBER}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mako-pr-${PR_NUMBER}
+  namespace: mako-previews
+  labels:
+    app: mako-pr-${PR_NUMBER}
+    mako.ai/preview: "true"
+    mako.ai/pr-number: "${PR_NUMBER}"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mako-pr-${PR_NUMBER}
+  template:
+    metadata:
+      labels:
+        app: mako-pr-${PR_NUMBER}
+        mako.ai/preview: "true"
+        mako.ai/pr-number: "${PR_NUMBER}"
+    spec:
+      containers:
+        - name: mako-api
+          image: ${IMAGE_REF}
+          ports:
+            - containerPort: 8080
+              name: http
+          env:
+            - name: NODE_ENV
+              value: "production"
+            - name: PORT
+              value: "8080"
+            - name: BASE_URL
+              value: "https://${PREVIEW_HOST}"
+            - name: CLIENT_URL
+              value: "https://${PREVIEW_HOST}"
+            - name: VITE_API_URL
+              value: "https://${PREVIEW_HOST}/api"
+            - name: REDIS_URL
+              value: "redis://mako-valkey.mako.svc.cluster.local:6379"
+            - name: HATCHET_API_URL
+              value: "http://hatchet-api.mako.svc.cluster.local:8080"
+            - name: HATCHET_CLIENT_HOST_PORT
+              value: "hatchet-engine.mako.svc.cluster.local:7070"
+            - name: HATCHET_CLIENT_TLS_STRATEGY
+              value: "none"
+            - name: INNGEST_BASE_URL
+              value: "http://mako-inngest.mako.svc.cluster.local:8288"
+            - name: INNGEST_SERVE_ORIGIN
+              value: "http://mako-pr-${PR_NUMBER}.mako-previews.svc.cluster.local"
+            - name: INNGEST_SERVE_PATH
+              value: "/api/inngest"
+            - name: MAKO_CONTROL_PLANE_PG_ACTIVE
+              value: "true"
+          envFrom:
+            - secretRef:
+                name: mako-preview-shared-secrets
+                optional: true
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1"
+              memory: "2Gi"
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            failureThreshold: 30
+            periodSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 15
+            periodSeconds: 15

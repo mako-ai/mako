@@ -1,0 +1,57 @@
+# Helm values for hatchet/hatchet-stack (chart 0.19.0, engine v0.107.0) on mako-k8s.
+# Backed by CloudNativePG (mako-pg-rw.mako.svc.cluster.local:5432/hatchet) — no Cloud SQL, no RabbitMQ.
+# Mirrors Mako's production GKE tuning (2 API + 2 engine replicas, patient probes, Caddy ClusterIP).
+#
+# Install/upgrade:
+#   helm upgrade --install hatchet hatchet/hatchet-stack --version 0.19.0 -n mako \
+#     -f k8s/apps/mako-stack/04-hatchet-values.yaml \
+#     --set-string "sharedConfig.env.DATABASE_URL=${HATCHET_DATABASE_URL}" \
+#     --set-string "sharedConfig.defaultAdminPassword=${HATCHET_ADMIN_PASSWORD}"
+sharedConfig:
+  image:
+    tag: "v0.107.0"
+  serverUrl: "http://hatchet-api.mako.svc.cluster.local:8080"
+  serverAuthCookieDomain: "localhost:8080"
+  serverAuthCookieInsecure: "t"
+  serverAuthSetEmailVerified: "t"
+  serverAuthBasicAuthEnabled: "t"
+  grpcBroadcastAddress: "hatchet-engine.mako.svc.cluster.local:7070"
+  grpcInsecure: "t"
+  defaultAdminEmail: "workflows-admin@mako.ai"
+  env:
+    SERVER_MSGQUEUE_KIND: "postgres"
+
+api:
+  replicaCount: 2
+  podDisruptionBudget:
+    minAvailable: 1
+  health:
+    spec:
+      livenessProbe:
+        timeoutSeconds: 5
+        failureThreshold: 12
+      readinessProbe:
+        timeoutSeconds: 5
+
+engine:
+  replicaCount: 2
+  podDisruptionBudget:
+    minAvailable: 1
+  health:
+    spec:
+      livenessProbe:
+        timeoutSeconds: 5
+        failureThreshold: 12
+      readinessProbe:
+        timeoutSeconds: 5
+
+postgres:
+  enabled: false
+
+rabbitmq:
+  enabled: false
+
+caddy:
+  enabled: true
+  service:
+    type: ClusterIP

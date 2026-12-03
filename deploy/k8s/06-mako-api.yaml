@@ -1,0 +1,129 @@
+# Mako Hono API (migrated from mako-ai-prod Cloud Run, port 8080, 2 warm replicas)
+# Wired to in-cluster CNPG Postgres, Valkey, Percona MongoDB, Hatchet, and Inngest.
+#
+# Prerequisites:
+#   - Secret `gcp-gar-pull` (docker-registry) for europe-west1-docker.pkg.dev
+#   - Secret `mako-api-secrets` (envFrom) containing DATABASE_URL (Mongo), POSTGRES_URL,
+#     POSTGRES_DIRECT_URL, ENCRYPTION_KEY, SESSION_SECRET, HATCHET_ADMIN_PASSWORD,
+#     INNGEST_EVENT_KEY, INNGEST_SIGNING_KEY, and optional OAuth/AI/Stripe keys.
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mako-api
+  namespace: mako
+  labels:
+    app: mako-api
+spec:
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+  selector:
+    app: mako-api
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: mako-api-pdb
+  namespace: mako
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: mako-api
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mako-api
+  namespace: mako
+  labels:
+    app: mako-api
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: mako-api
+  template:
+    metadata:
+      labels:
+        app: mako-api
+    spec:
+      # Uncomment if pulling from a private registry (e.g. GAR / private GHCR):
+      # imagePullSecrets:
+      #   - name: gcp-gar-pull
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: mako-api
+                topologyKey: kubernetes.io/hostname
+      containers:
+        - name: mako-api
+          image: ghcr.io/mako-ai/mako:latest
+          ports:
+            - containerPort: 8080
+              name: http
+          env:
+            - name: NODE_ENV
+              value: "production"
+            - name: PORT
+              value: "8080"
+            - name: REDIS_URL
+              value: "redis://mako-valkey.mako.svc.cluster.local:6379"
+            - name: HATCHET_API_URL
+              value: "http://hatchet-api.mako.svc.cluster.local:8080"
+            - name: HATCHET_CLIENT_HOST_PORT
+              value: "hatchet-engine.mako.svc.cluster.local:7070"
+            - name: HATCHET_CLIENT_TLS_STRATEGY
+              value: "none"
+            - name: INNGEST_BASE_URL
+              value: "http://mako-inngest.mako.svc.cluster.local:8288"
+            - name: INNGEST_SERVE_ORIGIN
+              value: "http://mako-api.mako.svc.cluster.local:8080"
+            - name: INNGEST_SERVE_PATH
+              value: "/api/inngest"
+            - name: MAKO_CONTROL_PLANE_PG_ACTIVE
+              value: "true"
+            - name: BASE_URL
+              value: "https://app.mako.ai"
+            - name: CLIENT_URL
+              value: "https://app.mako.ai"
+            - name: VITE_API_URL
+              value: "https://app.mako.ai/api"
+            - name: APPS_ORIGIN_BASE
+              value: "https://makousercontent.com"
+          envFrom:
+            - secretRef:
+                name: mako-api-secrets
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2"
+              memory: "4Gi"
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            failureThreshold: 30
+            periodSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 15
+            periodSeconds: 15
+            timeoutSeconds: 5

@@ -1,0 +1,40 @@
+# Percona Server for MongoDB (managed by percona/psmdb-operator)
+# Replaces MongoDB Atlas for Mako's current Mongo workloads.
+# 3-member replica set (rs0) on OpenEBS ZFS LocalPV; antiAffinityTopologyKey: none
+# allows scheduling all 3 members cleanly across 2+ nodes (spreads automatically on 3+ nodes).
+---
+apiVersion: psmdb.percona.com/v1
+kind: PerconaServerMongoDB
+metadata:
+  name: mako-mongo
+  namespace: mako
+spec:
+  crVersion: 1.23.1
+  image: percona/percona-server-mongodb:7.0.15-9
+  allowUnsafeConfigurations: false
+  updateStrategy: SmartUpdate
+  upgradeOptions:
+    apply: disabled
+    schedule: "0 2 * * *"
+  tls:
+    mode: preferTLS
+  sharding:
+    enabled: false
+  replsets:
+    - name: rs0
+      size: 3
+      affinity:
+        antiAffinityTopologyKey: none
+      resources:
+        requests:
+          cpu: "250m"
+          memory: "512Mi"
+        limits:
+          cpu: "2"
+          memory: "2Gi"
+      volumeSpec:
+        persistentVolumeClaim:
+          storageClassName: openebs-zfs-pg
+          resources:
+            requests:
+              storage: 15Gi

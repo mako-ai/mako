@@ -1,0 +1,49 @@
+# Namespace & least-privilege RBAC for ephemeral PR deploy previews on mako-k8s.
+# ARC runners mount `mako-preview-deployer` and deploy/clean up previews directly in-cluster.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mako-previews
+  labels:
+    app.kubernetes.io/part-of: mako-previews
+    pod-security.kubernetes.io/enforce: baseline
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mako-preview-deployer
+  namespace: arc-runners
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: mako-preview-deployer
+  namespace: mako-previews
+rules:
+  - apiGroups: ["", "apps", "networking.k8s.io", "batch", "policy"]
+    resources:
+      - deployments
+      - services
+      - configmaps
+      - secrets
+      - pods
+      - pods/log
+      - jobs
+      - ingresses
+      - poddisruptionbudgets
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: mako-preview-deployer
+  namespace: mako-previews
+subjects:
+  - kind: ServiceAccount
+    name: mako-preview-deployer
+    namespace: arc-runners
+roleRef:
+  kind: Role
+  name: mako-preview-deployer
+  apiGroup: rbac.authorization.k8s.io

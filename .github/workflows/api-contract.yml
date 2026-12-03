@@ -31,7 +31,7 @@ on:
 jobs:
   contract:
     name: OpenAPI contract + drift check
-    runs-on: ubuntu-latest
+    runs-on: mako-k8s
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -80,7 +80,7 @@ jobs:
 
   api-tests:
     name: API tests (tsx + vitest)
-    runs-on: ubuntu-latest
+    runs-on: mako-k8s
     steps:
       - name: Checkout
         uses: actions/checkout@v5
