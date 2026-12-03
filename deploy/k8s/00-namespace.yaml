@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mako
+  labels:
+    app.kubernetes.io/part-of: mako-stack
+    # Hatchet's setup/migration Helm Jobs request SYS_PTRACE, which requires privileged PSA on Talos
+    pod-security.kubernetes.io/enforce: privileged

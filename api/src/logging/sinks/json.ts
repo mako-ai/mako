@@ -160,7 +160,11 @@ export function getJsonSink(options: JsonSinkOptions = {}): Sink {
     process.env.K_REVISION ||
     process.env.SERVICE_VERSION ||
     "dev";
-  const environment = process.env.NODE_ENV || "development";
+  const environment =
+    process.env.MAKO_ENV ||
+    process.env.LANGFUSE_TRACING_ENVIRONMENT ||
+    process.env.NODE_ENV ||
+    "development";
 
   // Detect if we're running on GCP (add Google-specific fields)
   const isGCP = !!(process.env.K_SERVICE || process.env.GOOGLE_CLOUD_PROJECT);

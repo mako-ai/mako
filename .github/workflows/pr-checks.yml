@@ -19,7 +19,9 @@ concurrency:
 jobs:
   lint:
     name: Lint
-    runs-on: ubuntu-latest
+    runs-on: mako-k8s
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
     steps:
       - uses: actions/checkout@v5
       - uses: pnpm/action-setup@v5
@@ -33,7 +35,7 @@ jobs:
 
   typecheck:
     name: Typecheck (api incl. tests, app)
-    runs-on: ubuntu-latest
+    runs-on: mako-k8s
     env:
       NODE_OPTIONS: --max-old-space-size=7168
     steps:
@@ -57,7 +59,7 @@ jobs:
 
   connectors:
     name: Connector folders (typecheck, format, conformance)
-    runs-on: ubuntu-latest
+    runs-on: mako-k8s
     steps:
       - uses: actions/checkout@v5
       - uses: pnpm/action-setup@v5
@@ -76,7 +78,7 @@ jobs:
 
   audit:
     name: Dependency audit (prod, high+)
-    runs-on: ubuntu-latest
+    runs-on: mako-k8s
     steps:
       - uses: actions/checkout@v5
       - uses: pnpm/action-setup@v5

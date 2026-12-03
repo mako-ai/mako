@@ -31,7 +31,7 @@ on:
 jobs:
   contract:
     name: OpenAPI contract + drift check
-    runs-on: ubuntu-latest
+    runs-on: mako-k8s
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -47,6 +47,12 @@ jobs:
           # which is TypeScript loaded without a build step (type stripping).
           node-version-file: .nvmrc
           cache: pnpm
+
+      - name: Ensure xz-utils is installed (for connector runtime tar.xz)
+        run: |
+          if ! command -v xz >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq xz-utils
+          fi
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -80,7 +86,7 @@ jobs:
 
   api-tests:
     name: API tests (tsx + vitest)
-    runs-on: ubuntu-latest
+    runs-on: mako-k8s
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -96,6 +102,12 @@ jobs:
           # which is TypeScript loaded without a build step (type stripping).
           node-version-file: .nvmrc
           cache: pnpm
+
+      - name: Ensure xz-utils is installed (for connector runtime tar.xz)
+        run: |
+          if ! command -v xz >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq xz-utils
+          fi
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile

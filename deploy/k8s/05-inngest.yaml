@@ -1,0 +1,100 @@
+# Self-hosted Inngest Server backed by CNPG Postgres (`inngest` DB) + Valkey (`mako-valkey:6379`).
+# Syncs functions from Mako Hono API at http://mako-api.mako.svc.cluster.local:8080/api/inngest.
+#
+# Prerequisites:
+#   Secret `mako-inngest-secrets` in namespace `mako` with keys:
+#     - POSTGRES_URI   (postgres://mako:<pass>@mako-pg-rw.mako.svc.cluster.local:5432/inngest?sslmode=require)
+#     - EVENT_KEY      (hex key matching Mako API INNGEST_EVENT_KEY)
+#     - SIGNING_KEY    (hex key matching Mako API INNGEST_SIGNING_KEY)
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mako-inngest
+  namespace: mako
+  labels:
+    app: mako-inngest
+spec:
+  ports:
+    - name: http
+      port: 8288
+      targetPort: 8288
+    - name: connect
+      port: 8289
+      targetPort: 8289
+  selector:
+    app: mako-inngest
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mako-inngest
+  namespace: mako
+  labels:
+    app: mako-inngest
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: mako-inngest
+  template:
+    metadata:
+      labels:
+        app: mako-inngest
+    spec:
+      containers:
+        - name: inngest
+          image: inngest/inngest:latest
+          args:
+            - inngest
+            - start
+            - --host
+            - "0.0.0.0"
+            - --port
+            - "8288"
+            - --redis-uri
+            - "redis://mako-valkey.mako.svc.cluster.local:6379"
+            - --sdk-url
+            - "http://mako-api.mako.svc.cluster.local:8080/api/inngest"
+          env:
+            - name: INNGEST_POSTGRES_URI
+              valueFrom:
+                secretKeyRef:
+                  name: mako-inngest-secrets
+                  key: POSTGRES_URI
+            - name: INNGEST_EVENT_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: mako-inngest-secrets
+                  key: EVENT_KEY
+            - name: INNGEST_SIGNING_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: mako-inngest-secrets
+                  key: SIGNING_KEY
+          ports:
+            - containerPort: 8288
+              name: http
+            - containerPort: 8289
+              name: connect
+          resources:
+            requests:
+              cpu: "200m"
+              memory: "256Mi"
+            limits:
+              cpu: "2"
+              memory: "1Gi"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8288
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8288
+            initialDelaySeconds: 15
+            periodSeconds: 15

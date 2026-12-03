@@ -1,0 +1,84 @@
+# Self-hosted Valkey 8.0 (Redis-compatible drop-in replacing GCP Memorystore mako-redis)
+# Used by both Mako API (rate limits / session cache) and self-hosted Inngest (queue / state).
+# Uses maxmemory-policy=noeviction so Inngest queue keys are never evicted.
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mako-valkey
+  namespace: mako
+  labels:
+    app: mako-valkey
+spec:
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: 6379
+  selector:
+    app: mako-valkey
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: mako-valkey
+  namespace: mako
+spec:
+  serviceName: mako-valkey
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mako-valkey
+  template:
+    metadata:
+      labels:
+        app: mako-valkey
+    spec:
+      containers:
+        - name: valkey
+          image: valkey/valkey:9-alpine
+          args:
+            - valkey-server
+            - --appendonly
+            - "yes"
+            - --appendfsync
+            - everysec
+            - --maxmemory
+            - 1536mb
+            - --maxmemory-policy
+            - noeviction
+            - --save
+            - "900 1"
+            - --save
+            - "300 10"
+          ports:
+            - containerPort: 6379
+              name: redis
+          resources:
+            requests:
+              cpu: "200m"
+              memory: "512Mi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          readinessProbe:
+            exec:
+              command: ["valkey-cli", "ping"]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["valkey-cli", "ping"]
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        # Omit storageClassName to use the cluster default StorageClass
+        resources:
+          requests:
+            storage: 5Gi

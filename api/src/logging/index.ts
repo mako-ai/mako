@@ -16,6 +16,9 @@ export {
   enrichContextWithWorkflow,
   enrichContextWithWorkflowRun,
   enrichContextWithWorkflowWorker,
+  addWideEventFields,
+  incrementWideEventCounter,
+  recordWideEventError,
   getRequestContext,
 } from "./context";
 export type { RequestContext, HttpLoggingOptions } from "./context";

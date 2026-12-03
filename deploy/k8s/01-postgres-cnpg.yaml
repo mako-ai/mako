@@ -1,0 +1,90 @@
+# CloudNativePG cluster for Mako (hosts Mako PG, Hatchet, and Inngest databases).
+# Uses the cluster's default StorageClass (e.g. openebs-zfs-pg on Talos/ZFS, gp3 on EKS, standard-rwo on GKE).
+# NOTE: Do NOT set shared_preload_libraries: pg_stat_statements — CNPG manages it automatically.
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: mako-pg
+  namespace: mako
+spec:
+  instances: 2
+  imageName: ghcr.io/cloudnative-pg/postgresql:18
+
+  storage:
+    # Omit storageClass to use the cluster default, or pin e.g. openebs-zfs-pg:
+    size: 40Gi
+
+  walStorage:
+    size: 10Gi
+
+  bootstrap:
+    initdb:
+      database: mako
+      owner: mako
+      postInitSQL:
+        - CREATE EXTENSION IF NOT EXISTS pgcrypto;
+        - CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+
+  postgresql:
+    parameters:
+      max_connections: "400"
+      shared_buffers: "1GB"
+      effective_cache_size: "3GB"
+      maintenance_work_mem: "256MB"
+      work_mem: "16MB"
+      wal_compression: "lz4"
+      checkpoint_completion_target: "0.9"
+      random_page_cost: "1.1"
+      effective_io_concurrency: "200"
+
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "1536Mi"
+    limits:
+      cpu: "4"
+      memory: "4Gi"
+
+  affinity:
+    podAntiAffinityType: preferred
+    topologyKey: kubernetes.io/hostname
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Database
+metadata:
+  name: mako-pg-hatchet
+  namespace: mako
+spec:
+  name: hatchet
+  owner: mako
+  cluster:
+    name: mako-pg
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Database
+metadata:
+  name: mako-pg-inngest
+  namespace: mako
+spec:
+  name: inngest
+  owner: mako
+  cluster:
+    name: mako-pg
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Pooler
+metadata:
+  name: mako-pg-pooler-rw
+  namespace: mako
+spec:
+  cluster:
+    name: mako-pg
+  instances: 2
+  type: rw
+  pgbouncer:
+    poolMode: transaction
+    parameters:
+      max_client_conn: "1000"
+      default_pool_size: "40"
+      ignore_startup_parameters: "extra_float_digits,options"

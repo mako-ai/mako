@@ -21,16 +21,18 @@ import {
   W3CBaggagePropagator,
   W3CTraceContextPropagator,
 } from "@opentelemetry/core";
-import { TracerProvider } from "@opentelemetry/sdk-trace";
+import { TracerProvider, type SpanProcessor } from "@opentelemetry/sdk-trace";
 import { LangfuseSpanProcessor } from "@langfuse/otel";
 import { LegacyOpenTelemetry } from "@ai-sdk/otel";
 import { registerTelemetry } from "ai";
 import { loggers } from "../logging";
+import { OtlpHttpJsonSpanProcessor } from "./tempo-exporter";
 
 const logger = loggers.app();
 
 let provider: TracerProvider | null = null;
 let spanProcessor: LangfuseSpanProcessor | null = null;
+let otlpProcessor: OtlpHttpJsonSpanProcessor | null = null;
 
 /**
  * Redact obvious secrets before any input/output/metadata leaves the process.
@@ -76,10 +78,11 @@ export function initLangfuseTracing(): boolean {
   const publicKey = process.env.LANGFUSE_PUBLIC_KEY;
   const secretKey = process.env.LANGFUSE_SECRET_KEY;
   const baseUrl = process.env.LANGFUSE_BASE_URL;
+  const otlpEndpoint = process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim();
 
-  if (!publicKey || !secretKey) {
+  if ((!publicKey || !secretKey) && !otlpEndpoint) {
     logger.warn(
-      "Langfuse tracing disabled: LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY not set",
+      "Tracing disabled: neither LANGFUSE_PUBLIC_KEY/LANGFUSE_SECRET_KEY nor OTEL_EXPORTER_OTLP_ENDPOINT is set",
     );
     return false;
   }
@@ -92,20 +95,33 @@ export function initLangfuseTracing(): boolean {
     process.env.NODE_ENV ||
     "development";
 
-  spanProcessor = new LangfuseSpanProcessor({
-    publicKey,
-    secretKey,
-    baseUrl,
-    environment,
-    release: process.env.LANGFUSE_RELEASE,
-    mask: maskSensitiveData,
-    // Long-running Node process: batch spans for throughput. Short-lived
-    // (serverless) deployments should use "immediate" instead.
-    exportMode: "batched",
-  });
+  const processors: SpanProcessor[] = [];
+  if (publicKey && secretKey) {
+    spanProcessor = new LangfuseSpanProcessor({
+      publicKey,
+      secretKey,
+      baseUrl,
+      environment,
+      release: process.env.LANGFUSE_RELEASE,
+      mask: maskSensitiveData,
+      // Long-running Node process: batch spans for throughput. Short-lived
+      // (serverless) deployments should use "immediate" instead.
+      exportMode: "batched",
+    });
+    processors.push(spanProcessor);
+  }
+
+  if (otlpEndpoint) {
+    otlpProcessor = new OtlpHttpJsonSpanProcessor({
+      endpoint: otlpEndpoint,
+      serviceName: process.env.SERVICE_NAME || "mako-api",
+      environment,
+    });
+    processors.push(otlpProcessor);
+  }
 
   provider = new TracerProvider({
-    spanProcessors: [spanProcessor],
+    spanProcessors: processors,
   });
   // What the deprecated NodeTracerProvider.register() did: global provider,
   // an AsyncLocalStorage context manager (so child spans find their parent
@@ -131,8 +147,9 @@ export function initLangfuseTracing(): boolean {
     new LegacyOpenTelemetry({ tracer: provider.getTracer("ai") }),
   );
 
-  logger.info("Langfuse tracing initialized", {
-    baseUrl: baseUrl || "https://cloud.langfuse.com",
+  logger.info("OpenTelemetry tracing initialized", {
+    langfuse: spanProcessor ? baseUrl || "https://cloud.langfuse.com" : "disabled",
+    otlpEndpoint: otlpEndpoint || "disabled",
     environment,
   });
 
@@ -149,11 +166,14 @@ export function isLangfuseEnabled(): boolean {
  * the process exits or when you need traces to appear promptly.
  */
 export async function flushLangfuse(): Promise<void> {
-  if (!spanProcessor) return;
+  const flushes: Promise<unknown>[] = [];
+  if (spanProcessor) flushes.push(spanProcessor.forceFlush());
+  if (otlpProcessor) flushes.push(otlpProcessor.forceFlush());
+  if (flushes.length === 0) return;
   try {
-    await spanProcessor.forceFlush();
+    await Promise.all(flushes);
   } catch (error) {
-    logger.warn("Langfuse flush failed", { error });
+    logger.warn("Tracing flush failed", { error });
   }
 }
 

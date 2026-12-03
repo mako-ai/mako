@@ -1,0 +1,160 @@
+# Ephemeral PR preview template rendered via envsubst by `.github/workflows/preview-k8s.yml`.
+# Required env vars: PR_NUMBER, IMAGE_REF, PREVIEW_HOST
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mako-pr-${PR_NUMBER}
+  namespace: mako-previews
+  labels:
+    app: mako-pr-${PR_NUMBER}
+    mako.ai/preview: "true"
+    mako.ai/pr-number: "${PR_NUMBER}"
+spec:
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+  selector:
+    app: mako-pr-${PR_NUMBER}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mako-pr-${PR_NUMBER}
+  namespace: mako-previews
+  labels:
+    app: mako-pr-${PR_NUMBER}
+    mako.ai/preview: "true"
+    mako.ai/pr-number: "${PR_NUMBER}"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mako-pr-${PR_NUMBER}
+  template:
+    metadata:
+      labels:
+        app: mako-pr-${PR_NUMBER}
+        mako.ai/preview: "true"
+        mako.ai/pr-number: "${PR_NUMBER}"
+    spec:
+      imagePullSecrets:
+        - name: gcp-gar-pull
+        - name: ghcr-pull
+      containers:
+        - name: mako-api
+          image: ${IMAGE_REF}
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8080
+              name: http
+          env:
+            - name: NODE_ENV
+              value: "production"
+            - name: MAKO_ENV
+              value: "pr-${PR_NUMBER}"
+            - name: LANGFUSE_TRACING_ENVIRONMENT
+              value: "pr-${PR_NUMBER}"
+            - name: NODE_EXTRA_CA_CERTS
+              value: "/etc/ssl/cnpg/ca.crt"
+            - name: PORT
+              value: "8080"
+            - name: BASE_URL
+              value: "https://${PREVIEW_HOST}"
+            - name: CLIENT_URL
+              value: "https://${PREVIEW_HOST}"
+            - name: VITE_API_URL
+              value: "https://${PREVIEW_HOST}/api"
+            - name: APPS_ORIGIN_BASE
+              value: ""
+            - name: DASHBOARD_ARTIFACT_STORE
+              value: "gcs"
+            - name: GCS_DASHBOARD_BUCKET
+              value: "mako-ai-prod-dashboard-artifacts"
+            - name: DASHBOARD_ARTIFACT_PREFIX
+              value: "dashboard-artifacts/prod"
+            - name: GOOGLE_APPLICATION_CREDENTIALS
+              value: "/var/secrets/google/key.json"
+            - name: DISABLE_SCHEDULED_SYNC
+              value: "true"
+            - name: DISABLE_WEBHOOK_PROCESSING
+              value: "true"
+            - name: LANGFUSE_RELEASE
+              value: "pr-${PR_NUMBER}"
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "http://tempo.monitoring.svc.cluster.local:4318"
+            - name: REDIS_URL
+              value: "redis://mako-valkey.mako.svc.cluster.local:6379"
+            - name: HATCHET_API_URL
+              value: "http://hatchet-api.mako.svc.cluster.local:8080"
+            - name: HATCHET_CLIENT_HOST_PORT
+              value: "hatchet-engine.mako.svc.cluster.local:7070"
+            - name: HATCHET_CLIENT_TLS_STRATEGY
+              value: "none"
+            - name: INNGEST_BASE_URL
+              value: "http://mako-inngest.mako.svc.cluster.local:8288"
+            - name: INNGEST_SERVE_ORIGIN
+              value: "http://mako-pr-${PR_NUMBER}.mako-previews.svc.cluster.local"
+            - name: INNGEST_SERVE_PATH
+              value: "/api/inngest"
+            - name: MAKO_CONTROL_PLANE_PG_ACTIVE
+              value: "true"
+            - name: PG_APP_USER
+              valueFrom:
+                secretKeyRef:
+                  name: mako-preview-shared-secrets
+                  key: PG_APP_USER
+            - name: PG_APP_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: mako-preview-shared-secrets
+                  key: PG_APP_PASS
+            - name: POSTGRES_URL
+              value: "postgresql://$(PG_APP_USER):$(PG_APP_PASS)@mako-pg-rw.mako.svc.cluster.local:5432/${PREVIEW_PG_DB}?sslmode=require"
+            - name: POSTGRES_DIRECT_URL
+              value: "postgresql://$(PG_APP_USER):$(PG_APP_PASS)@mako-pg-rw.mako.svc.cluster.local:5432/${PREVIEW_PG_DB}?sslmode=require"
+          envFrom:
+            - secretRef:
+                name: mako-preview-shared-secrets
+                optional: true
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1"
+              memory: "2Gi"
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            failureThreshold: 30
+            periodSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 15
+            periodSeconds: 15
+          volumeMounts:
+            - name: cnpg-ca
+              mountPath: /etc/ssl/cnpg
+              readOnly: true
+            - name: gcs-ro-key
+              mountPath: /var/secrets/google
+              readOnly: true
+      volumes:
+        - name: cnpg-ca
+          secret:
+            secretName: mako-pg-ca
+        - name: gcs-ro-key
+          secret:
+            secretName: mako-gcs-ro-key
+            optional: true

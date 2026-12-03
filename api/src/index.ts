@@ -40,7 +40,7 @@ import { getFunctions, inngest, logInngestStatus } from "./inngest";
 import mongoose from "mongoose";
 import { databaseConnectionService } from "./services/database-connection.service";
 import { sshTunnelManager } from "./services/ssh-tunnel.service";
-import { loggers, loggingMiddleware } from "./logging";
+import { loggers, loggingMiddleware, recordWideEventError } from "./logging";
 import { asSystem } from "./access/connection-writes";
 import { checkPubSubBackendHealth } from "./services/pubsub.service";
 import { warmPricingCache } from "./services/gateway-pricing.service";
@@ -163,6 +163,7 @@ app.use("*", apiRateLimitMiddleware);
 
 // Global JSON error handler – ensures errors are returned as JSON
 app.onError((err, c) => {
+  recordWideEventError(err);
   // Hono's own exceptions carry their status (the JSON validator throws a 400
   // "Malformed JSON in request body", for one). A client mistake is not a
   // server failure: answer with that status and log it as a warning, so the

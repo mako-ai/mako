@@ -32,7 +32,7 @@ on:
 jobs:
   frontend:
     name: Frontend unit tests
-    runs-on: ubuntu-latest
+    runs-on: mako-k8s
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -56,7 +56,7 @@ jobs:
   # npm from packages/cli; its node:test suite needs only the install too.
   cli:
     name: CLI tests
-    runs-on: ubuntu-latest
+    runs-on: mako-k8s
     steps:
       - name: Checkout
         uses: actions/checkout@v5

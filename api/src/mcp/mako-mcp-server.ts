@@ -82,6 +82,11 @@ import {
   mcpOpenWorldHint,
   mcpReadOnlyHint,
 } from "./bridge-policy";
+import {
+  instrumentMcpTool,
+  recordMcpToolRejection,
+  type McpClientInfo,
+} from "./observability";
 
 const logger = loggers.api("mcp-server");
 
@@ -176,6 +181,11 @@ export interface MakoMcpContext {
    * sandbox run), not by a person for themselves. It gets no sandbox shell.
    */
   automationKey?: boolean;
+  /**
+   * Optional MCP client info (name + version) when supplied out-of-band by the
+   * transport/route layer (e.g. from headers on stateless requests).
+   */
+  clientInfo?: McpClientInfo;
   /**
    * The credential behind this request, for attributing what it starts (a dbt
    * run's `actor`): the API key's id and label, or the OAuth client and
@@ -703,10 +713,19 @@ export function buildMakoMcpServer(
 
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     const { name, arguments: args } = request.params;
+    const serverClientVersion = server.getClientVersion();
     const tool = tools[name];
     if (!tool?.execute) {
+      const reason = `Unknown tool: ${name}`;
+      recordMcpToolRejection({
+        toolName: name,
+        context,
+        serverClientVersion,
+        outcome: "unknown_tool",
+        reason,
+      });
       return {
-        content: [{ type: "text" as const, text: `Unknown tool: ${name}` }],
+        content: [{ type: "text" as const, text: reason }],
         isError: true,
       };
     }
@@ -733,11 +752,19 @@ export function buildMakoMcpServer(
       memberRole: context.memberRole ?? null,
     });
     if (!authorization.allowed) {
+      const reason = authorization.reason ?? `Tool ${name} is not authorized`;
+      recordMcpToolRejection({
+        toolName: name,
+        context,
+        serverClientVersion,
+        outcome: "unauthorized",
+        reason,
+      });
       return {
         content: [
           {
             type: "text" as const,
-            text: authorization.reason ?? `Tool ${name} is not authorized`,
+            text: reason,
           },
         ],
         isError: true,
@@ -748,11 +775,19 @@ export function buildMakoMcpServer(
     if (isZodSchema(tool.inputSchema)) {
       const parsed = tool.inputSchema.safeParse(input);
       if (!parsed.success) {
+        const reason = `Invalid arguments for ${name}: ${parsed.error.message}`;
+        recordMcpToolRejection({
+          toolName: name,
+          context,
+          serverClientVersion,
+          outcome: "invalid_arguments",
+          reason,
+        });
         return {
           content: [
             {
               type: "text" as const,
-              text: `Invalid arguments for ${name}: ${parsed.error.message}`,
+              text: reason,
             },
           ],
           isError: true,
@@ -765,13 +800,21 @@ export function buildMakoMcpServer(
     // requires schedule-write) — checked on the parsed input.
     const missingGrant = missingInputConditionalGrant(name, input, grants);
     if (missingGrant) {
+      const reason =
+        `${name}: ${missingGrant.behavior} requires the ` +
+        `"${missingGrant.grant}" grant on this session.`;
+      recordMcpToolRejection({
+        toolName: name,
+        context,
+        serverClientVersion,
+        outcome: "missing_grant",
+        reason,
+      });
       return {
         content: [
           {
             type: "text" as const,
-            text:
-              `${name}: ${missingGrant.behavior} requires the ` +
-              `"${missingGrant.grant}" grant on this session.`,
+            text: reason,
           },
         ],
         isError: true,
@@ -787,23 +830,30 @@ export function buildMakoMcpServer(
       text: JSON.stringify({ workspace: boundWorkspace(context) }),
     };
     try {
-      const result = await withQueryLabels(
-        {
-          mako_source: "agent",
-          mako_trigger: context.acpDesktop ? "desktop" : "mcp",
-          mako_tool: name,
-          mako_user: context.userId,
-          mako_workspace: context.workspaceId,
-        },
-        () =>
-          execute(input as never, {
-            toolCallId: nanoid(),
-            messages: [],
-            context: undefined,
-            // A cancelled call stops its server-side waits.
-            abortSignal: extra.signal,
-          }),
-      );
+      const result = await instrumentMcpTool({
+        toolName: name,
+        input,
+        context,
+        serverClientVersion,
+        execute: async () =>
+          await withQueryLabels(
+            {
+              mako_source: "agent",
+              mako_trigger: context.acpDesktop ? "desktop" : "mcp",
+              mako_tool: name,
+              mako_user: context.userId,
+              mako_workspace: context.workspaceId,
+            },
+            () =>
+              execute(input as never, {
+                toolCallId: nanoid(),
+                messages: [],
+                context: undefined,
+                // A cancelled call stops its server-side waits.
+                abortSignal: extra.signal,
+              }),
+          ),
+      });
       const stamped = isWrite ? withBoundWorkspace(result, context) : result;
       const workspaceBlock =
         isWrite && stamped === result ? [workspaceText] : [];
