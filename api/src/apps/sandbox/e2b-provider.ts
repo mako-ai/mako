@@ -1001,7 +1001,7 @@ async function execDetachedE2b(
   );
   if (result.exitCode !== 0) {
     throw new Error(
-      `Failed to start detached process: ${result.stderr.slice(0, 500)}`,
+      `Failed to start detached process: ${(result.stderr ?? "").slice(0, 500)}`,
     );
   }
 }
