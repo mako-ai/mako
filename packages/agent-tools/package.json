@@ -17,10 +17,10 @@
     "prepare": "node prepare.js"
   },
   "dependencies": {
-    "@ai-sdk/provider-utils": "5.0.58",
+    "@ai-sdk/provider-utils": "5.0.87",
     "@mako/schemas": "workspace:*",
-    "ai": "7.0.137",
-    "zod": "^4.6.6"
+    "ai": "7.0.187",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "typescript": "^6.0.3"
