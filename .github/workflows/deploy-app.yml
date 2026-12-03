@@ -1,11 +1,10 @@
 name: Deploy App to Cloud Run
 
+# Legacy Cloud Run deployment workflow (manual fallback only).
+# Production and PR previews now run on mako-k8s (deploy-k8s-prod.yml / pr-preview-k8s.yml).
+# Automatic push / pull_request triggers are intentionally disabled so merges to master
+# never wake Cloud Run `mako` back up to min-instances: 6.
 on:
-  push:
-    branches:
-      - master
-  pull_request:
-    types: [opened, synchronize, reopened]
   workflow_dispatch:
     inputs:
       pr_number:
