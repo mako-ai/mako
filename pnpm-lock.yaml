@@ -233,8 +233,8 @@ importers:
         specifier: ^1.17.0
         version: 1.17.0
       stripe:
-        specifier: ^23.2.0
-        version: 23.2.0(@types/node@24.19.2)
+        specifier: 23.0.0
+        version: 23.0.0(@types/node@24.19.2)
       undici:
         specifier: ^8.14.0
         version: 8.14.0
@@ -10464,8 +10464,8 @@ packages:
     resolution: {integrity: sha512-vavAMRXOgBVNF6nyEEmL3DBK19iRpDcoIwW+swQ+CbGiu7lju6t+JklA1MHweoWtadgt4ISVUsXLyDq34ddcwA==}
     engines: {node: '>=4'}
 
-  stripe@23.2.0:
-    resolution: {integrity: sha512-0W0J4yA9qFO2rnF61v8Y62OiO2SmAR+Cv04VJaFUMpCxiq8lG5bxEYbeSMSpMDR9ofFZGd+Z/iUIgSFbOolmUw==}
+  stripe@23.0.0:
+    resolution: {integrity: sha512-MDE2A5ZVVluYURORaZEVghSmnLJc3w6aHAlZSxDQMsOjOb3V0O6ro/CiaeFlJS4N7uIVmsg98ocRsPmUK6YfyA==}
     engines: {node: '>=20'}
     peerDependencies:
       '@types/node': '>=20'
@@ -22964,7 +22964,7 @@ snapshots:
 
   strip-bom@3.0.0: {}
 
-  stripe@23.2.0(@types/node@24.19.2):
+  stripe@23.0.0(@types/node@24.19.2):
     optionalDependencies:
       '@types/node': 24.19.2
 
