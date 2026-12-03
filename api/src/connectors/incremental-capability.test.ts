@@ -10,6 +10,7 @@ import { PosthogConnector } from "./posthog/connector";
 import { BigQueryConnector } from "./bigquery/connector";
 import { WiseConnector } from "./wise/connector";
 import { GcsConnector } from "./gcs/connector";
+import { BingAdsConnector } from "./bing_ads/connector";
 import {
   BaseConnector,
   type IncrementalCapabilities,
@@ -183,6 +184,16 @@ const connectors: Array<{
         name: "GCS",
         type: "gcs",
         config: { bucket: "test-bucket", service_account_json: "{}" },
+      } as any),
+  },
+  {
+    label: "bing_ads",
+    make: () =>
+      new BingAdsConnector({
+        id: "ds_bing_ads",
+        name: "Bing Ads",
+        type: "bing_ads",
+        config: {},
       } as any),
   },
 ];
@@ -418,6 +429,28 @@ async function main() {
   testPandadocDocumentsAreNativeContactsAreNot();
   testRestDeclaresClientFilterWithWarning();
   testWiseCreatedAnchorTransfersAndNoneFallback();
+  const bingAds = capabilitiesFor("bing_ads");
+  assert.equal(bingAds.supported, true);
+  assert.equal(bingAds.mode, "none");
+  assert.equal(bingAds.perEntity?.accounts?.mode, "none");
+  assert.equal(bingAds.perEntity?.campaigns?.mode, "none");
+  assert.equal(bingAds.perEntity?.ad_groups?.mode, "none");
+  assert.equal(
+    bingAds.perEntity?.account_performance_report_daily?.mode,
+    "native",
+  );
+  assert.equal(
+    bingAds.perEntity?.campaign_performance_report_daily?.mode,
+    "native",
+  );
+  assert.equal(
+    bingAds.perEntity?.ad_group_performance_report_daily?.mode,
+    "native",
+  );
+  assert.equal(
+    bingAds.perEntity?.campaign_performance_report_daily?.anchorField,
+    "TimePeriod",
+  );
 }
 
 main().catch((error: unknown) => {

@@ -1,0 +1,1 @@
+export { BingAdsConnector } from "./connector";
