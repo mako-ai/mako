@@ -43,8 +43,12 @@ import type { BigQueryTarget } from "../../../sync-cdc/adapters/bigquery-target"
 import { purgeSoftDeletesAfterBackfill } from "../../../sync-cdc/backfill/completion";
 import { withQueryLabels } from "../../../services/bigquery-labels";
 import {
+  asScheduledBinding,
   asSyncWrite,
+  dbtRunPriority,
   resolveBigQueryJobPriority,
+  resolveBigQueryReservation,
+  scheduledBindingPriority,
   syncWritePriority,
   withBigQueryJobPriority,
 } from "../../../services/bigquery-job-priority";
@@ -333,6 +337,149 @@ describe("a queued BATCH job does not trip the sync timeout", () => {
     const result = await bigQueryEngine.executeQuery(database, "MERGE t", {
       priority: "BATCH",
     });
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/BATCH query still queued after 1 seconds/);
+    expect(calls.some(c => c.url.endsWith("/cancel"))).toBe(true);
+  });
+});
+
+describe("scheduled bindings, dbt priorities, and reservation routing", () => {
+  it("scheduled bindings default to BATCH; BQ_BINDING_SCHEDULED_PRIORITY rolls back", () => {
+    expect(scheduledBindingPriority()).toBe("BATCH");
+    vi.stubEnv("BQ_BINDING_SCHEDULED_PRIORITY", "interactive");
+    expect(scheduledBindingPriority()).toBe("INTERACTIVE");
+  });
+
+  it("dbt runs use BATCH for schedule/ci and INTERACTIVE for manual/agent/adhoc", () => {
+    expect(dbtRunPriority("schedule")).toBe("BATCH");
+    expect(dbtRunPriority("ci")).toBe("BATCH");
+    expect(dbtRunPriority("manual")).toBe("INTERACTIVE");
+    expect(dbtRunPriority("agent")).toBe("INTERACTIVE");
+    expect(dbtRunPriority("adhoc")).toBe("INTERACTIVE");
+
+    vi.stubEnv("BQ_DBT_SCHEDULED_PRIORITY", "INTERACTIVE");
+    expect(dbtRunPriority("schedule")).toBe("INTERACTIVE");
+    expect(dbtRunPriority("ci")).toBe("INTERACTIVE");
+
+    vi.unstubAllEnvs();
+    vi.stubEnv("BQ_DBT_PRIORITY", "BATCH");
+    expect(dbtRunPriority("manual")).toBe("BATCH");
+  });
+
+  it("resolves reservation with explicit > connection tier > connection default > env", () => {
+    const batchRes = "projects/p/locations/EU/reservations/batch";
+    const intRes = "projects/p/locations/EU/reservations/interactive";
+    const defRes = "projects/p/locations/EU/reservations/default";
+    const envBatch = "projects/p/locations/EU/reservations/env-batch";
+    const envInt = "projects/p/locations/EU/reservations/env-int";
+
+    vi.stubEnv("BQ_BATCH_RESERVATION", envBatch);
+    vi.stubEnv("BQ_INTERACTIVE_RESERVATION", envInt);
+
+    expect(resolveBigQueryReservation("BATCH")).toBe(envBatch);
+    expect(resolveBigQueryReservation("INTERACTIVE")).toBe(envInt);
+    expect(resolveBigQueryReservation("BATCH", { reservation: defRes })).toBe(
+      defRes,
+    );
+    expect(
+      resolveBigQueryReservation("BATCH", {
+        reservation: defRes,
+        batch_reservation: batchRes,
+      }),
+    ).toBe(batchRes);
+    expect(
+      resolveBigQueryReservation(
+        "INTERACTIVE",
+        { interactive_reservation: intRes },
+        "none",
+      ),
+    ).toBe("none");
+  });
+
+  it("batchJobInsertBody forwards reservation into configuration.reservation", () => {
+    const res = "projects/proj/locations/EU/reservations/batch";
+    expect(
+      batchJobInsertBody("proj", {
+        query: "SELECT 1",
+        location: "EU",
+        reservation: res,
+      }),
+    ).toEqual({
+      jobReference: { projectId: "proj", location: "EU" },
+      configuration: {
+        query: {
+          query: "SELECT 1",
+          useLegacySql: false,
+          priority: "BATCH",
+        },
+        reservation: res,
+      },
+    });
+  });
+
+  it("executeStreamingQuery runs at BATCH under asScheduledBinding with labels and reservation", async () => {
+    const batchRes = "projects/proj/locations/EU/reservations/batch";
+    vi.stubEnv("BQ_BATCH_RESERVATION", batchRes);
+    jobStates = ["PENDING", "RUNNING"];
+
+    const streamed: Record<string, unknown>[] = [];
+    const customClient = {
+      ...fakeClient,
+      get: async (url: string) => {
+        calls.push({ method: "get", url });
+        if (/\/jobs\/[^/]+$/.test(url)) {
+          const state =
+            jobStates.length > 1 ? jobStates.shift() : (jobStates[0] ?? "DONE");
+          return { data: { status: { state } } };
+        }
+        return {
+          data: {
+            jobComplete: true,
+            schema: { fields: [{ name: "n", type: "INT64" }] },
+            rows: [{ f: [{ v: "42" }] }],
+          },
+        };
+      },
+    };
+    engine.getHttpClient = async () => customClient;
+
+    const result = await asScheduledBinding(() =>
+      withQueryLabels(
+        { mako_source: "app_binding", mako_trigger: "scheduler" },
+        () =>
+          bigQueryEngine.executeStreamingQuery(database, "SELECT 42 AS n", {
+            onBatch: async rows => {
+              streamed.push(...rows);
+            },
+          }),
+      ),
+    );
+
+    expect(result.success).toBe(true);
+    expect(result.totalRows).toBe(1);
+    expect(streamed).toEqual([{ n: 42 }]);
+    expect(startedPriorities()).toEqual(["BATCH"]);
+    const insertCall = calls.find(
+      c => c.method === "post" && c.url.endsWith("/jobs"),
+    );
+    const config = insertCall?.body?.configuration as Record<string, unknown>;
+    expect(config.reservation).toBe(batchRes);
+    expect((config.labels as Record<string, string>).mako_priority).toBe(
+      "batch",
+    );
+    expect((config.labels as Record<string, string>).mako_source).toBe(
+      "app_binding",
+    );
+  });
+
+  it("executeStreamingQuery cancels a BATCH job stuck in PENDING past BQ_BATCH_PENDING_MAX_WAIT_MS", async () => {
+    vi.stubEnv("BQ_BATCH_PENDING_MAX_WAIT_MS", "1000");
+    jobStates = ["PENDING"];
+    const result = await asScheduledBinding(() =>
+      bigQueryEngine.executeStreamingQuery(database, "SELECT 1", {
+        onBatch: async () => undefined,
+      }),
+    );
     expect(result.success).toBe(false);
     expect(result.error).toMatch(/BATCH query still queued after 1 seconds/);
     expect(calls.some(c => c.url.endsWith("/cancel"))).toBe(true);

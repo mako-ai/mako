@@ -64,6 +64,7 @@ import {
   recordBindingRun,
 } from "../../apps/bindings.service";
 import { checkBindingFreshness } from "../../apps/binding-freshness";
+import { resolveBigQueryJobPriority } from "../../services/bigquery-job-priority";
 import {
   AFTER_PUBLISH_MAX_ATTEMPTS,
   APPS_BINDING_MATERIALIZE_EVENT,
@@ -165,6 +166,19 @@ describe("runBindingMaterializeEvent", () => {
       skipped: "not-due",
     });
     expect(materializeAppBinding).not.toHaveBeenCalled();
+  });
+
+  it("runs scheduled refreshes at BATCH priority and after-publish refreshes at INTERACTIVE priority", async () => {
+    const seenPriorities: string[] = [];
+    vi.mocked(materializeAppBinding).mockImplementation(async () => {
+      seenPriorities.push(resolveBigQueryJobPriority());
+      return { rowCount: 7 } as never;
+    });
+
+    await runBindingMaterializeEvent(scheduled);
+    await runBindingMaterializeEvent(afterPublish);
+
+    expect(seenPriorities).toEqual(["BATCH", "INTERACTIVE"]);
   });
 
   it("skips a binding that is gone at that commit", async () => {

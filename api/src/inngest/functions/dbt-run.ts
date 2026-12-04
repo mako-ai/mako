@@ -291,6 +291,7 @@ export const dbtRunExecutorFunction = inngest.createFunction(
         localOverlayKey: run.localOverlay?.key ?? null,
         // A laptop run builds in its owner's own warm dir, like a
         // working-tree build: never the shared committed-deploy dir.
+        trigger: run.trigger,
         triggeredBy: run.triggeredBy,
         // Runs that predate lanes ran in the default lane.
         lane: run.lane ?? "default",
@@ -381,6 +382,12 @@ export const dbtRunExecutorFunction = inngest.createFunction(
             overlay: runInfo.localOverlayKey
               ? await loadLocalOverlay(runInfo.localOverlayKey)
               : undefined,
+            runContext: {
+              trigger: runInfo.trigger,
+              jobId: runInfo.jobId,
+              runId,
+              userId: runInfo.triggeredBy,
+            },
           });
           // Stash BigQuery credentials so a cancel can stop in-flight warehouse
           // jobs (best-effort; no-op for non-BigQuery adapters).

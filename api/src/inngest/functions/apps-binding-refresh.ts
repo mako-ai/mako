@@ -45,6 +45,7 @@ import { pausedScheduleAppIds } from "../../apps/app-lifecycle.service";
 import { isBindingArtifactReady } from "../../apps/deployment.service";
 import { PUBLISH_ACTOR } from "../../apps/worktree.service";
 import { isResourceExhaustedError } from "../../databases/retry";
+import { asScheduledBinding } from "../../services/bigquery-job-priority";
 
 import {
   APPS_BINDING_MATERIALIZE_CONCURRENCY,
@@ -475,7 +476,6 @@ export async function runBindingMaterializeEvent(
           )
         : await isScheduledBuildMoot(projectId, binding, bindingState);
     if (moot) return { skipped: "not-due" };
-
     // Smart-refresh no-op gate for scheduled builds (never skips afterPublish
     // or resourceRetry): if every upstream BigQuery base table is unchanged
     // since the last materialization of this exact definition, advance the
@@ -523,12 +523,19 @@ export async function runBindingMaterializeEvent(
       }
     }
 
-    const result = await materializeAppBinding(
-      project,
-      name,
-      afterPublish ? PUBLISH_ACTOR : "scheduler",
-      { at, binding },
-    );
+    // Scheduled background refreshes run at BigQuery BATCH priority so they
+    // yield to interactive queries and can use idle capacity. After-publish
+    // refreshes stay INTERACTIVE because viewers are waiting on the new deploy.
+    const runMaterialize = () =>
+      materializeAppBinding(
+        project,
+        name,
+        afterPublish ? PUBLISH_ACTOR : "scheduler",
+        { at, binding },
+      );
+    const result = afterPublish
+      ? await runMaterialize()
+      : await asScheduledBinding(runMaterialize);
     await clearBindingRefreshError(
       project.workspaceId.toString(),
       projectId,

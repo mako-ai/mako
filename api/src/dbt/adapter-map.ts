@@ -17,6 +17,15 @@ import type {
   IDatabaseConnection,
   IDbtEnvironment,
 } from "../database/workspace-schema";
+import {
+  dbtRunPriority,
+  resolveBigQueryReservation,
+  type BigQueryJobPriority,
+} from "../services/bigquery-job-priority";
+import {
+  bigQueryJobLabels,
+  type QueryLabels,
+} from "../services/bigquery-labels";
 
 /**
  * A credential file the runner must materialize before invoking dbt. The
@@ -38,13 +47,30 @@ export interface RenderedProfile {
   profilesYml: string;
   /** Secret env vars to pass to the dbt child process. */
   secretEnv: Record<string, string>;
+  /**
+   * Non-secret runtime env vars to pass to the dbt child process (e.g.
+   * `MAKO_DBT_BQ_LABELS` for BigQuery job labeling). Never redacted as secrets.
+   */
+  runtimeEnv?: Record<string, string>;
   /** dbt adapter package, e.g. "dbt-postgres". */
   adapterPackage: string;
   /** Credential files the runner writes to disk (0600) before running dbt. */
   keyfiles: ProfileKeyfile[];
 }
 
+export interface DbtProfileRenderOptions {
+  /** BigQuery job priority for this run ("INTERACTIVE" or "BATCH"). */
+  bigQueryPriority?: BigQueryJobPriority;
+  /** Optional BigQuery reservation resource override for this run. */
+  bigQueryReservation?: string;
+  /** Extra BigQuery job labels (merged with mako_source: "dbt" & workspace). */
+  bigQueryLabels?: QueryLabels;
+}
+
 export const DBT_PROFILE_NAME = "mako";
+
+/** Env var holding JSON-encoded BigQuery job labels for dbt-bigquery. */
+export const DBT_BQ_LABELS_ENV = "MAKO_DBT_BQ_LABELS";
 
 interface AdapterEntry {
   adapterPackage: string;
@@ -53,6 +79,8 @@ interface AdapterEntry {
     env: Pick<IDbtEnvironment, "targetSchema" | "threads">,
     secretEnv: Record<string, string>,
     keyfiles: ProfileKeyfile[],
+    runtimeEnv: Record<string, string>,
+    options?: DbtProfileRenderOptions,
   ) => Record<string, unknown>;
 }
 
@@ -102,7 +130,14 @@ const ADAPTERS: Record<string, AdapterEntry> = {
   },
   bigquery: {
     adapterPackage: "dbt-bigquery",
-    renderTarget: (connection, env, _secretEnv, keyfiles) => {
+    renderTarget: (
+      connection,
+      env,
+      _secretEnv,
+      keyfiles,
+      runtimeEnv,
+      options,
+    ) => {
       const c = connection.connection as Record<string, unknown>;
       // Credentials may be stored as a JSON string or an already-parsed object
       // (the BigQuery query driver accepts both — mirror that here). Only a
@@ -145,6 +180,22 @@ const ADAPTERS: Record<string, AdapterEntry> = {
         content: keyfileContent,
       });
 
+      const priority = options?.bigQueryPriority ?? dbtRunPriority("adhoc");
+      const reservation = resolveBigQueryReservation(
+        priority,
+        c,
+        options?.bigQueryReservation,
+      );
+      const labels = bigQueryJobLabels({
+        workspaceId: connection.workspaceId,
+        priority,
+        explicit: {
+          mako_source: "dbt",
+          ...options?.bigQueryLabels,
+        },
+      });
+      runtimeEnv[DBT_BQ_LABELS_ENV] = JSON.stringify(labels);
+
       return {
         type: "bigquery",
         method: "service-account",
@@ -152,7 +203,9 @@ const ADAPTERS: Record<string, AdapterEntry> = {
         dataset: env.targetSchema,
         threads: env.threads,
         keyfile: `{{ env_var('${KEYFILE_ENV}') }}`,
+        priority: priority.toLowerCase(),
         ...(location ? { location } : {}),
+        ...(reservation ? { reservation } : {}),
       };
     },
   },
@@ -228,6 +281,7 @@ export function getDbtAdapterPackage(type: string): string | undefined {
 export function renderDbtProfile(
   connection: IDatabaseConnection,
   environment: Pick<IDbtEnvironment, "name" | "targetSchema" | "threads">,
+  options?: DbtProfileRenderOptions,
 ): RenderedProfile {
   const adapter = ADAPTERS[connection.type];
   if (!adapter) {
@@ -238,12 +292,15 @@ export function renderDbtProfile(
   }
 
   const secretEnv: Record<string, string> = {};
+  const runtimeEnv: Record<string, string> = {};
   const keyfiles: ProfileKeyfile[] = [];
   const target = adapter.renderTarget(
     connection,
     environment,
     secretEnv,
     keyfiles,
+    runtimeEnv,
+    options,
   );
 
   const profile = {
@@ -259,6 +316,7 @@ export function renderDbtProfile(
     // js-yaml quotes the {{ env_var(...) }} strings, which dbt parses fine.
     profilesYml: yamlDump(profile, { lineWidth: 200 }),
     secretEnv,
+    ...(Object.keys(runtimeEnv).length > 0 ? { runtimeEnv } : {}),
     adapterPackage: adapter.adapterPackage,
     keyfiles,
   };

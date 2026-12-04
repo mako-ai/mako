@@ -1,30 +1,126 @@
 /**
- * BigQuery job priority: INTERACTIVE (the default) or BATCH.
+ * BigQuery job priority (`INTERACTIVE` vs `BATCH`) and optional reservation
+ * routing.
  *
- * Mako's sync writes (CDC MERGEs, staging merges, hard deletes, purges,
- * database-flow writes) share a reservation with people's reads (app
- * bindings, consoles, agents, notebooks). In November 2026 CDC MERGEs used
- * 54% of realadvisor-prod's slots at 63 jobs a minute, and reads queued 200+ s
- * behind them. BigQuery starts an INTERACTIVE job before a queued BATCH one,
- * so sync writes run at BATCH and reads keep INTERACTIVE.
+ * Interactive exploration (SQL consoles, notebooks, agents, MCP, ad-hoc
+ * queries, on-demand/viewer/preview/publish binding refreshes, ad-hoc dbt)
+ * stays on `INTERACTIVE` so users get immediate slot scheduling.
  *
- * A job's priority comes from, in order: the `priority` query option, the
- * enclosing `withBigQueryJobPriority` context (for driver helpers such as
- * upsertBatch that start their own jobs), then INTERACTIVE.
+ * Background workloads — sync/CDC writes, scheduled app binding refreshes, and
+ * scheduled/CI dbt runs — default to `BATCH`, which yields to `INTERACTIVE`
+ * jobs on shared reservations and can use idle/batch capacity at lower cost.
  *
- * `BQ_SYNC_WRITE_PRIORITY=INTERACTIVE` rolls sync writes back to INTERACTIVE.
- * It is read here and nowhere else.
+ * A job's priority comes from, in order: the explicit `priority` query option,
+ * the enclosing `withBigQueryJobPriority` context (for driver helpers such as
+ * `upsertBatch` or streaming binding builds), then `INTERACTIVE`.
+ *
+ * Rollback env vars (read here and nowhere else):
+ * - `BQ_SYNC_WRITE_PRIORITY=INTERACTIVE` rolls sync/CDC writes back.
+ * - `BQ_BINDING_SCHEDULED_PRIORITY=INTERACTIVE` rolls scheduled binding
+ *   refreshes back.
+ * - `BQ_DBT_SCHEDULED_PRIORITY=INTERACTIVE` rolls scheduled/CI dbt runs back.
+ * - `BQ_DBT_PRIORITY=BATCH|INTERACTIVE` overrides priority for all dbt runs.
+ *
+ * Optional reservation routing:
+ * - Connection fields `batch_reservation`, `interactive_reservation`, or
+ *   `reservation` (full resource name
+ *   `projects/{project}/locations/{location}/reservations/{reservation}`, or
+ *   `"none"` for on-demand when allowed by org policy).
+ * - Env defaults `BQ_BATCH_RESERVATION` and `BQ_INTERACTIVE_RESERVATION`.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 
 export type BigQueryJobPriority = "INTERACTIVE" | "BATCH";
 
+export type DbtPriorityTrigger =
+  "schedule" | "manual" | "agent" | "ci" | "adhoc";
+
+export interface BigQueryReservationConfig {
+  reservation?: unknown;
+  batch_reservation?: unknown;
+  interactive_reservation?: unknown;
+}
+
 const storage = new AsyncLocalStorage<BigQueryJobPriority>();
+
+function parsePriorityEnv(envName: string): BigQueryJobPriority | undefined {
+  const raw = (process.env[envName] || "").trim().toUpperCase();
+  if (raw === "INTERACTIVE" || raw === "BATCH") return raw;
+  return undefined;
+}
+
+function cleanReservation(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed || undefined;
+}
 
 /** The priority for a sync or CDC write: BATCH unless the env says otherwise. */
 export function syncWritePriority(): BigQueryJobPriority {
-  const raw = (process.env.BQ_SYNC_WRITE_PRIORITY || "").trim().toUpperCase();
-  return raw === "INTERACTIVE" ? "INTERACTIVE" : "BATCH";
+  return parsePriorityEnv("BQ_SYNC_WRITE_PRIORITY") === "INTERACTIVE"
+    ? "INTERACTIVE"
+    : "BATCH";
+}
+
+/**
+ * The priority for a scheduled background app binding refresh: BATCH unless
+ * `BQ_BINDING_SCHEDULED_PRIORITY=INTERACTIVE`. On-demand viewer, preview,
+ * manual, and publish/after-publish refreshes stay INTERACTIVE.
+ */
+export function scheduledBindingPriority(): BigQueryJobPriority {
+  return parsePriorityEnv("BQ_BINDING_SCHEDULED_PRIORITY") === "INTERACTIVE"
+    ? "INTERACTIVE"
+    : "BATCH";
+}
+
+/**
+ * The priority for a dbt run:
+ * - Scheduled and CI runs default to `BATCH` (override with
+ *   `BQ_DBT_SCHEDULED_PRIORITY` or `BQ_DBT_PRIORITY`).
+ * - Interactive/manual/agent/ad-hoc runs default to `INTERACTIVE` (override
+ *   with `BQ_DBT_PRIORITY`).
+ */
+export function dbtRunPriority(
+  trigger?: DbtPriorityTrigger,
+): BigQueryJobPriority {
+  const isBackground = trigger === "schedule" || trigger === "ci";
+  if (isBackground) {
+    return (
+      parsePriorityEnv("BQ_DBT_SCHEDULED_PRIORITY") ??
+      parsePriorityEnv("BQ_DBT_PRIORITY") ??
+      "BATCH"
+    );
+  }
+  return parsePriorityEnv("BQ_DBT_PRIORITY") ?? "INTERACTIVE";
+}
+
+/**
+ * Optional BigQuery reservation for a job, in precedence order:
+ * explicit option -> connection tier-specific reservation -> connection
+ * default reservation -> env (`BQ_BATCH_RESERVATION` /
+ * `BQ_INTERACTIVE_RESERVATION`).
+ */
+export function resolveBigQueryReservation(
+  priority: BigQueryJobPriority,
+  connection?: BigQueryReservationConfig | null,
+  explicit?: string,
+): string | undefined {
+  const fromExplicit = cleanReservation(explicit);
+  if (fromExplicit) return fromExplicit;
+
+  if (connection) {
+    const tierSpecific =
+      priority === "BATCH"
+        ? cleanReservation(connection.batch_reservation)
+        : cleanReservation(connection.interactive_reservation);
+    if (tierSpecific) return tierSpecific;
+    const connDefault = cleanReservation(connection.reservation);
+    if (connDefault) return connDefault;
+  }
+
+  return priority === "BATCH"
+    ? cleanReservation(process.env.BQ_BATCH_RESERVATION)
+    : cleanReservation(process.env.BQ_INTERACTIVE_RESERVATION);
 }
 
 /** Run `fn` with this priority on every BigQuery query job it starts. */
@@ -38,6 +134,14 @@ export function withBigQueryJobPriority<T>(
 /** Run `fn` as a sync write: `withBigQueryJobPriority(syncWritePriority())`. */
 export function asSyncWrite<T>(fn: () => T): T {
   return withBigQueryJobPriority(syncWritePriority(), fn);
+}
+
+/**
+ * Run `fn` as a scheduled background binding refresh:
+ * `withBigQueryJobPriority(scheduledBindingPriority())`.
+ */
+export function asScheduledBinding<T>(fn: () => T): T {
+  return withBigQueryJobPriority(scheduledBindingPriority(), fn);
 }
 
 /** The priority for one job: the explicit option, the context, INTERACTIVE. */

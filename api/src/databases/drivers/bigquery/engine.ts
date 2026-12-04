@@ -12,6 +12,8 @@ import { createBigQueryPollBudget } from "../../../services/bigquery-poll-budget
 import {
   batchPendingMaxWaitMs,
   resolveBigQueryJobPriority,
+  resolveBigQueryReservation,
+  type BigQueryJobPriority,
 } from "../../../services/bigquery-job-priority";
 import {
   buildBigQueryCursor,
@@ -61,6 +63,9 @@ export interface BigQueryConnectionConfig {
   service_account_json?: string | object;
   location?: string;
   api_base_url?: string;
+  reservation?: string;
+  batch_reservation?: string;
+  interactive_reservation?: string;
 }
 
 export function bigQueryConfig(
@@ -112,6 +117,9 @@ export function batchJobInsertBody(
   if (queryBody.labels) configuration.labels = queryBody.labels;
   if (queryBody.jobTimeoutMs !== undefined) {
     configuration.jobTimeoutMs = queryBody.jobTimeoutMs;
+  }
+  if (queryBody.reservation !== undefined) {
+    configuration.reservation = queryBody.reservation;
   }
   const jobReference: Record<string, unknown> = { projectId };
   if (queryBody.location) jobReference.location = queryBody.location;
@@ -165,12 +173,23 @@ export class BigQueryEngine implements QueryEngine {
     database: IDatabaseConnection,
     apiBaseUrl: string | undefined,
     options?: Pick<QueryExecuteOptions, "labels">,
+    priority?: BigQueryJobPriority,
   ): Record<string, string> | undefined {
     if (isLocalBigQueryEmulator(apiBaseUrl)) return undefined;
     return bigQueryJobLabels({
       workspaceId: database.workspaceId,
       explicit: options?.labels,
+      priority,
     });
+  }
+
+  private jobReservation(
+    config: BigQueryConnectionConfig,
+    priority: BigQueryJobPriority,
+    explicit?: string,
+  ): string | undefined {
+    if (isLocalBigQueryEmulator(config.api_base_url)) return undefined;
+    return resolveBigQueryReservation(priority, config, explicit);
   }
 
   /**
@@ -223,9 +242,14 @@ export class BigQueryEngine implements QueryEngine {
         maxResults: 1,
       };
       if (location) body.location = location;
-      const labels = this.jobLabels(database, api_base_url, {
-        labels: { mako_source: "connection_test" },
-      });
+      const labels = this.jobLabels(
+        database,
+        api_base_url,
+        {
+          labels: { mako_source: "connection_test" },
+        },
+        "INTERACTIVE",
+      );
       if (labels) body.labels = labels;
       await client.post(`/projects/${project_id}/queries`, body);
       return { success: true };
@@ -292,6 +316,7 @@ export class BigQueryEngine implements QueryEngine {
 
       // Start the query. jobs.query has no priority field, so a BATCH job
       // goes through jobs.insert and is then read like any other.
+      const config = bigQueryConfig(database);
       const priority = isLocalBigQueryEmulator(api_base_url)
         ? "INTERACTIVE"
         : resolveBigQueryJobPriority(options?.priority);
@@ -301,8 +326,14 @@ export class BigQueryEngine implements QueryEngine {
         maxResults: batchSize,
       };
       if (configuredLocation) startBody.location = configuredLocation;
-      const labels = this.jobLabels(database, api_base_url, options);
+      const labels = this.jobLabels(database, api_base_url, options, priority);
       if (labels) startBody.labels = labels;
+      const reservation = this.jobReservation(
+        config,
+        priority,
+        options?.reservation,
+      );
+      if (reservation) startBody.reservation = reservation;
       applyAgentJobCaps(startBody, caps);
       checkAborted();
       let response =
@@ -499,6 +530,7 @@ export class BigQueryEngine implements QueryEngine {
    */
   async waitForBatchJobStart(input: {
     client: AxiosInstance;
+    refreshClient?: () => Promise<AxiosInstance>;
     projectId: string;
     jobId: string;
     location?: string;
@@ -511,9 +543,13 @@ export class BigQueryEngine implements QueryEngine {
     if (input.location) params.location = input.location;
     // Back off to 10 s: dozens of queued sync jobs must not flood jobs.get.
     let waitMs = input.pollIntervalMs;
+    let client = input.client;
     for (;;) {
       input.checkAborted();
-      const response = await input.client.get(
+      if (input.refreshClient) {
+        client = await input.refreshClient();
+      }
+      const response = await client.get(
         `/projects/${input.projectId}/jobs/${input.jobId}`,
         { params },
       );
@@ -633,8 +669,19 @@ export class BigQueryEngine implements QueryEngine {
         if (configuredLocation) {
           startBody.location = configuredLocation;
         }
-        const labels = this.jobLabels(database, api_base_url, options);
+        const labels = this.jobLabels(
+          database,
+          api_base_url,
+          options,
+          "INTERACTIVE",
+        );
         if (labels) startBody.labels = labels;
+        const reservation = this.jobReservation(
+          bigQueryConfig(database),
+          "INTERACTIVE",
+          options?.reservation,
+        );
+        if (reservation) startBody.reservation = reservation;
         applyAgentJobCaps(startBody, caps);
 
         response = await client.post(
@@ -811,6 +858,10 @@ export class BigQueryEngine implements QueryEngine {
       const configuredLocation = options.location || dbLocation;
       const batchSize = Math.max(1, Math.min(10000, options.batchSize || 1000));
 
+      const config = bigQueryConfig(database);
+      const priority = isLocalBigQueryEmulator(api_base_url)
+        ? "INTERACTIVE"
+        : resolveBigQueryJobPriority(options.priority);
       const startBody: Record<string, unknown> = {
         query,
         useLegacySql: false,
@@ -819,16 +870,28 @@ export class BigQueryEngine implements QueryEngine {
       if (configuredLocation) {
         startBody.location = configuredLocation;
       }
-      const labels = this.jobLabels(database, api_base_url, options);
+      const labels = this.jobLabels(database, api_base_url, options, priority);
       if (labels) startBody.labels = labels;
+      const reservation = this.jobReservation(
+        config,
+        priority,
+        options.reservation,
+      );
+      if (reservation) startBody.reservation = reservation;
       applyAgentJobCaps(startBody, caps);
 
       checkAborted();
-      let response = await client.post(
-        `/projects/${project_id}/queries`,
-        startBody,
-      );
-      let data: QueryResponse = response.data || {};
+      let response =
+        priority === "BATCH"
+          ? await client.post(
+              `/projects/${project_id}/jobs`,
+              batchJobInsertBody(project_id, startBody),
+            )
+          : await client.post(`/projects/${project_id}/queries`, startBody);
+      let data: QueryResponse =
+        priority === "BATCH"
+          ? { jobComplete: false, jobReference: response.data?.jobReference }
+          : response.data || {};
       const jobId: string | undefined = data.jobReference?.jobId;
       const jobLocation: string | undefined =
         data.jobReference?.location || configuredLocation;
@@ -844,8 +907,51 @@ export class BigQueryEngine implements QueryEngine {
         });
       }
 
-      const maxWaitMs = 5 * 60 * 1000;
+      const configuredMax = options.bigQueryJobMaxWaitMs;
+      const maxWaitMs = Math.min(
+        Math.max(
+          typeof configuredMax === "number" &&
+            Number.isFinite(configuredMax) &&
+            configuredMax > 0
+            ? configuredMax
+            : 5 * 60 * 1000,
+          1000,
+        ),
+        60 * 60 * 1000,
+      );
       const pollIntervalMs = this.getPollIntervalMs();
+      // A BATCH streaming job (e.g. scheduled app binding refresh) may queue
+      // before starting; its run budget starts once BigQuery moves it out of
+      // PENDING.
+      if (priority === "BATCH" && jobId) {
+        const pendingMaxMs = batchPendingMaxWaitMs();
+        const started = await this.waitForBatchJobStart({
+          client,
+          refreshClient: () =>
+            this.getHttpClient(service_account_json, api_base_url),
+          projectId: project_id,
+          jobId,
+          location: jobLocation,
+          pendingMaxMs,
+          pollIntervalMs,
+          checkAborted,
+        });
+        if (!started) {
+          client = await this.getHttpClient(service_account_json, api_base_url);
+          const stopped = await this.cancelAbandonedJob({
+            client,
+            projectId: project_id,
+            jobId,
+            location: jobLocation,
+            executionId,
+          });
+          return {
+            success: false,
+            totalRows,
+            error: `BATCH query still queued after ${pendingMaxMs / 1000} seconds${abandonedSuffix(stopped)}`,
+          };
+        }
+      }
       // A wall-clock deadline: see bigquery-poll-budget.ts.
       const budget = createBigQueryPollBudget(maxWaitMs);
 
@@ -1085,7 +1191,12 @@ export class BigQueryEngine implements QueryEngine {
         dryRun: true, // Key: validates query and returns schema without running
       };
       if (location) body.location = location;
-      const labels = this.jobLabels(database, api_base_url);
+      const labels = this.jobLabels(
+        database,
+        api_base_url,
+        undefined,
+        "INTERACTIVE",
+      );
       if (labels) body.labels = labels;
 
       const response = await client.post(
