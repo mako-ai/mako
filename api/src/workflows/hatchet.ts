@@ -233,9 +233,10 @@ export async function ensureWorkspaceTenant(
   // Create the tenant, or find it if an earlier attempt created it and then
   // failed before saving the token: the slug is taken either way.
   const slug = `${workflowsNamePrefix()}${workspaceId}`;
+  const name = workspace?.name?.trim() || slug;
   const created = await send(`${adminUrl}/api/v1/tenants`, admin, {
     method: "POST",
-    body: { name: slug, slug },
+    body: { name, slug },
   });
   let tenantId = created.ok
     ? ((await created.json()) as { metadata?: { id?: string } }).metadata?.id
