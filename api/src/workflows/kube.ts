@@ -1,10 +1,22 @@
 /**
- * The `gke` worker provider: one sandboxed pod per workspace, for workflows
- * written by people the operator does not know. A Secret and a Deployment
- * named `wf-<prefix><id>`, created once: the pod holds its Mako API key and
- * asks Mako which commit to run, so a deploy never touches Kubernetes.
+ * The Kubernetes worker provider: one sandboxed pod per workspace, for
+ * workflows written by people the operator does not know. A Secret and a
+ * Deployment named `wf-<prefix><id>`, created once: the pod holds its Mako
+ * API key and asks Mako which commit to run, so a deploy never touches
+ * Kubernetes.
+ *
+ * Authenticates via in-cluster ServiceAccount (`WORKFLOW_KUBE_MODE=in-cluster`,
+ * or automatically when `KERNEL_GKE_ENDPOINT` is unset and a pod SA token is
+ * mounted) or via GKE ADC (`KERNEL_GKE_ENDPOINT` + `KERNEL_GKE_CA_CERT`).
  */
-import type { V1Deployment } from "@kubernetes/client-node";
+import { existsSync } from "node:fs";
+import {
+  AppsV1Api,
+  CoreV1Api,
+  KubeConfig,
+  type V1Deployment,
+  type V1LocalObjectReference,
+} from "@kubernetes/client-node";
 
 import { loggers } from "../logging";
 import {
@@ -15,7 +27,10 @@ import { workflowsNamePrefix } from "./hatchet";
 
 const logger = loggers.api("workflows-kube");
 
-const NAMESPACE = "mako-workflows";
+const DEFAULT_NAMESPACE = "mako-workflows";
+const IN_CLUSTER_TOKEN_PATH =
+  "/var/run/secrets/kubernetes.io/serviceaccount/token";
+const DEFAULT_IN_CLUSTER_IMAGE_PULL_SECRET = "gcp-gar-pull";
 // The network policy selects worker pods by this label.
 const POD_NAME_LABEL = "mako-workflow-worker";
 const WORKSPACE_LABEL = "mako.ai/workspace";
@@ -70,9 +85,95 @@ export const WORKER_MAX_REPLICAS = 5;
  */
 const MAX_RUNS = 250;
 
+export type WorkflowKubeMode = "in-cluster" | "gke" | "none";
+
+/**
+ * Select how workflow worker management authenticates to Kubernetes:
+ * - `WORKFLOW_KUBE_MODE=in-cluster` forces in-cluster ServiceAccount auth even
+ *   when `KERNEL_GKE_ENDPOINT` is still present in shared secrets.
+ * - `WORKFLOW_KUBE_MODE=gke` forces GKE ADC auth.
+ * - Otherwise, prefer GKE ADC when configured (`KERNEL_GKE_ENDPOINT` +
+ *   `KERNEL_GKE_CA_CERT`), and fall back to in-cluster when
+ *   `KERNEL_GKE_ENDPOINT` is unset and the pod's ServiceAccount token exists.
+ */
+export function workflowKubeMode(
+  serviceAccountTokenExists: () => boolean = () =>
+    existsSync(IN_CLUSTER_TOKEN_PATH),
+): WorkflowKubeMode {
+  const explicit = process.env.WORKFLOW_KUBE_MODE?.trim().toLowerCase();
+  if (explicit === "in-cluster") return "in-cluster";
+  if (explicit === "gke") return isGkeProviderConfigured() ? "gke" : "none";
+  if (isGkeProviderConfigured()) return "gke";
+  if (!process.env.KERNEL_GKE_ENDPOINT && serviceAccountTokenExists()) {
+    return "in-cluster";
+  }
+  return "none";
+}
+
+export async function workflowKubeClients(options?: {
+  loadInCluster?: () => KubeConfig;
+  loadGke?: () => Promise<{ core: CoreV1Api; apps: AppsV1Api }>;
+  serviceAccountTokenExists?: () => boolean;
+}): Promise<{ core: CoreV1Api; apps: AppsV1Api }> {
+  const mode = workflowKubeMode(options?.serviceAccountTokenExists);
+  if (mode === "in-cluster") {
+    const kc = options?.loadInCluster
+      ? options.loadInCluster()
+      : (() => {
+          const config = new KubeConfig();
+          config.loadFromCluster();
+          return config;
+        })();
+    return {
+      core: kc.makeApiClient(CoreV1Api),
+      apps: kc.makeApiClient(AppsV1Api),
+    };
+  }
+  return options?.loadGke ? options.loadGke() : gkeClients();
+}
+
 /** True when this API instance can create worker pods. */
 export function isGkeWorkerConfigured(): boolean {
-  return isGkeProviderConfigured() && Boolean(runtimeImage());
+  return workflowKubeMode() !== "none" && Boolean(runtimeImage());
+}
+
+function workerNamespace(): string {
+  return process.env.WORKFLOW_KUBE_NAMESPACE?.trim() || DEFAULT_NAMESPACE;
+}
+
+function imagePullSecrets(): V1LocalObjectReference[] | undefined {
+  const raw = process.env.WORKFLOW_IMAGE_PULL_SECRET;
+  if (raw !== undefined) {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.toLowerCase() === "none") return undefined;
+    const names = trimmed
+      .split(",")
+      .map(s => s.trim())
+      .filter(Boolean);
+    return names.length > 0 ? names.map(name => ({ name })) : undefined;
+  }
+  return workflowKubeMode() === "in-cluster"
+    ? [{ name: DEFAULT_IN_CLUSTER_IMAGE_PULL_SECRET }]
+    : undefined;
+}
+
+function workerNodeSelector(): Record<string, string> {
+  const raw = process.env.WORKFLOW_NODE_SELECTOR?.trim();
+  if (!raw) return { "mako.ai/pool": "kernels" };
+  const entries = raw
+    .split(",")
+    .map(pair => pair.trim())
+    .filter(Boolean)
+    .map(pair => {
+      const eq = pair.indexOf("=");
+      if (eq <= 0 || eq === pair.length - 1) {
+        throw new Error(
+          `Invalid WORKFLOW_NODE_SELECTOR entry "${pair}" (expected key=value)`,
+        );
+      }
+      return [pair.slice(0, eq).trim(), pair.slice(eq + 1).trim()] as const;
+    });
+  return Object.fromEntries(entries);
 }
 
 function runtimeImage(): string | undefined {
@@ -113,11 +214,11 @@ function isNotFound(error: unknown): boolean {
 export async function workerSecretExists(
   workspaceId: string,
 ): Promise<boolean> {
-  const { core } = await gkeClients();
+  const { core } = await workflowKubeClients();
   try {
     await core.readNamespacedSecret({
       name: workerName(workspaceId),
-      namespace: NAMESPACE,
+      namespace: workerNamespace(),
     });
     return true;
   } catch (error) {
@@ -135,16 +236,17 @@ export async function writeWorkerSecret(
   workspaceId: string,
   makoApiKey: string,
 ): Promise<void> {
-  const { core } = await gkeClients();
+  const { core } = await workflowKubeClients();
   const name = workerName(workspaceId);
+  const namespace = workerNamespace();
   const body = {
     metadata: { name, labels: resourceLabels(workspaceId) },
     stringData: { MAKO_API_KEY: makoApiKey },
   };
   if (await workerSecretExists(workspaceId)) {
-    await core.replaceNamespacedSecret({ name, namespace: NAMESPACE, body });
+    await core.replaceNamespacedSecret({ name, namespace, body });
   } else {
-    await core.createNamespacedSecret({ namespace: NAMESPACE, body });
+    await core.createNamespacedSecret({ namespace, body });
   }
 }
 
@@ -177,6 +279,8 @@ function deploymentBody(workspaceId: string, replicas = 1): V1Deployment {
     ...resourceLabels(workspaceId),
   };
   const tls = process.env.HATCHET_CLIENT_TLS_STRATEGY;
+  const hatchetHostPort = process.env.HATCHET_CLIENT_HOST_PORT;
+  const pullSecrets = imagePullSecrets();
   return {
     metadata: { name, labels },
     spec: {
@@ -195,7 +299,7 @@ function deploymentBody(workspaceId: string, replicas = 1): V1Deployment {
         metadata: { labels },
         spec: {
           runtimeClassName: "gvisor",
-          nodeSelector: { "mako.ai/pool": "kernels" },
+          nodeSelector: workerNodeSelector(),
           tolerations: [
             {
               key: "mako.ai/kernels",
@@ -204,6 +308,7 @@ function deploymentBody(workspaceId: string, replicas = 1): V1Deployment {
               effect: "NoSchedule",
             },
           ],
+          ...(pullSecrets ? { imagePullSecrets: pullSecrets } : {}),
           automountServiceAccountToken: false,
           // Long enough for a running task to finish when the pod is
           // replaced. Hatchet retries what does not finish in time.
@@ -228,6 +333,14 @@ function deploymentBody(workspaceId: string, replicas = 1): V1Deployment {
                 { name: "MAKO_URL", value: makoUrl() },
                 { name: "HOME", value: "/tmp" },
                 ...limitsEnv(),
+                ...(hatchetHostPort
+                  ? [
+                      {
+                        name: "HATCHET_CLIENT_HOST_PORT",
+                        value: hatchetHostPort,
+                      },
+                    ]
+                  : []),
                 // A Hatchet without TLS on its gRPC port, as Mako's own is.
                 ...(tls
                   ? [{ name: "HATCHET_CLIENT_TLS_STRATEGY", value: tls }]
@@ -288,7 +401,7 @@ function workerImage(deployment: V1Deployment): string | undefined {
   return deployment.spec?.template?.spec?.containers?.[0]?.image;
 }
 
-type AppsClient = Awaited<ReturnType<typeof gkeClients>>["apps"];
+type AppsClient = AppsV1Api;
 
 /**
  * Replace `existing` with the current body, which starts new pods: the image
@@ -311,7 +424,7 @@ async function replaceWorker(
   };
   await apps.replaceNamespacedDeployment({
     name: workerName(workspaceId),
-    namespace: NAMESPACE,
+    namespace: workerNamespace(),
     body,
   });
   logger.info("Replaced workflow worker", {
@@ -331,18 +444,19 @@ export async function ensureWorkerDeployment(
   workspaceId: string,
   restart = false,
 ): Promise<void> {
-  const { apps } = await gkeClients();
+  const { apps } = await workflowKubeClients();
   const name = workerName(workspaceId);
+  const namespace = workerNamespace();
   let existing: V1Deployment;
   try {
     existing = await apps.readNamespacedDeployment({
       name,
-      namespace: NAMESPACE,
+      namespace,
     });
   } catch (error) {
     if (!isNotFound(error)) throw error;
     await apps.createNamespacedDeployment({
-      namespace: NAMESPACE,
+      namespace,
       body: deploymentBody(workspaceId),
     });
     logger.info("Created workflow worker", { workspaceId });
@@ -382,11 +496,11 @@ export function workerSelector(): string {
 export async function rollWorkersToRuntimeImage(
   apps?: AppsClient,
 ): Promise<string[]> {
-  const client = apps ?? (await gkeClients()).apps;
+  const client = apps ?? (await workflowKubeClients()).apps;
   const image = runtimeImage();
   if (!image) return [];
   const { items } = await client.listNamespacedDeployment({
-    namespace: NAMESPACE,
+    namespace: workerNamespace(),
     labelSelector: workerSelector(),
   });
   const moved: string[] = [];
@@ -411,9 +525,9 @@ export async function rollWorkersToRuntimeImage(
 export async function listWorkers(
   apps?: AppsClient,
 ): Promise<Array<{ workspaceId: string; replicas: number }>> {
-  const client = apps ?? (await gkeClients()).apps;
+  const client = apps ?? (await workflowKubeClients()).apps;
   const { items } = await client.listNamespacedDeployment({
-    namespace: NAMESPACE,
+    namespace: workerNamespace(),
     labelSelector: workerSelector(),
   });
   return items.flatMap(deployment => {
@@ -435,13 +549,14 @@ export async function setWorkerReplicas(
   wanted: (current: number) => number,
   apps?: AppsClient,
 ): Promise<{ from: number; to: number } | null> {
-  const client = apps ?? (await gkeClients()).apps;
+  const client = apps ?? (await workflowKubeClients()).apps;
   const name = workerName(workspaceId);
+  const namespace = workerNamespace();
   let existing: V1Deployment;
   try {
     existing = await client.readNamespacedDeployment({
       name,
-      namespace: NAMESPACE,
+      namespace,
     });
   } catch (error) {
     if (isNotFound(error)) return null;
@@ -452,7 +567,7 @@ export async function setWorkerReplicas(
   if (to === from || !existing.spec) return { from, to: from };
   await client.replaceNamespacedDeployment({
     name,
-    namespace: NAMESPACE,
+    namespace,
     body: { ...existing, spec: { ...existing.spec, replicas: to } },
   });
   return { from, to };

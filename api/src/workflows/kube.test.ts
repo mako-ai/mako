@@ -208,6 +208,182 @@ async function main() {
   delete process.env.WORKFLOWS_RUNTIME_IMAGE;
   assert.deepEqual(await rollWorkersToRuntimeImage(apps as never), []);
 
+  // --- Auth mode selection & in-cluster support ---
+  const { isGkeWorkerConfigured, workflowKubeClients, workflowKubeMode } =
+    await import("./kube");
+  const { KubeConfig } = await import("@kubernetes/client-node");
+
+  const clearKubeEnv = () => {
+    delete process.env.WORKFLOW_KUBE_MODE;
+    delete process.env.WORKFLOW_IMAGE_PULL_SECRET;
+    delete process.env.WORKFLOW_NODE_SELECTOR;
+    delete process.env.WORKFLOW_KUBE_NAMESPACE;
+    delete process.env.HATCHET_CLIENT_HOST_PORT;
+    delete process.env.KERNEL_GKE_ENDPOINT;
+    delete process.env.KERNEL_GKE_CA_CERT;
+  };
+
+  clearKubeEnv();
+  // Neither GKE nor SA token -> none.
+  assert.equal(
+    workflowKubeMode(() => false),
+    "none",
+  );
+  // Unset KERNEL_GKE_ENDPOINT + SA token present -> auto in-cluster.
+  assert.equal(
+    workflowKubeMode(() => true),
+    "in-cluster",
+  );
+  // Partial GKE config (endpoint without CA) does not silently fall back.
+  process.env.KERNEL_GKE_ENDPOINT = "https://gke.test";
+  assert.equal(
+    workflowKubeMode(() => true),
+    "none",
+  );
+  // Full GKE config -> gke (even if SA token exists).
+  process.env.KERNEL_GKE_CA_CERT = "Y2E=";
+  assert.equal(
+    workflowKubeMode(() => true),
+    "gke",
+  );
+  // Explicit WORKFLOW_KUBE_MODE=in-cluster overrides GKE env vars.
+  process.env.WORKFLOW_KUBE_MODE = "in-cluster";
+  assert.equal(
+    workflowKubeMode(() => false),
+    "in-cluster",
+  );
+  // Explicit WORKFLOW_KUBE_MODE=gke selects gke when configured, none otherwise.
+  process.env.WORKFLOW_KUBE_MODE = "gke";
+  assert.equal(
+    workflowKubeMode(() => true),
+    "gke",
+  );
+  delete process.env.KERNEL_GKE_ENDPOINT;
+  assert.equal(
+    workflowKubeMode(() => true),
+    "none",
+  );
+
+  // isGkeWorkerConfigured reflects both mode and runtime image.
+  clearKubeEnv();
+  process.env.WORKFLOW_KUBE_MODE = "in-cluster";
+  delete process.env.WORKFLOWS_RUNTIME_IMAGE;
+  assert.equal(isGkeWorkerConfigured(), false);
+  process.env.WORKFLOWS_RUNTIME_IMAGE = NEW;
+  assert.equal(isGkeWorkerConfigured(), true);
+
+  // workflowKubeClients dispatches to loadInCluster vs loadGke.
+  let inClusterCalls = 0;
+  let gkeCalls = 0;
+  const fakeKc = () => {
+    inClusterCalls++;
+    const kc = new KubeConfig();
+    kc.loadFromOptions({
+      clusters: [{ name: "in-cluster", server: "https://10.96.0.1:443" }],
+      users: [{ name: "sa", token: "test-token" }],
+      contexts: [{ name: "ctx", cluster: "in-cluster", user: "sa" }],
+      currentContext: "ctx",
+    });
+    return kc;
+  };
+  const fakeGke = async () => {
+    gkeCalls++;
+    return { core: {} as never, apps: {} as never };
+  };
+  const inClusterClients = await workflowKubeClients({
+    loadInCluster: fakeKc,
+    loadGke: fakeGke,
+  });
+  assert.equal(inClusterCalls, 1);
+  assert.equal(gkeCalls, 0);
+  assert.ok(inClusterClients.core);
+  assert.ok(inClusterClients.apps);
+
+  clearKubeEnv();
+  process.env.KERNEL_GKE_ENDPOINT = "https://gke.test";
+  process.env.KERNEL_GKE_CA_CERT = "Y2E=";
+  await workflowKubeClients({
+    loadInCluster: fakeKc,
+    loadGke: fakeGke,
+  });
+  assert.equal(inClusterCalls, 1);
+  assert.equal(gkeCalls, 1);
+
+  // Pod spec in GKE mode vs in-cluster mode (imagePullSecrets, nodeSelector,
+  // runtimeClassName, HATCHET_CLIENT_HOST_PORT, namespace).
+  const captured: Array<{ namespace?: string; body: V1Deployment }> = [];
+  const captureApps = {
+    listNamespacedDeployment: async (req: { namespace?: string }) => {
+      captured.push({ namespace: req.namespace, body: {} as V1Deployment });
+      return { items: [worker("ws1", OLD)] };
+    },
+    replaceNamespacedDeployment: async (req: {
+      namespace?: string;
+      body: V1Deployment;
+    }) => {
+      captured.push({ namespace: req.namespace, body: req.body });
+      return req.body;
+    },
+  };
+
+  // GKE mode: no imagePullSecrets by default, default pool nodeSelector + gvisor.
+  process.env.WORKFLOWS_RUNTIME_IMAGE = NEW;
+  captured.length = 0;
+  await rollWorkersToRuntimeImage(captureApps as never);
+  const gkePodSpec = captured[1].body.spec?.template.spec;
+  assert.equal(captured[0].namespace, "mako-workflows");
+  assert.equal(gkePodSpec?.runtimeClassName, "gvisor");
+  assert.deepEqual(gkePodSpec?.nodeSelector, { "mako.ai/pool": "kernels" });
+  assert.equal(gkePodSpec?.imagePullSecrets, undefined);
+
+  // In-cluster mode: defaults imagePullSecrets to gcp-gar-pull.
+  process.env.WORKFLOW_KUBE_MODE = "in-cluster";
+  captured.length = 0;
+  await rollWorkersToRuntimeImage(captureApps as never);
+  const inClusterPodSpec = captured[1].body.spec?.template.spec;
+  assert.deepEqual(inClusterPodSpec?.imagePullSecrets, [
+    { name: "gcp-gar-pull" },
+  ]);
+  assert.equal(inClusterPodSpec?.runtimeClassName, "gvisor");
+  assert.deepEqual(inClusterPodSpec?.nodeSelector, {
+    "mako.ai/pool": "kernels",
+  });
+
+  // Custom WORKFLOW_IMAGE_PULL_SECRET, WORKFLOW_NODE_SELECTOR, namespace, and
+  // HATCHET_CLIENT_HOST_PORT.
+  process.env.WORKFLOW_IMAGE_PULL_SECRET = "custom-pull, second-pull";
+  process.env.WORKFLOW_NODE_SELECTOR = "gvisor=true";
+  process.env.WORKFLOW_KUBE_NAMESPACE = "mako-workflows-dev";
+  process.env.HATCHET_CLIENT_HOST_PORT =
+    "hatchet-engine.mako-prod.svc.cluster.local:7070";
+  captured.length = 0;
+  await rollWorkersToRuntimeImage(captureApps as never);
+  const customPodSpec = captured[1].body.spec?.template.spec;
+  assert.equal(captured[0].namespace, "mako-workflows-dev");
+  assert.equal(captured[1].namespace, "mako-workflows-dev");
+  assert.deepEqual(customPodSpec?.imagePullSecrets, [
+    { name: "custom-pull" },
+    { name: "second-pull" },
+  ]);
+  assert.deepEqual(customPodSpec?.nodeSelector, { gvisor: "true" });
+  const customEnv = Object.fromEntries(
+    (customPodSpec?.containers?.[0].env ?? []).map(e => [e.name, e.value]),
+  );
+  assert.equal(
+    customEnv.HATCHET_CLIENT_HOST_PORT,
+    "hatchet-engine.mako-prod.svc.cluster.local:7070",
+  );
+
+  // WORKFLOW_IMAGE_PULL_SECRET=none disables imagePullSecrets in in-cluster mode.
+  process.env.WORKFLOW_IMAGE_PULL_SECRET = "none";
+  captured.length = 0;
+  await rollWorkersToRuntimeImage(captureApps as never);
+  assert.equal(
+    captured[1].body.spec?.template.spec?.imagePullSecrets,
+    undefined,
+  );
+  clearKubeEnv();
+
   console.log("workflow kube tests passed");
 }
 
