@@ -1,184 +1,187 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # manage-preview-db.sh
-# 
-# Manages ephemeral MongoDB databases for PR previews.
-# Used when a PR has migration changes and needs an isolated database.
+#
+# Manages migration-gated ephemeral Postgres databases for Kubernetes PR previews
+# on mako-dev (`mako-pg-rw.mako.svc.cluster.local`).
+#
+# Strategy:
+#   - PRs WITHOUT Postgres migration/schema changes reuse `mako_dev_shared` directly
+#     (0 extra DB creation, 0 extra disk, instant boot).
+#   - PRs WITH Postgres migration/schema changes clone `mako_pr_<N>` from
+#     `mako_dev_template` using `STRATEGY FILE_COPY` (~1-2s on NVMe, zero WAL bloat).
 #
 # Usage:
+#   ./scripts/manage-preview-db.sh detect-migrations <base_ref> [head_ref]
 #   ./scripts/manage-preview-db.sh create <pr_number>
 #   ./scripts/manage-preview-db.sh delete <pr_number>
 #   ./scripts/manage-preview-db.sh list
+#   ./scripts/manage-preview-db.sh cleanup
 #
 # Environment:
-#   STAGING_DATABASE_URL - MongoDB connection string for the staging cluster
-#
-# The script creates databases named: staging_pr_<number>
+#   PG_ADMIN_URL    - Postgres superuser connection string (required for create/delete/list)
+#   PG_TEMPLATE_DB  - Template database name (default: mako_dev_template)
+#   PG_APP_USER     - Owner role for cloned preview databases (default: mako)
 
-set -e
+set -euo pipefail
 
 ACTION="${1:-}"
-PR_NUMBER="${2:-}"
+ARG2="${2:-}"
+ARG3="${3:-HEAD}"
 
-# Colors for output
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-NC='\033[0m' # No Color
+PG_TEMPLATE_DB="${PG_TEMPLATE_DB:-mako_dev_template}"
+PG_APP_USER="${PG_APP_USER:-mako}"
+
+# Paths that require an isolated per-PR Postgres database clone + `pnpm pg:migrate`.
+# Unit test files (*.test.ts) under these paths are excluded to avoid false positives.
+PG_MIGRATION_PATHS=(
+  "api/src/database/pg/migrations/"
+  "api/src/database/pg/schema/"
+  "api/src/database/pg/drizzle.config.ts"
+  "api/src/database/pg/migrate.ts"
+)
 
 log_info() {
-    echo -e "${GREEN}[INFO]${NC} $1"
+  echo "[INFO] $*" >&2
 }
 
 log_warn() {
-    echo -e "${YELLOW}[WARN]${NC} $1"
+  echo "[WARN] $*" >&2
 }
 
 log_error() {
-    echo -e "${RED}[ERROR]${NC} $1"
+  echo "[ERROR] $*" >&2
 }
 
-check_env() {
-    if [ -z "$STAGING_DATABASE_URL" ]; then
-        log_error "STAGING_DATABASE_URL environment variable is not set"
-        exit 1
-    fi
+require_pr_number() {
+  local pr_num="$1"
+  if [[ ! "$pr_num" =~ ^[0-9]+$ ]]; then
+    log_error "PR number must be a positive integer (got: '${pr_num}')"
+    exit 1
+  fi
 }
 
-check_mongosh() {
-    if ! command -v mongosh &> /dev/null; then
-        log_error "mongosh is not installed. Install it from: https://www.mongodb.com/try/download/shell"
-        exit 1
-    fi
+require_pg_env() {
+  if [[ -z "${PG_ADMIN_URL:-}" ]]; then
+    log_error "PG_ADMIN_URL environment variable is not set"
+    exit 1
+  fi
+  if ! command -v psql >/dev/null 2>&1; then
+    log_error "psql is not installed (install postgresql-client)"
+    exit 1
+  fi
 }
 
 get_db_name() {
-    echo "staging_pr_${PR_NUMBER}"
+  echo "mako_pr_${1}"
+}
+
+detect_migrations() {
+  local base_ref="$1"
+  local head_ref="$2"
+  if [[ -z "$base_ref" ]]; then
+    log_error "Base git ref is required for detect-migrations"
+    exit 1
+  fi
+
+  local changed
+  changed=$(git diff --name-only "${base_ref}...${head_ref}" -- "${PG_MIGRATION_PATHS[@]}" \
+    | grep -v '\.test\.ts$' || true)
+
+  if [[ -n "$changed" ]]; then
+    echo "$changed"
+    return 0
+  fi
+  return 1
 }
 
 create_database() {
-    local db_name=$(get_db_name)
-    log_info "Creating ephemeral database: ${db_name}"
-    
-    # MongoDB creates databases implicitly when you insert data
-    # We'll create a placeholder collection to ensure the database exists
-    mongosh "$STAGING_DATABASE_URL" --quiet --eval "
-        const db = db.getSiblingDB('${db_name}');
-        db.createCollection('_pr_metadata');
-        db._pr_metadata.insertOne({
-            pr_number: ${PR_NUMBER},
-            created_at: new Date(),
-            type: 'ephemeral_preview'
-        });
-        print('Database ${db_name} created successfully');
-    "
-    
-    log_info "Database created: ${db_name}"
-    
-    # Output the connection string for this database
-    # Replace the database name in the URL
-    local new_url=$(echo "$STAGING_DATABASE_URL" | sed "s|/[^/?]*\?|/${db_name}?|" | sed "s|/[^/?]*$|/${db_name}|")
-    echo ""
-    log_info "Connection string for PR #${PR_NUMBER}:"
-    echo "$new_url"
+  local pr_num="$1"
+  require_pr_number "$pr_num"
+  require_pg_env
+
+  local db_name
+  db_name="$(get_db_name "$pr_num")"
+  local start_ts
+  start_ts="$(date +%s)"
+
+  log_info "Cloning ${PG_TEMPLATE_DB} -> ${db_name} (STRATEGY FILE_COPY, owner ${PG_APP_USER})..."
+  psql "$PG_ADMIN_URL" -v ON_ERROR_STOP=1 \
+    -c "DROP DATABASE IF EXISTS \"${db_name}\" WITH (FORCE);"
+  psql "$PG_ADMIN_URL" -v ON_ERROR_STOP=1 \
+    -c "CREATE DATABASE \"${db_name}\" WITH TEMPLATE \"${PG_TEMPLATE_DB}\" STRATEGY FILE_COPY OWNER \"${PG_APP_USER}\";"
+
+  local elapsed=$(( $(date +%s) - start_ts ))
+  log_info "Created ${db_name} from ${PG_TEMPLATE_DB} in ${elapsed}s"
+  echo "$db_name"
 }
 
 delete_database() {
-    local db_name=$(get_db_name)
-    log_info "Deleting ephemeral database: ${db_name}"
-    
-    mongosh "$STAGING_DATABASE_URL" --quiet --eval "
-        const db = db.getSiblingDB('${db_name}');
-        db.dropDatabase();
-        print('Database ${db_name} deleted successfully');
-    "
-    
-    log_info "Database deleted: ${db_name}"
+  local pr_num="$1"
+  require_pr_number "$pr_num"
+  require_pg_env
+
+  local db_name
+  db_name="$(get_db_name "$pr_num")"
+  log_info "Dropping ephemeral preview database (if present): ${db_name}"
+  psql "$PG_ADMIN_URL" -v ON_ERROR_STOP=1 \
+    -c "DROP DATABASE IF EXISTS \"${db_name}\" WITH (FORCE);"
+  log_info "Cleaned up ${db_name}"
 }
 
 list_databases() {
-    log_info "Listing all ephemeral PR databases..."
-    
-    mongosh "$STAGING_DATABASE_URL" --quiet --eval "
-        const dbs = db.adminCommand({ listDatabases: 1 }).databases;
-        const prDbs = dbs.filter(d => d.name.startsWith('staging_pr_'));
-        
-        if (prDbs.length === 0) {
-            print('No ephemeral PR databases found');
-        } else {
-            print('Found ' + prDbs.length + ' ephemeral PR database(s):');
-            prDbs.forEach(d => {
-                const prNum = d.name.replace('staging_pr_', '');
-                const sizeMB = (d.sizeOnDisk / 1024 / 1024).toFixed(2);
-                print('  - PR #' + prNum + ' (' + d.name + ') - ' + sizeMB + ' MB');
-            });
-        }
-    "
+  require_pg_env
+  log_info "Listing ephemeral PR preview Postgres databases..."
+  psql "$PG_ADMIN_URL" -v ON_ERROR_STOP=1 -c "
+    SELECT datname AS database,
+           pg_get_userbyid(datdba) AS owner,
+           pg_size_pretty(pg_database_size(datname)) AS size
+    FROM pg_database
+    WHERE datname LIKE 'mako_pr_%'
+    ORDER BY datname;
+  "
 }
 
 cleanup_stale() {
-    log_info "Cleaning up stale ephemeral databases..."
-    log_warn "This will delete databases for PRs that are no longer open"
-    
-    # This would require GitHub API access to check PR status
-    # For now, just list what exists
-    list_databases
-    
-    log_warn "Manual cleanup: Use 'delete <pr_number>' for databases you want to remove"
+  list_databases
+  log_warn "Manual cleanup: run '$0 delete <pr_number>' for any stale PR database above."
 }
 
 show_usage() {
-    echo "Usage: $0 <action> [pr_number]"
-    echo ""
-    echo "Actions:"
-    echo "  create <pr_number>  - Create an ephemeral database for a PR"
-    echo "  delete <pr_number>  - Delete an ephemeral database for a PR"
-    echo "  list                - List all ephemeral PR databases"
-    echo "  cleanup             - Show stale databases (requires manual deletion)"
-    echo ""
-    echo "Environment:"
-    echo "  STAGING_DATABASE_URL - MongoDB connection string (required)"
-    echo ""
-    echo "Examples:"
-    echo "  $0 create 123       # Create database for PR #123"
-    echo "  $0 delete 123       # Delete database for PR #123"
-    echo "  $0 list             # List all PR databases"
+  cat <<EOF
+Usage: $0 <action> [args...]
+
+Actions:
+  detect-migrations <base_ref> [head_ref]  - Exit 0 and print changed PG migration/schema files; exit 1 if none
+  create <pr_number>                       - Clone mako_pr_<N> from \${PG_TEMPLATE_DB:-mako_dev_template}
+  delete <pr_number>                       - Drop mako_pr_<N> (WITH FORCE)
+  list                                     - List all mako_pr_* preview databases
+  cleanup                                  - List preview databases for manual cleanup
+
+Environment:
+  PG_ADMIN_URL    - Postgres superuser URL (required for create/delete/list/cleanup)
+  PG_TEMPLATE_DB  - Template database (default: mako_dev_template)
+  PG_APP_USER     - Owner role for preview databases (default: mako)
+EOF
 }
 
-# Main
 case "$ACTION" in
-    create)
-        if [ -z "$PR_NUMBER" ]; then
-            log_error "PR number is required for create action"
-            show_usage
-            exit 1
-        fi
-        check_env
-        check_mongosh
-        create_database
-        ;;
-    delete)
-        if [ -z "$PR_NUMBER" ]; then
-            log_error "PR number is required for delete action"
-            show_usage
-            exit 1
-        fi
-        check_env
-        check_mongosh
-        delete_database
-        ;;
-    list)
-        check_env
-        check_mongosh
-        list_databases
-        ;;
-    cleanup)
-        check_env
-        check_mongosh
-        cleanup_stale
-        ;;
-    *)
-        show_usage
-        exit 1
-        ;;
+  detect-migrations)
+    detect_migrations "$ARG2" "$ARG3"
+    ;;
+  create)
+    create_database "$ARG2"
+    ;;
+  delete)
+    delete_database "$ARG2"
+    ;;
+  list)
+    list_databases
+    ;;
+  cleanup)
+    cleanup_stale
+    ;;
+  *)
+    show_usage
+    exit 1
+    ;;
 esac
-
