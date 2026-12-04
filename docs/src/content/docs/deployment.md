@@ -32,8 +32,23 @@ CI (`deploy-app.yml`) builds once on the runner with `pnpm run build:ci`, then p
 
 ### Docker Compose (Development)
 
+`docker-compose.yml` runs the whole local stack with no external cloud accounts. Copy `.env.local.example` to `.env` to point Mako at it.
+
+| Service             | Port / URL                | Notes                                      |
+| ------------------- | ------------------------- | ------------------------------------------ |
+| `postgres-platform` | `localhost:5433`          | PostgreSQL 18 + pgvector (user/pass/db `mako`) |
+| `mongo`             | `localhost:27017`         | MongoDB 7 as a single-node `rs0` replica set |
+| `valkey`            | `localhost:6379`          | Redis-compatible; set `REDIS_URL`          |
+| `inngest`           | http://localhost:8288     | Self-hosted Inngest UI/API                 |
+| `notebook-kernel`   | http://localhost:8888     | Jupyter Kernel Gateway for notebook cells  |
+
+Optional profiles:
+
+- `workflows`: Hatchet Lite (http://localhost:8086) plus the workflow worker. `docker compose --profile workflows up -d`
+- `app`: the containerized Mako API and web UI on http://localhost:8080, with no local Node or pnpm needed. `docker compose --profile app up -d`
+
 ```bash
-# Start the notebook kernel and local platform Postgres
+# Start local dependencies
 pnpm run docker:up
 
 # Stop
@@ -43,7 +58,15 @@ pnpm run docker:down
 pnpm run docker:clean
 ```
 
+## Self-Hosted Kubernetes
+
+`deploy/k8s/` holds manifests for running the full stack on any Kubernetes cluster with no proprietary cloud dependencies: CloudNativePG PostgreSQL with PgBouncer, Valkey, MongoDB (Percona operator), Hatchet, self-hosted Inngest and the Mako API (2 replicas, `/health` probe). Apply them in order (`00-namespace.yaml` through `06-mako-api.yaml`). See `deploy/k8s/README.md` for the step-by-step install.
+
+`deploy/k8s/previews/preview-template.yaml` is the template for ephemeral per-PR previews.
+
 ## Google Cloud Run
+
+> **Legacy path.** Production and PR previews now run on the self-hosted Kubernetes stack (`deploy-k8s-prod.yml` on push to `master`, `preview-k8s.yml` per PR). The Cloud Run workflow `deploy-app.yml` only runs manually (`workflow_dispatch`) as a fallback.
 
 Mako includes a deploy script for Cloud Run:
 
@@ -146,6 +169,10 @@ Only Langfuse/GenAI/LLM spans are exported — unrelated HTTP and database spans
 are filtered out and never count toward billable units. A defensive redaction
 pass strips connection strings, bearer tokens, provider API keys, and card
 numbers before any trace leaves the process.
+
+### Distributed tracing (OTLP / Grafana Tempo)
+
+Tracing starts when either the Langfuse keys or `OTEL_EXPORTER_OTLP_ENDPOINT` is set. With the OTLP endpoint set, Mako also posts spans as OTLP/HTTP JSON to `<endpoint>/v1/traces`, for example to Grafana Tempo, alongside Langfuse (if configured). Optional: `SERVICE_NAME` (default `mako-api`) and `LANGFUSE_RELEASE` (release label on Langfuse traces). MCP tool calls are traced too.
 
 ### Artifact Storage
 

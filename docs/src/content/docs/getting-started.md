@@ -7,7 +7,7 @@ description: Set up Mako locally in 5 minutes.
 
 - **Node.js** v22.12+ (CI and production run Node 24)
 - **pnpm** v8+
-- **Docker** & Docker Compose (for platform Postgres and the notebook kernel)
+- **Docker** & Docker Compose (for local Postgres, MongoDB, Valkey, Inngest and the notebook kernel)
 
 ## Installation
 
@@ -22,6 +22,17 @@ pnpm install
 # Set up environment
 cp .env.example .env
 ```
+
+**No cloud accounts?** Use the zero-cloud config instead. `.env.local.example` points `DATABASE_URL` at the local MongoDB (replica set `rs0`), `POSTGRES_URL` at local platform Postgres, `REDIS_URL` at local Valkey, and Inngest at the local dev server. It also carries throwaway `ENCRYPTION_KEY`/`SESSION_SECRET` values; replace them in any shared environment.
+
+```bash
+cp .env.local.example .env
+docker compose up -d --wait
+pnpm run pg:migrate
+pnpm install && pnpm run dev
+```
+
+You still need `AI_GATEWAY_API_KEY` for the AI features.
 
 Edit `.env` with your configuration. Required:
 
@@ -40,7 +51,8 @@ For OAuth login, set `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET` and/or `GH_CLIENT
 ## Start Development
 
 ```bash
-# Start the notebook kernel and wait for local platform Postgres
+# Start local dependencies (Postgres, MongoDB, Valkey, Inngest, notebook kernel)
+# and wait for them to be healthy
 docker compose up -d --wait
 
 # Apply the platform Postgres schema (Drizzle migrations)
