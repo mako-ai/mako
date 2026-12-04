@@ -2,10 +2,10 @@ name: PR Preview (mako-k8s)
 
 # Ephemeral Kubernetes deploy previews on mako-k8s (runs on self-hosted ARC runners).
 # - Builds & pushes PR image to GHCR (ghcr.io/mako-ai/mako:pr-<N>) with GITHUB_TOKEN
-# - Smart Postgres DB branching from nightly Neon clone (`mako_dev_template`):
-#     * No migrations changed -> attaches directly to shared `mako_dev_shared` (0s)
-#     * Migrations changed    -> clones `mako_pr_<N>` from `mako_dev_template` (~2s on ZFS)
-#                                and runs `pnpm pg:migrate`
+# - Migration-gated Postgres DB branching from `mako_dev_template`:
+#     * No migrations/schema changed -> reuses shared `mako_dev_shared` (0s, 0 extra disk)
+#     * Migrations/schema changed    -> clones `mako_pr_<N>` from `mako_dev_template`
+#                                       via `STRATEGY FILE_COPY` (~1-2s on NVMe) and runs `pnpm pg:migrate`
 # - Deploys into namespace `mako-previews` using the runner's in-cluster ServiceAccount
 # - Cleans up deployment, service, and cloned DB automatically when PR closes
 
@@ -56,13 +56,21 @@ jobs:
         id: vars
         run: |
           PR_NUM="${{ github.event.pull_request.number || inputs.pr_number }}"
+          if [[ ! "$PR_NUM" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid PR number: ${PR_NUM}"
+            exit 1
+          fi
           BASE_SHA="${{ github.event.pull_request.base.sha || 'origin/master' }}"
           HAS_MIGRATIONS="false"
-          if git diff --name-only "${BASE_SHA}...HEAD" -- api/src/database/pg/migrations/ | grep -q .; then
+          MIGRATION_FILES="$(bash scripts/manage-preview-db.sh detect-migrations "${BASE_SHA}" HEAD || true)"
+          if [ -n "$MIGRATION_FILES" ]; then
             HAS_MIGRATIONS="true"
             PREVIEW_PG_DB="mako_pr_${PR_NUM}"
+            echo "Postgres migration/schema changes detected:"
+            echo "$MIGRATION_FILES"
           else
             PREVIEW_PG_DB="mako_dev_shared"
+            echo "No Postgres migration/schema changes detected -> reusing mako_dev_shared (0 extra DB, 0 extra disk)."
           fi
           echo "pr_number=${PR_NUM}" >> "$GITHUB_OUTPUT"
           echo "image_ref=${IMAGE_REPO}:pr-${PR_NUM}" >> "$GITHUB_OUTPUT"
@@ -103,20 +111,22 @@ jobs:
             sudo apt-get update -qq && sudo apt-get install -y -qq gettext-base postgresql-client
           fi
 
-      - name: Clone mako_dev_template & run migrations (if PR modifies migrations)
+      - name: Clone mako_dev_template & run migrations (if PR modifies PG migrations/schema)
         if: steps.vars.outputs.has_migrations == 'true'
         env:
+          PR_NUMBER: ${{ steps.vars.outputs.pr_number }}
           PREVIEW_PG_DB: ${{ steps.vars.outputs.preview_pg_db }}
         run: |
           PG_ADMIN_URL=$(kubectl get secret mako-preview-shared-secrets -n mako-previews -o jsonpath='{.data.PG_ADMIN_URL}' | base64 -d)
           PG_APP_USER=$(kubectl get secret mako-preview-shared-secrets -n mako-previews -o jsonpath='{.data.PG_APP_USER}' | base64 -d)
           PG_APP_PASS=$(kubectl get secret mako-preview-shared-secrets -n mako-previews -o jsonpath='{.data.PG_APP_PASS}' | base64 -d)
+          kubectl get secret mako-pg-ca -n mako-previews -o jsonpath='{.data.ca\.crt}' | base64 -d > /tmp/mako-pg-ca.crt
 
-          echo "Cloning mako_dev_template -> ${PREVIEW_PG_DB}..."
-          psql "$PG_ADMIN_URL" -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS \"${PREVIEW_PG_DB}\" WITH (FORCE);"
-          psql "$PG_ADMIN_URL" -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"${PREVIEW_PG_DB}\" WITH TEMPLATE mako_dev_template OWNER mako;"
+          PG_ADMIN_URL="$PG_ADMIN_URL" PG_APP_USER="$PG_APP_USER" \
+            bash scripts/manage-preview-db.sh create "${PR_NUMBER}"
 
           echo "Running Drizzle migrations against ${PREVIEW_PG_DB}..."
+          export NODE_EXTRA_CA_CERTS="/tmp/mako-pg-ca.crt"
           export POSTGRES_DIRECT_URL="postgresql://${PG_APP_USER}:${PG_APP_PASS}@mako-pg-rw.mako.svc.cluster.local:5432/${PREVIEW_PG_DB}?sslmode=require"
           export POSTGRES_URL="$POSTGRES_DIRECT_URL"
           pnpm install --frozen-lockfile
@@ -207,9 +217,19 @@ jobs:
         env:
           PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
         run: |
+          if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid PR number: ${PR_NUMBER}"
+            exit 1
+          fi
           kubectl delete deploy,svc -n mako-previews -l "mako.ai/pr-number=${PR_NUMBER}" --ignore-not-found
           PG_ADMIN_URL=$(kubectl get secret mako-preview-shared-secrets -n mako-previews -o jsonpath='{.data.PG_ADMIN_URL}' | base64 -d || true)
           if [ -n "$PG_ADMIN_URL" ]; then
-            psql "$PG_ADMIN_URL" -c "DROP DATABASE IF EXISTS \"mako_pr_${PR_NUMBER}\" WITH (FORCE);" || true
+            DB_EXISTS=$(psql "$PG_ADMIN_URL" -tAc "SELECT 1 FROM pg_database WHERE datname = 'mako_pr_${PR_NUMBER}';" || true)
+            if [ "$DB_EXISTS" = "1" ]; then
+              echo "Dropping isolated preview DB mako_pr_${PR_NUMBER}..."
+              psql "$PG_ADMIN_URL" -c "DROP DATABASE IF EXISTS \"mako_pr_${PR_NUMBER}\" WITH (FORCE);" || true
+            else
+              echo "No isolated preview DB (mako_pr_${PR_NUMBER}) to drop — PR used mako_dev_shared."
+            fi
           fi
-          echo "Cleaned up mako-pr-${PR_NUMBER} and any cloned DB."
+          echo "Cleaned up mako-pr-${PR_NUMBER}."
