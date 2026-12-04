@@ -1,12 +1,15 @@
 /**
- * Kernel provider selection. `KERNEL_PROVIDER` picks explicitly; otherwise we
- * auto-detect: a configured GKE cluster wins, else a static gateway URL (dev),
- * else the provider is unavailable and notebook execution reports "not
- * configured" instead of crashing.
+ * Kernel provider selection. `KERNEL_PROVIDER` picks explicitly (`k8s`, `gke`,
+ * `static`); otherwise we auto-detect: a configured GKE cluster wins, else an
+ * explicit `KERNEL_KUBE_MODE=in-cluster`, else a static gateway URL (dev),
+ * else an auto-detected in-cluster ServiceAccount, else the provider is
+ * unavailable and notebook execution reports "not configured" instead of
+ * crashing.
  */
 import {
   GKEKernelProvider,
   isGkeProviderConfigured,
+  kernelKubeMode,
 } from "./gke-kernel-provider";
 import {
   StaticKernelProvider,
@@ -24,13 +27,20 @@ export function getKernelProvider(): KernelProvider | null {
 }
 
 function resolveProvider(): KernelProvider | null {
-  const explicit = process.env.KERNEL_PROVIDER?.toLowerCase();
-  if (explicit === "gke") return new GKEKernelProvider();
+  const explicit = process.env.KERNEL_PROVIDER?.trim().toLowerCase();
+  if (explicit === "k8s") return new GKEKernelProvider({ name: "k8s" });
+  if (explicit === "gke") return new GKEKernelProvider({ name: "gke" });
   if (explicit === "static") return new StaticKernelProvider();
   if (explicit && explicit !== "auto") return null; // unknown value → disabled
 
-  if (isGkeProviderConfigured()) return new GKEKernelProvider();
+  if (process.env.KERNEL_KUBE_MODE?.trim().toLowerCase() === "in-cluster") {
+    return new GKEKernelProvider({ name: "k8s" });
+  }
+  if (isGkeProviderConfigured()) return new GKEKernelProvider({ name: "gke" });
   if (isStaticProviderConfigured()) return new StaticKernelProvider();
+  if (kernelKubeMode() === "in-cluster") {
+    return new GKEKernelProvider({ name: "k8s" });
+  }
   return null;
 }
 

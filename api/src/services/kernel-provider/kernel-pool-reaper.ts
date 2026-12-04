@@ -21,14 +21,28 @@
 import type { AppsV1Api, CoreV1Api, V1Pod } from "@kubernetes/client-node";
 
 import { loggers } from "../../logging";
+import {
+  SESSION_KERNEL_COMPONENT,
+  SESSION_KERNEL_SELECTOR,
+  kernelNamespace,
+} from "./gke-kernel-provider";
 
 const logger = loggers.api("kernel-pool-reaper");
 
-const NAMESPACE = process.env.KERNEL_NAMESPACE || "mako-notebooks";
-const DEPLOYMENT = process.env.KERNEL_POOL_DEPLOYMENT || "kernel-pool";
-const GATEWAY_PORT = process.env.KERNEL_GATEWAY_PORT || "8888";
 const POD_LABEL = "app.kubernetes.io/name=mako-kernel";
 const GATEWAY_TIMEOUT_MS = 10_000;
+
+function poolDeployment(): string {
+  return process.env.KERNEL_POOL_DEPLOYMENT?.trim() || "kernel-pool";
+}
+
+function gatewayPort(): string {
+  return process.env.KERNEL_GATEWAY_PORT?.trim() || "8888";
+}
+
+function isNotFound(error: unknown): boolean {
+  return (error as { code?: number } | null)?.code === 404;
+}
 
 /** Same TTL as the session service: idle this long, a kernel may go. */
 export function idleTtlMs(): number {
@@ -82,7 +96,7 @@ async function listGatewayKernels(
   podIp: string,
 ): Promise<GatewayKernel[] | null> {
   try {
-    const res = await fetch(`http://${podIp}:${GATEWAY_PORT}/api/kernels`, {
+    const res = await fetch(`http://${podIp}:${gatewayPort()}/api/kernels`, {
       signal: AbortSignal.timeout(GATEWAY_TIMEOUT_MS),
     });
     if (!res.ok) return null;
@@ -107,9 +121,81 @@ export interface ReapResult {
   kept?: string;
 }
 
+export interface ReapSessionPodsResult {
+  checked: number;
+  deleted: string[];
+  kept: Array<{ name: string; reason: string }>;
+}
+
+/**
+ * Reap idle or terminated per-session isolated kernel pods
+ * (`app.kubernetes.io/component=session-kernel`). Each pod belongs to a single
+ * notebook session and is evaluated independently, so one active tenant never
+ * blocks reaping another tenant's idle pod.
+ */
+export async function reapIdleSessionPods(
+  clients: { core: CoreV1Api },
+  options: {
+    nowMs?: number;
+    listKernels?: (podIp: string) => Promise<GatewayKernel[] | null>;
+  } = {},
+): Promise<ReapSessionPodsResult> {
+  const nowMs = options.nowMs ?? Date.now();
+  const listKernels = options.listKernels ?? listGatewayKernels;
+  const namespace = kernelNamespace();
+
+  const { items } = await clients.core.listNamespacedPod({
+    namespace,
+    labelSelector: SESSION_KERNEL_SELECTOR,
+  });
+
+  const active = (items ?? []).filter(pod => !pod.metadata?.deletionTimestamp);
+  const deleted: string[] = [];
+  const kept: Array<{ name: string; reason: string }> = [];
+
+  for (const pod of active) {
+    const name = pod.metadata?.name;
+    if (!name) continue;
+    const phase = pod.status?.phase;
+    if (phase === "Failed" || phase === "Succeeded") {
+      try {
+        await clients.core.deleteNamespacedPod({ name, namespace });
+        deleted.push(name);
+      } catch (error) {
+        if (!isNotFound(error)) throw error;
+      }
+      continue;
+    }
+
+    const ip = pod.status?.podIP;
+    const view: PodView = {
+      name,
+      startedAtMs: ip ? startedAt(pod) : undefined,
+      kernels: ip ? await listKernels(ip) : null,
+    };
+    const reason = keepReason([view], nowMs);
+    if (reason) {
+      kept.push({ name, reason });
+      continue;
+    }
+
+    try {
+      await clients.core.deleteNamespacedPod({ name, namespace });
+      deleted.push(name);
+      logger.info("Deleted idle isolated kernel pod", { pod: name, namespace });
+    } catch (error) {
+      if (!isNotFound(error)) throw error;
+    }
+  }
+
+  return { checked: active.length, deleted, kept };
+}
+
 /**
  * Scale the kernel pool down to `minReplicas()` when it is idle. Pods that
- * are terminating are ignored; pods without an IP yet count as just started.
+ * are terminating or belong to per-session isolated kernels are ignored; pods
+ * without an IP yet count as just started. Returns `{ from: 0, to: 0 }` when
+ * the warm-pool Deployment does not exist (404).
  */
 export async function reapIdleKernelPool(
   clients: { core: CoreV1Api; apps: AppsV1Api },
@@ -121,20 +207,33 @@ export async function reapIdleKernelPool(
   const nowMs = options.nowMs ?? Date.now();
   const listKernels = options.listKernels ?? listGatewayKernels;
   const target = minReplicas();
-  const scale = await clients.apps.readNamespacedDeploymentScale({
-    name: DEPLOYMENT,
-    namespace: NAMESPACE,
-  });
+  const namespace = kernelNamespace();
+  const deployment = poolDeployment();
+  let scale;
+  try {
+    scale = await clients.apps.readNamespacedDeploymentScale({
+      name: deployment,
+      namespace,
+    });
+  } catch (error) {
+    if (isNotFound(error)) return { from: 0, to: 0 };
+    throw error;
+  }
   const from = scale.spec?.replicas ?? 0;
   if (from <= target) return { from, to: from };
 
   const { items } = await clients.core.listNamespacedPod({
-    namespace: NAMESPACE,
+    namespace,
     labelSelector: POD_LABEL,
   });
   const pods = await Promise.all(
     (items ?? [])
-      .filter(pod => !pod.metadata?.deletionTimestamp)
+      .filter(
+        pod =>
+          !pod.metadata?.deletionTimestamp &&
+          pod.metadata?.labels?.["app.kubernetes.io/component"] !==
+            SESSION_KERNEL_COMPONENT,
+      )
       .map(async (pod): Promise<PodView> => {
         const ip = pod.status?.podIP;
         return {
@@ -148,8 +247,8 @@ export async function reapIdleKernelPool(
   if (kept) return { from, to: from, kept };
 
   await clients.apps.replaceNamespacedDeploymentScale({
-    name: DEPLOYMENT,
-    namespace: NAMESPACE,
+    name: deployment,
+    namespace,
     body: { ...scale, spec: { ...scale.spec, replicas: target } },
   });
   logger.info("Scaled idle kernel pool down", { from, to: target });

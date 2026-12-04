@@ -11,7 +11,7 @@ import type { V1Pod } from "@kubernetes/client-node";
 async function main() {
   process.env.KERNEL_SESSION_IDLE_MS = String(15 * 60_000);
   delete process.env.KERNEL_POOL_MIN_REPLICAS;
-  const { keepReason, reapIdleKernelPool } =
+  const { keepReason, reapIdleKernelPool, reapIdleSessionPods } =
     await import("./kernel-pool-reaper");
   const now = Date.parse("2026-11-11T12:00:00Z");
   const iso = (agoMin: number) => new Date(now - agoMin * 60_000).toISOString();
@@ -136,6 +136,87 @@ async function main() {
   out = await run(1, [pod("a", "10.0.0.1", 60)], { "10.0.0.1": [] });
   assert.deepEqual(out, { result: { from: 1, to: 1 }, written: [] });
   delete process.env.KERNEL_POOL_MIN_REPLICAS;
+
+  // Missing kernel-pool Deployment (404) is a clean no-op.
+  const missingResult = await reapIdleKernelPool({
+    apps: {
+      readNamespacedDeploymentScale: async () => {
+        throw Object.assign(new Error("not found"), { code: 404 });
+      },
+    },
+    core: {},
+  } as never);
+  assert.deepEqual(missingResult, { from: 0, to: 0 });
+
+  // Active per-session pods do not block scaling down an unused warm pool.
+  const sessionPod: V1Pod = {
+    ...pod("kernel-nb-1-abcd", "10.0.0.50", 1),
+    metadata: {
+      name: "kernel-nb-1-abcd",
+      labels: { "app.kubernetes.io/component": "session-kernel" },
+    },
+  };
+  out = await run(1, [sessionPod], {
+    "10.0.0.50": [{ last_activity: iso(0) }],
+  });
+  assert.deepEqual(out.result, { from: 1, to: 0 });
+  assert.deepEqual(out.written, [0]);
+
+  // --- reapIdleSessionPods --------------------------------------------------
+  const deletedSessionPods: string[] = [];
+  const idleSession = pod("kernel-idle-1", "10.0.1.1", 60);
+  const busySession = pod("kernel-busy-1", "10.0.1.2", 60);
+  const freshSession = pod("kernel-fresh-1", "10.0.1.3", 2);
+  const failedSession: V1Pod = {
+    metadata: { name: "kernel-failed-1" },
+    status: { phase: "Failed" },
+  };
+  const terminatingSession: V1Pod = {
+    ...pod("kernel-leaving-1", "10.0.1.4", 60),
+    metadata: {
+      name: "kernel-leaving-1",
+      deletionTimestamp: new Date(now),
+    },
+  };
+
+  const sessionReap = await reapIdleSessionPods(
+    {
+      core: {
+        listNamespacedPod: async () => ({
+          items: [
+            idleSession,
+            busySession,
+            freshSession,
+            failedSession,
+            terminatingSession,
+          ],
+        }),
+        deleteNamespacedPod: async (req: { name: string }) => {
+          deletedSessionPods.push(req.name);
+          return {};
+        },
+      },
+    } as never,
+    {
+      nowMs: now,
+      listKernels: async ip => {
+        if (ip === "10.0.1.1") {
+          return [{ last_activity: iso(30), execution_state: "idle" }];
+        }
+        if (ip === "10.0.1.2") {
+          return [{ last_activity: iso(30), execution_state: "busy" }];
+        }
+        return [];
+      },
+    },
+  );
+  assert.equal(sessionReap.checked, 4);
+  assert.deepEqual(sessionReap.deleted, ["kernel-idle-1", "kernel-failed-1"]);
+  assert.deepEqual(deletedSessionPods, ["kernel-idle-1", "kernel-failed-1"]);
+  assert.deepEqual(
+    sessionReap.kept.map(k => k.name),
+    ["kernel-busy-1", "kernel-fresh-1"],
+  );
 
   console.log("kernel pool reaper tests passed");
 }
