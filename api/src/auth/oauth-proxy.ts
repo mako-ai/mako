@@ -50,10 +50,13 @@ export function isProduction(c: Context): boolean {
 }
 
 function getHmacSecret(): string {
-  const secret = process.env.SESSION_SECRET || process.env.ENCRYPTION_KEY;
+  const secret =
+    process.env.OAUTH_HANDOFF_SECRET ||
+    process.env.SESSION_SECRET ||
+    process.env.ENCRYPTION_KEY;
   if (!secret) {
     throw new Error(
-      "Missing HMAC secret: set SESSION_SECRET or ENCRYPTION_KEY",
+      "Missing HMAC secret: set OAUTH_HANDOFF_SECRET, SESSION_SECRET, or ENCRYPTION_KEY",
     );
   }
   return secret;

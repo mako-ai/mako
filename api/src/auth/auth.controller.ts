@@ -1095,6 +1095,10 @@ authRoutes.openapi(
     responses: { ...AUTH_RESP },
   }),
   async c => {
+    if (isProduction(c)) {
+      return c.json({ error: "Not found" }, 404);
+    }
+
     try {
       const token = c.req.query("token");
 

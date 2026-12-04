@@ -14,6 +14,10 @@ import { setupPgTestDb, type PgTestDb } from "../test-support/pg-test";
 import { emailService } from "../services/email.service";
 import { resetRateLimitForTests } from "../middleware/rate-limit";
 import { authRoutes } from "./auth.controller";
+import {
+  createTransferToken,
+  verifyTransferToken,
+} from "./oauth-proxy";
 
 let pgh: PgTestDb;
 const app = new Hono().route("/api/auth", authRoutes);
@@ -199,4 +203,78 @@ it("an unexpected failure is a generic 500, never the internal message", async (
   const text = await res.text();
   expect(text).not.toContain("ECONNREFUSED");
   expect(JSON.parse(text).success).toBe(false);
+});
+
+it("prefers OAUTH_HANDOFF_SECRET over SESSION_SECRET for OAuth transfer tokens", () => {
+  const prevHandoff = process.env.OAUTH_HANDOFF_SECRET;
+  const prevSession = process.env.SESSION_SECRET;
+  try {
+    process.env.OAUTH_HANDOFF_SECRET = "dedicated-handoff-secret";
+    process.env.SESSION_SECRET = "session-secret-a";
+    const token = createTransferToken({
+      provider: "google",
+      providerUserId: "user-123",
+      email: "user@example.com",
+    });
+
+    // Rotating SESSION_SECRET must not invalidate a token signed with OAUTH_HANDOFF_SECRET.
+    process.env.SESSION_SECRET = "session-secret-b";
+    expect(verifyTransferToken(token)).toEqual({
+      provider: "google",
+      providerUserId: "user-123",
+      email: "user@example.com",
+    });
+
+    // Removing OAUTH_HANDOFF_SECRET falls back to SESSION_SECRET and rejects the handoff-signed token.
+    delete process.env.OAUTH_HANDOFF_SECRET;
+    expect(verifyTransferToken(token)).toBeNull();
+  } finally {
+    if (prevHandoff === undefined) {
+      delete process.env.OAUTH_HANDOFF_SECRET;
+    } else {
+      process.env.OAUTH_HANDOFF_SECRET = prevHandoff;
+    }
+    if (prevSession === undefined) {
+      delete process.env.SESSION_SECRET;
+    } else {
+      process.env.SESSION_SECRET = prevSession;
+    }
+  }
+});
+
+it("GET /api/auth/oauth-receive returns 404 on production origin", async () => {
+  const prevProductionUrl = process.env.PRODUCTION_URL;
+  const prevHandoff = process.env.OAUTH_HANDOFF_SECRET;
+  try {
+    process.env.PRODUCTION_URL = "https://app.mako.ai";
+    process.env.OAUTH_HANDOFF_SECRET = "dedicated-handoff-secret";
+    const token = createTransferToken({
+      provider: "google",
+      providerUserId: "user-123",
+      email: "user@example.com",
+    });
+
+    const prodRes = await app.request(
+      `/api/auth/oauth-receive?token=${encodeURIComponent(token)}`,
+      {
+        headers: {
+          "x-forwarded-host": "app.mako.ai",
+          "x-forwarded-proto": "https",
+        },
+      },
+    );
+    expect(prodRes.status).toBe(404);
+    expect(await prodRes.json()).toEqual({ error: "Not found" });
+  } finally {
+    if (prevProductionUrl === undefined) {
+      delete process.env.PRODUCTION_URL;
+    } else {
+      process.env.PRODUCTION_URL = prevProductionUrl;
+    }
+    if (prevHandoff === undefined) {
+      delete process.env.OAUTH_HANDOFF_SECRET;
+    } else {
+      process.env.OAUTH_HANDOFF_SECRET = prevHandoff;
+    }
+  }
 });
