@@ -66,6 +66,7 @@ const makeRun = (
     cancelledAt?: Date;
     cancelledBy?: string;
     workingTreeUserId?: string;
+    deploysAfterRun?: { workspaceId: string; appIds: string[]; sha: string };
   } = {},
 ) =>
   DbtRun.create({
@@ -345,11 +346,52 @@ describe("shutdownActiveDbtRuns", () => {
     const summary = await shutdownActiveDbtRuns("SIGTERM");
     expect(summary).toEqual({ aborted: 1, released: 1, requeued: 0 });
 
+    const original = await DbtRun.findById(running._id).lean();
+    expect(original?.error).toBe(
+      "Run interrupted by worker shutdown (SIGTERM)",
+    );
+
     const replacement = await DbtRun.findOne({
       retryOfRunId: running._id,
     }).lean();
     expect(replacement?.status).toBe("error");
     expect(replacement?.error).toContain("Inngest unreachable");
+  });
+
+  it("does NOT requeue pre-deploy builds (deploysAfterRun) or crash-triggered shutdowns", async () => {
+    const preDeployRun = await makeRun("running", {
+      trigger: "schedule",
+      deploysAfterRun: {
+        workspaceId: WS.toString(),
+        appIds: ["app-1"],
+        sha: "deadbeef",
+      },
+    });
+    registerActiveRun(preDeployRun._id.toString(), {
+      abort: vi.fn(),
+      cancelWarehouseJobs: async () => undefined,
+      deployRetryCount: 0,
+    });
+
+    const preDeploySummary = await shutdownActiveDbtRuns("SIGTERM");
+    expect(preDeploySummary).toEqual({ aborted: 1, released: 1, requeued: 0 });
+    expect(sendMock).not.toHaveBeenCalled();
+
+    const scheduledRun = await makeRun("running", {
+      jobId: JOB,
+      trigger: "schedule",
+    });
+    registerActiveRun(scheduledRun._id.toString(), {
+      abort: vi.fn(),
+      cancelWarehouseJobs: async () => undefined,
+      deployRetryCount: 0,
+    });
+
+    const crashSummary = await shutdownActiveDbtRuns("SIGTERM", {
+      crashed: true,
+    });
+    expect(crashSummary).toEqual({ aborted: 1, released: 1, requeued: 0 });
+    expect(sendMock).not.toHaveBeenCalled();
   });
 
   it("does not hang shutdown when warehouse cancellation stalls past timeoutMs", async () => {

@@ -798,10 +798,15 @@ const AUTO_REQUEUEABLE_TRIGGERS: ReadonlySet<DbtRunRecord["trigger"]> = new Set(
  * overlay runs where a caller is actively tied to the original `runId`.
  */
 export function isAutoRequeueableDbtRun(
-  run: Pick<DbtRunRecord, "trigger" | "localOverlay" | "workingTreeUserId">,
+  run: Pick<
+    DbtRunRecord,
+    "trigger" | "localOverlay" | "workingTreeUserId" | "deploysAfterRun"
+  >,
 ): boolean {
   if (!AUTO_REQUEUEABLE_TRIGGERS.has(run.trigger)) return false;
-  if (run.localOverlay || run.workingTreeUserId) return false;
+  if (run.localOverlay || run.workingTreeUserId || run.deploysAfterRun) {
+    return false;
+  }
   return true;
 }
 
@@ -893,7 +898,7 @@ async function requeueInterruptedDbtRun(
  */
 export async function shutdownActiveDbtRuns(
   signal: string,
-  options: { timeoutMs?: number } = {},
+  options: { timeoutMs?: number; crashed?: boolean } = {},
 ): Promise<{ aborted: number; released: number; requeued: number }> {
   const entries = drainActiveRuns();
   if (entries.length === 0) return { aborted: 0, released: 0, requeued: 0 };
@@ -944,13 +949,15 @@ export async function shutdownActiveDbtRuns(
           Math.floor(control.deployRetryCount ?? 0),
         );
         const eligibleForRequeue =
-          signal === "SIGTERM" && run != null && isAutoRequeueableDbtRun(run);
+          signal === "SIGTERM" &&
+          !options.crashed &&
+          run != null &&
+          isAutoRequeueableDbtRun(run);
         const shouldRequeue =
           eligibleForRequeue && deployRetryCount < MAX_DEPLOY_RETRIES;
 
-        const error = shouldRequeue
-          ? `Interrupted by server restart (${signal}); automatically requeued`
-          : eligibleForRequeue && deployRetryCount >= MAX_DEPLOY_RETRIES
+        const error =
+          eligibleForRequeue && deployRetryCount >= MAX_DEPLOY_RETRIES
             ? `Run interrupted by worker shutdown (${signal}); max auto-requeue retries (${MAX_DEPLOY_RETRIES}) reached`
             : `Run interrupted by worker shutdown (${signal})`;
 
@@ -990,6 +997,18 @@ export async function shutdownActiveDbtRuns(
             );
             if (replacement) {
               requeued += 1;
+              await dbtRepo
+                .updateRun(runId, {
+                  error: `Interrupted by server restart (${signal}); automatically requeued`,
+                })
+                .catch(err => {
+                  logger.warn("Failed to annotate requeued dbt run error", {
+                    error: err,
+                    runId,
+                    requeuedRunId: replacement._id,
+                    signal,
+                  });
+                });
             }
           }
         }
