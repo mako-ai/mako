@@ -136,6 +136,11 @@ interface DbtRunRequestedEvent {
   laneKey?: string;
   jobKey?: string;
   holdsDeploys?: boolean;
+  /**
+   * Number of prior SIGTERM/deploy auto-requeues in this run chain (default 0).
+   * Passed into the active-run registry so graceful shutdown caps retries.
+   */
+  deployRetryCount?: number;
 }
 
 /**
@@ -355,6 +360,7 @@ export const dbtRunExecutorFunction = inngest.createFunction(
           jobs: [...cancelState.bqJobs.values()],
         });
       },
+      deployRetryCount: data.deployRetryCount ?? 0,
     };
     registerActiveRun(data.runId, runControl);
 
