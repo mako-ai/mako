@@ -188,7 +188,7 @@ jobs:
   cleanup-preview:
     name: Cleanup PR Preview (mako-k8s)
     if: >
-      (github.event_name == 'pull_request' && github.event.action == 'closed') ||
+      (github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.head.repo.full_name == github.repository) ||
       (github.event_name == 'workflow_dispatch' && inputs.action == 'cleanup')
     runs-on: mako-k8s
     steps:
