@@ -35,6 +35,11 @@ export interface AppBinding {
    * that succeeds holds the whole result whatever the limit was.
    */
   rowLimit?: string;
+  /**
+   * `-- always_refresh: true` opts this binding out of the smart-refresh
+   * upstream `last_modified_time` no-op gate so every scheduled tick runs it.
+   */
+  alwaysRefresh?: boolean;
   /** The whole file, front matter included. */
   sql: string;
   /** The executable part: the file with its leading comment block removed. */
@@ -432,6 +437,9 @@ export function bindingFromSource(
     databaseId: meta.database,
     databaseName: meta.database_name,
     rowLimit: meta.row_limit ?? meta.rowlimit,
+    ...(meta.always_refresh?.toLowerCase() === "true"
+      ? { alwaysRefresh: true }
+      : {}),
     sql: source,
     code: stripBindingFrontMatter(source),
   };

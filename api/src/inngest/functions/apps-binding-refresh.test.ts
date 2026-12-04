@@ -1,5 +1,10 @@
-import { describe, expect, it } from "vitest";
-import { isBindingDueAt } from "./apps-binding-refresh";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  DEFAULT_BINDING_STAGGER_MS,
+  bindingStaggerOffsetMs,
+  getBindingStaggerWindowMs,
+  isBindingDueAt,
+} from "./apps-binding-refresh";
 
 const daily = { schedule: "0 3 * * *", timezone: "UTC" };
 const at = (iso: string) => new Date(iso);
@@ -51,5 +56,67 @@ describe("isBindingDueAt (binding history is newest-first)", () => {
 
   it("is never due without a schedule", () => {
     expect(isBindingDueAt({ schedule: undefined }, null)).toBe(false);
+  });
+
+  it("advances past a skipped check without re-triggering on the same tick", () => {
+    const state = {
+      lastMaterializedAt: at("2026-08-31T08:00:00Z"),
+      history: [
+        {
+          at: at("2026-08-31T09:15:02Z"),
+          status: "skipped" as const,
+          skipReason: "upstream_unchanged",
+        },
+        { at: at("2026-08-31T08:00:00Z"), status: "ready" as const },
+      ],
+    };
+    const q = { schedule: "*/15 * * * *", timezone: "UTC" };
+    expect(isBindingDueAt(q, state, at("2026-08-31T09:20:00Z"))).toBe(false);
+    expect(isBindingDueAt(q, state, at("2026-08-31T09:30:01Z"))).toBe(true);
+  });
+});
+
+describe("bindingStaggerOffsetMs (deterministic jitter)", () => {
+  const originalEnv = process.env.APPS_BINDING_STAGGER_MS;
+  afterEach(() => {
+    if (originalEnv === undefined) delete process.env.APPS_BINDING_STAGGER_MS;
+    else process.env.APPS_BINDING_STAGGER_MS = originalEnv;
+  });
+
+  it("is deterministic for a given (projectId, binding) and bounded to [0, spreadWindowMs)", () => {
+    const a1 = bindingStaggerOffsetMs("proj-1", "sales", 600_000);
+    const a2 = bindingStaggerOffsetMs("proj-1", "sales", 600_000);
+    expect(a1).toBe(a2);
+    expect(a1).toBeGreaterThanOrEqual(0);
+    expect(a1).toBeLessThan(600_000);
+  });
+
+  it("spreads distinct bindings across the window instead of clustering at 0", () => {
+    const offsets = Array.from({ length: 50 }, (_, i) =>
+      bindingStaggerOffsetMs(`proj-${i}`, `binding-${i % 5}`, 600_000),
+    );
+    const unique = new Set(offsets);
+    expect(unique.size).toBeGreaterThan(40);
+    expect(Math.min(...offsets)).toBeLessThan(150_000);
+    expect(Math.max(...offsets)).toBeGreaterThan(450_000);
+  });
+
+  it("returns 0 when spreadWindowMs is 0 or negative", () => {
+    expect(bindingStaggerOffsetMs("proj-1", "sales", 0)).toBe(0);
+    expect(bindingStaggerOffsetMs("proj-1", "sales", -100)).toBe(0);
+  });
+
+  it("reads APPS_BINDING_STAGGER_MS from env with a 10-minute default", () => {
+    delete process.env.APPS_BINDING_STAGGER_MS;
+    expect(getBindingStaggerWindowMs()).toBe(DEFAULT_BINDING_STAGGER_MS);
+
+    process.env.APPS_BINDING_STAGGER_MS = "120000";
+    expect(getBindingStaggerWindowMs()).toBe(120_000);
+
+    process.env.APPS_BINDING_STAGGER_MS = "0";
+    expect(getBindingStaggerWindowMs()).toBe(0);
+
+    process.env.APPS_BINDING_STAGGER_MS = "not-a-number";
+    expect(getBindingStaggerWindowMs()).toBe(DEFAULT_BINDING_STAGGER_MS);
   });
 });

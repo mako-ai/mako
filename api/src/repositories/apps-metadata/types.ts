@@ -368,10 +368,11 @@ export interface HotWorktreeWorkspaceRecord {
 
 export interface AppBindingRunRecord {
   at: Date;
-  status: "ready" | "error";
+  status: "ready" | "error" | "skipped";
   rowCount?: number | null;
   durationMs?: number | null;
   error?: string | null;
+  skipReason?: string | null;
   artifactKey?: string | null;
   byteSize?: number | null;
   compression?: ParquetCodec | null;

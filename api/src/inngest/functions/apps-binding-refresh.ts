@@ -22,6 +22,7 @@
  * commit, jump the queue by the most Inngest allows, and are judged by the
  * artifact's own write time.
  */
+import { createHash } from "node:crypto";
 import { inngest } from "../client";
 import { loadAppsIndex } from "../../apps/app-index.service";
 import { loggers } from "../../logging";
@@ -34,20 +35,58 @@ import {
   getBindingState,
   materializeAppBinding,
   readCommittedBinding,
+  recordBindingRun,
   type AppBinding,
   type AppBindingStateDoc,
 } from "../../apps/bindings.service";
+import { checkBindingFreshness } from "../../apps/binding-freshness";
 import { isCronDue, nextCronRunAt } from "../../services/cron-due";
 import { pausedScheduleAppIds } from "../../apps/app-lifecycle.service";
 import { isBindingArtifactReady } from "../../apps/deployment.service";
 import { PUBLISH_ACTOR } from "../../apps/worktree.service";
 import { isResourceExhaustedError } from "../../databases/retry";
 
-import { APPS_BINDING_BUILD_CONCURRENCY } from "./apps-binding-concurrency";
+import {
+  APPS_BINDING_MATERIALIZE_CONCURRENCY,
+  APPS_BINDING_MATERIALIZE_SINGLETON,
+  APPS_BINDING_MATERIALIZE_THROTTLE,
+} from "./apps-binding-concurrency";
 
 const log = loggers.inngest();
 
 export const APPS_BINDING_MATERIALIZE_EVENT = "apps/binding.materialize";
+
+/** Default spread window (10 minutes) for staggering scheduled binding ticks. */
+export const DEFAULT_BINDING_STAGGER_MS = 10 * 60 * 1000;
+
+/**
+ * Configurable spread window for scheduled binding refresh events via
+ * `APPS_BINDING_STAGGER_MS` (ms). `0` disables staggering.
+ */
+export function getBindingStaggerWindowMs(): number {
+  const raw = process.env.APPS_BINDING_STAGGER_MS;
+  if (raw === undefined || raw.trim() === "") return DEFAULT_BINDING_STAGGER_MS;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_BINDING_STAGGER_MS;
+  return Math.floor(parsed);
+}
+
+/**
+ * Deterministic per-binding stagger offset in `[0, spreadWindowMs)`.
+ * Spreads thundering-herd cron ticks (e.g. top-of-the-hour daily schedules)
+ * evenly across the window while keeping each binding at a stable offset.
+ */
+export function bindingStaggerOffsetMs(
+  projectId: string,
+  binding: string,
+  spreadWindowMs: number = getBindingStaggerWindowMs(),
+): number {
+  if (spreadWindowMs <= 0) return 0;
+  const digest = createHash("sha256")
+    .update(`${projectId}:${binding}`)
+    .digest();
+  return digest.readUInt32BE(0) % spreadWindowMs;
+}
 
 interface MaterializeEventData {
   workspaceId: string;
@@ -190,9 +229,21 @@ export const appsBindingSchedulerFunction = inngest.createFunction(
     });
 
     if (due.length > 0) {
+      const now = Date.now();
+      const spreadWindowMs = getBindingStaggerWindowMs();
       await step.sendEvent(
         "materialize",
-        due.map(data => ({ name: APPS_BINDING_MATERIALIZE_EVENT, data })),
+        due.map(data => ({
+          name: APPS_BINDING_MATERIALIZE_EVENT,
+          data,
+          ts:
+            now +
+            bindingStaggerOffsetMs(
+              data.projectId,
+              data.binding,
+              spreadWindowMs,
+            ),
+        })),
       );
     }
     log.info("Apps binding scheduler run", {
@@ -351,9 +402,8 @@ async function clearBindingRefreshError(
 async function isScheduledBuildMoot(
   projectId: string,
   binding: AppBinding,
-  workspaceId?: string,
+  state: AppBindingStateDoc | null,
 ): Promise<boolean> {
-  const state = await getBindingState(projectId, binding.name, workspaceId);
   if (isBindingDueAt(binding, state)) return false;
   if (state?.history?.[0]?.status === "error") return true;
   return isBindingArtifactReady(binding, { projectId, sha: "main" });
@@ -383,7 +433,12 @@ export async function runBindingMaterializeEvent(
   data: MaterializeEventData,
 ): Promise<
   | {
-      skipped: "project-gone" | "binding-gone" | "not-due" | "superseded";
+      skipped:
+        | "project-gone"
+        | "binding-gone"
+        | "not-due"
+        | "superseded"
+        | "upstream_unchanged";
     }
   | { ok: true; rowCount: number }
   | { ok: false }
@@ -398,6 +453,7 @@ export async function runBindingMaterializeEvent(
   if (afterPublish && project.publishedSha !== at) {
     return { skipped: "superseded" };
   }
+  const startedAt = Date.now();
   try {
     // This binding's file only: reading all of them costs ~100 ms per binding
     // in the app, per build.
@@ -405,6 +461,10 @@ export async function runBindingMaterializeEvent(
     if (!binding) return { skipped: "binding-gone" };
     // A later tick may have queued this binding again while the backlog was
     // still draining; if a build landed in between, this one is moot.
+    const bindingState =
+      !afterPublish && !data.resourceRetry
+        ? await getBindingState(projectId, name, data.workspaceId || undefined)
+        : null;
     const moot = afterPublish
       ? await isBindingArtifactReady(binding, { projectId, sha: at ?? "main" })
       : data.resourceRetry
@@ -413,12 +473,56 @@ export async function runBindingMaterializeEvent(
             name,
             data.workspaceId || undefined,
           )
-        : await isScheduledBuildMoot(
-            projectId,
-            binding,
-            data.workspaceId || undefined,
-          );
+        : await isScheduledBuildMoot(projectId, binding, bindingState);
     if (moot) return { skipped: "not-due" };
+
+    // Smart-refresh no-op gate for scheduled builds (never skips afterPublish
+    // or resourceRetry): if every upstream BigQuery base table is unchanged
+    // since the last materialization of this exact definition, advance the
+    // check timestamp and skip scanning BigQuery / rewriting Parquet.
+    if (!afterPublish && !data.resourceRetry) {
+      try {
+        const freshness = await checkBindingFreshness({
+          workspaceId: project.workspaceId.toString(),
+          binding,
+          state: bindingState,
+        });
+        if (freshness.skip) {
+          log.info("Skipping scheduled binding materialization", {
+            reason: freshness.reason,
+            projectId,
+            binding: name,
+            connectionId: binding.connectionId,
+            tables: freshness.tables.length,
+            maxLastModifiedAt: freshness.maxLastModifiedAt.toISOString(),
+            lastMaterializedAt: freshness.lastMaterializedAt.toISOString(),
+          });
+          await recordBindingRun(
+            projectId,
+            name,
+            {
+              at: new Date(),
+              status: "skipped",
+              durationMs: Date.now() - startedAt,
+              artifactKey: freshness.artifactKey,
+              skipReason: freshness.reason,
+            },
+            project.workspaceId.toString(),
+          );
+          return { skipped: "upstream_unchanged" };
+        }
+      } catch (freshnessError) {
+        log.warn("Binding freshness check failed; proceeding with build", {
+          projectId,
+          binding: name,
+          error:
+            freshnessError instanceof Error
+              ? freshnessError.message
+              : String(freshnessError),
+        });
+      }
+    }
+
     const result = await materializeAppBinding(
       project,
       name,
@@ -451,9 +555,12 @@ export const appsBindingMaterializeFunction = inngest.createFunction(
   {
     id: "apps-binding-materialize",
     name: "Materialize Apps Data Binding",
-    // A workspace's warehouse sees at most 4 builds at once and a binding is
-    // never built twice concurrently — shared with on-demand async builds.
-    concurrency: APPS_BINDING_BUILD_CONCURRENCY,
+    // Global env cap (8) + per-workspace cap (4, shared with on-demand async
+    // builds); per-binding deduplication via singleton(skip); per-workspace
+    // burst smoothing via throttle (15 / 1m).
+    concurrency: APPS_BINDING_MATERIALIZE_CONCURRENCY,
+    singleton: APPS_BINDING_MATERIALIZE_SINGLETON,
+    throttle: APPS_BINDING_MATERIALIZE_THROTTLE,
     // A viewer already reads this stale artifact, so it goes ahead of builds
     // nobody is waiting on. Seconds, and 600 is the most Inngest accepts.
     priority: { run: "event.data.afterPublish == true ? 600 : 0" },
