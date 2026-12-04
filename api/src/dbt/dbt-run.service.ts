@@ -20,7 +20,7 @@ import {
   resolveWorkingTreeCommit,
 } from "./dbt-working-tree.service";
 import { parseDbtCommands } from "./commands";
-import { cancelLocalRun } from "./dbt-run-registry";
+import { cancelLocalRun, drainActiveRuns } from "./dbt-run-registry";
 import {
   chooseRunLane,
   dbtRunQueueKeys,
@@ -771,4 +771,126 @@ export async function applyJobScheduleChange(job: DbtJobRecord): Promise<void> {
       scheduledRun: { nextAt: null },
     });
   }
+}
+
+const DEFAULT_SHUTDOWN_RELEASE_TIMEOUT_MS = 5_000;
+
+/**
+ * Abort any dbt runs actively executing in this process and immediately
+ * release their project lane / job slot locks in the database.
+ *
+ * Called from the process `SIGTERM` / `SIGINT` handler BEFORE Mongo/Postgres
+ * pools close. Without this, a rolling deploy mid-run leaves the run stuck in
+ * `status: "running"` until the sweeper's 60-minute stall timeout expires,
+ * blocking every queued run in the same project lane.
+ */
+export async function shutdownActiveDbtRuns(
+  signal: string,
+  options: { timeoutMs?: number } = {},
+): Promise<{ aborted: number; released: number }> {
+  const entries = drainActiveRuns();
+  if (entries.length === 0) return { aborted: 0, released: 0 };
+
+  const reason = `Process shutting down (${signal})`;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_SHUTDOWN_RELEASE_TIMEOUT_MS;
+
+  // 1. Synchronously abort every local dbt subprocess first so child processes
+  //    receive SIGTERM immediately regardless of DB latency.
+  for (const [runId, control] of entries) {
+    try {
+      control.abort(reason);
+    } catch (error) {
+      logger.warn("dbt shutdown abort failed", { error, runId, signal });
+    }
+  }
+
+  // 2. Release each run's DB lane lock (and best-effort cancel warehouse jobs)
+  //    within a bounded grace window so a stuck connection cannot stall exit.
+  let released = 0;
+  const releaseOne = async (
+    runId: string,
+    control: (typeof entries)[number][1],
+  ): Promise<void> => {
+    const cancelWarehouse = control.cancelWarehouseJobs().catch(error => {
+      logger.warn("dbt shutdown warehouse job cancel failed", {
+        error,
+        runId,
+        signal,
+      });
+    });
+
+    try {
+      const completedAt = new Date();
+      const run = await dbtRepo.findRunById(runId);
+      if (run?.status === "cancelled" || run?.cancelledAt) {
+        await finalizeCancelledDbtRun(runId, run.cancelledBy);
+        released += 1;
+        logger.warn("Finalized cancelled dbt run on shutdown", {
+          runId,
+          signal,
+        });
+      } else {
+        const durationMs = run?.startedAt
+          ? completedAt.getTime() - new Date(run.startedAt).getTime()
+          : undefined;
+        const updated = await dbtRepo.finishRun(
+          runId,
+          {
+            status: "error",
+            completedAt,
+            durationMs,
+            error: `Run interrupted by worker shutdown (${signal})`,
+          },
+          "running",
+        );
+        if (updated) {
+          released += 1;
+          await releaseHeldDeploys(runId).catch(error => {
+            logger.warn("dbt shutdown releaseHeldDeploys failed", {
+              error,
+              runId,
+              signal,
+            });
+          });
+          logger.warn("Released active dbt run project lane lock on shutdown", {
+            runId,
+            signal,
+          });
+        }
+      }
+    } catch (error) {
+      logger.warn("Failed to release active dbt run on shutdown", {
+        error,
+        runId,
+        signal,
+      });
+    }
+
+    await cancelWarehouse;
+  };
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const work = Promise.allSettled(
+    entries.map(([runId, control]) => releaseOne(runId, control)),
+  );
+  if (timeoutMs > 0) {
+    const timeout = new Promise<void>(resolve => {
+      timer = setTimeout(() => {
+        logger.warn("Timed out releasing active dbt runs on shutdown", {
+          signal,
+          aborted: entries.length,
+          released,
+          timeoutMs,
+        });
+        resolve();
+      }, timeoutMs);
+      timer.unref?.();
+    });
+    await Promise.race([work, timeout]);
+    if (timer) clearTimeout(timer);
+  } else {
+    await work;
+  }
+
+  return { aborted: entries.length, released };
 }

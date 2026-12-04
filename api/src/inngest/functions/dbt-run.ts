@@ -504,6 +504,7 @@ export const dbtRunExecutorFunction = inngest.createFunction(
                   environment: cacheScope.environment,
                 });
               } catch (warmError) {
+                if (controller.signal.aborted) throw warmError;
                 logger.warn(
                   "Warm dir run failed; falling back to throwaway dir",
                   {
