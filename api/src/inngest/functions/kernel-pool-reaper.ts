@@ -7,8 +7,11 @@
 import { inngest } from "../client";
 import { loggers } from "../../logging";
 import { getKernelProvider } from "../../services/kernel-provider";
-import { gkeClients } from "../../services/kernel-provider/gke-kernel-provider";
-import { reapIdleKernelPool } from "../../services/kernel-provider/kernel-pool-reaper";
+import { kernelKubeClients } from "../../services/kernel-provider/gke-kernel-provider";
+import {
+  reapIdleKernelPool,
+  reapIdleSessionPods,
+} from "../../services/kernel-provider/kernel-pool-reaper";
 import { kernelSessionService } from "../../services/kernel-session.service";
 
 const log = loggers.api("kernel-pool-reaper");
@@ -22,8 +25,9 @@ export const kernelPoolReaperFunction = inngest.createFunction(
     triggers: { cron: "*/5 * * * *" },
   },
   async ({ step }) => {
-    if (getKernelProvider()?.name !== "gke") {
-      return { skipped: "no gke kernel provider" };
+    const providerName = getKernelProvider()?.name;
+    if (providerName !== "gke" && providerName !== "k8s") {
+      return { skipped: "no kubernetes kernel provider" };
     }
     // Sessions this instance's store knows about (all of them with Redis).
     const stopped = await step.run("stop-idle-sessions", async () => {
@@ -40,9 +44,12 @@ export const kernelPoolReaperFunction = inngest.createFunction(
       }
       return idle.length;
     });
-    const pool = await step.run("scale-pool", async () =>
-      reapIdleKernelPool(await gkeClients()),
+    const sessionPods = await step.run("reap-session-pods", async () =>
+      reapIdleSessionPods(await kernelKubeClients()),
     );
-    return { stopped, ...pool };
+    const pool = await step.run("scale-pool", async () =>
+      reapIdleKernelPool(await kernelKubeClients()),
+    );
+    return { stopped, sessionPods, ...pool };
   },
 );
