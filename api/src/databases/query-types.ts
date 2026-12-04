@@ -108,11 +108,18 @@ export interface QueryExecuteOptions {
   bigQueryJobMaxWaitMs?: number;
   /**
    * BigQuery only: the job's priority. Unset: the enclosing
-   * withBigQueryJobPriority context, else INTERACTIVE. Sync writes pass
-   * syncWritePriority() (BATCH). With BATCH, bigQueryJobMaxWaitMs counts
-   * from the job's start, not its creation. See bigquery-job-priority.ts.
+   * withBigQueryJobPriority context, else INTERACTIVE. Sync writes and
+   * scheduled app bindings run at BATCH. With BATCH, bigQueryJobMaxWaitMs
+   * counts from the job's start, not its creation. See bigquery-job-priority.ts.
    */
   priority?: BigQueryJobPriority;
+  /**
+   * BigQuery only: optional reservation override
+   * (`projects/{project}/locations/{location}/reservations/{reservation}`, or
+   * `"none"` for on-demand). Unset: connection config, then
+   * `BQ_BATCH_RESERVATION` / `BQ_INTERACTIVE_RESERVATION`, then project default.
+   */
+  reservation?: string;
   /**
    * BigQuery only: fail the job rather than bill more than this many bytes
    * (`maximumBytesBilled`). Unset: no cap. Set for agent and MCP reads.

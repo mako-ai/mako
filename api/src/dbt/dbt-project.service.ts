@@ -22,6 +22,11 @@ import {
 import { applyLocalOverlay, type LocalOverlay } from "./local-overlay";
 import { ensureCommitLocally } from "../apps/cloud-repo.service";
 import { renderDbtProfile, type RenderedProfile } from "./adapter-map";
+import {
+  dbtRunPriority,
+  type DbtPriorityTrigger,
+} from "../services/bigquery-job-priority";
+import { userLabel } from "../services/bigquery-labels";
 import { assertAdhocDbtRunAllowed } from "./dbt-environments.service";
 import { parseDbtCommand, type ParsedDbtCommand } from "./commands";
 import {
@@ -85,6 +90,16 @@ export async function loadDbtProjectSnapshot(params: {
    * `userId` / `branch`.
    */
   overlay?: LocalOverlay;
+  /**
+   * Run metadata used to choose BigQuery job priority (BATCH for schedule/ci,
+   * INTERACTIVE for manual/agent/adhoc) and attach cost-attribution labels.
+   */
+  runContext?: {
+    trigger?: DbtPriorityTrigger;
+    jobId?: string;
+    runId?: string;
+    userId?: string;
+  };
 }): Promise<DbtProjectSnapshot> {
   const project = await dbtRepo.findProjectById(
     params.projectId,
@@ -113,7 +128,20 @@ export async function loadDbtProjectSnapshot(params: {
   }
   const connection = connectionDoc as unknown as IDatabaseConnection;
 
-  const profile = renderDbtProfile(connection, environment);
+  const trigger = params.runContext?.trigger ?? "adhoc";
+  const profile = renderDbtProfile(connection, environment, {
+    bigQueryPriority: dbtRunPriority(trigger),
+    bigQueryLabels: {
+      mako_source: "dbt",
+      mako_workspace: project.workspaceId.toString(),
+      mako_dbt_project: project.name,
+      mako_dbt_env: environment.name,
+      mako_dbt_job: params.runContext?.jobId,
+      mako_dbt_run: params.runContext?.runId,
+      mako_trigger: trigger,
+      mako_user: userLabel(params.runContext?.userId ?? params.userId),
+    },
+  });
 
   // The dbt tree is the `dbt/` folder of the workspace repo at the caller's
   // session branch (apps.md §20). A missing dbt_project.yml means the folder
@@ -267,6 +295,10 @@ export async function runAdhocDbtCommand(params: {
     projectId: params.projectId,
     environmentName: params.environmentName,
     userId: params.userId,
+    runContext: {
+      trigger: "adhoc",
+      userId: params.userId,
+    },
   });
 
   // Ad-hoc commands build the caller's working tree (checkout + drafts);
@@ -324,7 +356,11 @@ export async function runAdhocDbtCommand(params: {
         const ctx = {
           adapterPackage: snapshot.profile.adapterPackage,
           dbtVersion: snapshot.project.dbtVersion,
-          connectionEnv: { ...snapshot.profile.secretEnv, ...keyfileEnv },
+          connectionEnv: {
+            ...snapshot.profile.secretEnv,
+            ...snapshot.profile.runtimeEnv,
+            ...keyfileEnv,
+          },
         };
         // Session key includes the acting user so one user's warm manifest is
         // never compiled against another user's overlay.

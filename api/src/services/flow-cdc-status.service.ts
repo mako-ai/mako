@@ -434,7 +434,15 @@ export async function getFlowSchemaHealth(
     const infoResult = await databaseConnectionService.executeQuery(
       destination as unknown as IDatabaseConnection,
       infoQuery,
-      { location: connLocation },
+      {
+        location: connLocation,
+        labels: {
+          mako_source: "metadata",
+          mako_flow: flowId,
+          mako_dataset: schema,
+          mako_table: liveTable,
+        },
+      },
     );
 
     if (!infoResult.success || !Array.isArray(infoResult.data)) {

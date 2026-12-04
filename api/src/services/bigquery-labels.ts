@@ -19,6 +19,7 @@
  * `sanitizeBigQueryLabels` enforces them so a label can never fail a query.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { BigQueryJobPriority } from "./bigquery-job-priority";
 
 /** Values may be absent: empty ones are dropped, never sent. */
 export type QueryLabels = Record<string, string | null | undefined>;
@@ -35,6 +36,8 @@ export type MakoQuerySource =
   | "workflow"
   | "cdc"
   | "flow"
+  | "dbt"
+  | "dbt_defer"
   | "metadata"
   | "connection_test"
   | "other";
@@ -109,14 +112,24 @@ export function sanitizeBigQueryLabels(
 }
 
 /**
+ * Environment label value from `MAKO_ENV` or `NODE_ENV` (omitted when unset).
+ */
+export function makoEnvironmentLabel(): string | undefined {
+  const raw = (process.env.MAKO_ENV || process.env.NODE_ENV || "").trim();
+  return raw || undefined;
+}
+
+/**
  * The `labels` map for one BigQuery job: the enclosing context, then the
  * query's explicit labels on top. Always carries `mako_source` ("other" when
- * no entry point set one, so unlabelled paths are findable) and
- * `mako_workspace` when the connection's workspace is known.
+ * no entry point set one, so unlabelled paths are findable), `mako_workspace`
+ * when the connection's workspace is known, `mako_priority` when the job's
+ * priority is known, and `mako_env` when `MAKO_ENV` / `NODE_ENV` is set.
  */
 export function bigQueryJobLabels(input: {
   workspaceId?: unknown;
   explicit?: QueryLabels;
+  priority?: BigQueryJobPriority;
 }): Record<string, string> {
   const merged: Record<string, string> = {
     ...currentQueryLabels(),
@@ -125,6 +138,13 @@ export function bigQueryJobLabels(input: {
   if (!merged.mako_source) merged.mako_source = "other";
   if (!merged.mako_workspace && input.workspaceId) {
     merged.mako_workspace = String(input.workspaceId);
+  }
+  if (!merged.mako_priority && input.priority) {
+    merged.mako_priority = input.priority.toLowerCase();
+  }
+  if (!merged.mako_env) {
+    const env = makoEnvironmentLabel();
+    if (env) merged.mako_env = env;
   }
   return sanitizeBigQueryLabels(merged);
 }

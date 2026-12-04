@@ -106,19 +106,49 @@ async function testContext(): Promise<void> {
   assert.deepEqual(currentQueryLabels(), {});
 
   // Always a source, the workspace from the connection, explicit wins.
-  assert.deepEqual(bigQueryJobLabels({ workspaceId: "WS1" }), {
-    mako_source: "other",
-    mako_workspace: "ws1",
-  });
-  withQueryLabels({ mako_source: "agent", mako_workspace: "ctx" }, () => {
+  const prevMakoEnv = process.env.MAKO_ENV;
+  const prevNodeEnv = process.env.NODE_ENV;
+  delete process.env.MAKO_ENV;
+  delete process.env.NODE_ENV;
+  try {
+    assert.deepEqual(bigQueryJobLabels({ workspaceId: "WS1" }), {
+      mako_source: "other",
+      mako_workspace: "ws1",
+    });
     assert.deepEqual(
-      bigQueryJobLabels({
-        workspaceId: "db",
-        explicit: { mako_source: "export" },
-      }),
-      { mako_source: "export", mako_workspace: "ctx" },
+      bigQueryJobLabels({ workspaceId: "WS1", priority: "BATCH" }),
+      {
+        mako_source: "other",
+        mako_workspace: "ws1",
+        mako_priority: "batch",
+      },
     );
-  });
+    process.env.MAKO_ENV = "Production-EU";
+    assert.deepEqual(
+      bigQueryJobLabels({ workspaceId: "WS1", priority: "INTERACTIVE" }),
+      {
+        mako_source: "other",
+        mako_workspace: "ws1",
+        mako_priority: "interactive",
+        mako_env: "production-eu",
+      },
+    );
+    delete process.env.MAKO_ENV;
+    withQueryLabels({ mako_source: "agent", mako_workspace: "ctx" }, () => {
+      assert.deepEqual(
+        bigQueryJobLabels({
+          workspaceId: "db",
+          explicit: { mako_source: "export" },
+        }),
+        { mako_source: "export", mako_workspace: "ctx" },
+      );
+    });
+  } finally {
+    if (prevMakoEnv === undefined) delete process.env.MAKO_ENV;
+    else process.env.MAKO_ENV = prevMakoEnv;
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+  }
 
   assert.deepEqual(bindingActorLabels("scheduler"), {
     mako_trigger: "scheduler",
@@ -184,10 +214,16 @@ async function testRequestBodies(): Promise<void> {
     },
   });
 
+  const prevMakoEnv = process.env.MAKO_ENV;
+  const prevNodeEnv = process.env.NODE_ENV;
+  delete process.env.MAKO_ENV;
+  delete process.env.NODE_ENV;
+
   const expected = {
     mako_source: "app_binding",
     mako_app: "sales",
     mako_workspace: "ws1",
+    mako_priority: "interactive",
   };
 
   try {
@@ -220,6 +256,7 @@ async function testRequestBodies(): Promise<void> {
       mako_source: "console",
       mako_console: "c1",
       mako_workspace: "ws1",
+      mako_priority: "interactive",
     });
 
     // No context at all still says where to look.
@@ -228,6 +265,7 @@ async function testRequestBodies(): Promise<void> {
     assert.deepEqual(posts[0].body.labels, {
       mako_source: "other",
       mako_workspace: "ws1",
+      mako_priority: "interactive",
     });
 
     // A local emulator gets no labels: its jobs cost nothing.
@@ -240,6 +278,10 @@ async function testRequestBodies(): Promise<void> {
     assert.equal("labels" in posts[0].body, false);
   } finally {
     service.getHttpClient = original;
+    if (prevMakoEnv === undefined) delete process.env.MAKO_ENV;
+    else process.env.MAKO_ENV = prevMakoEnv;
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
   }
 }
 

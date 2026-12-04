@@ -21,7 +21,7 @@ import { tmpdir } from "os";
 import { dirname, join, normalize, relative, sep } from "path";
 import { loggers } from "../logging";
 import type { ParsedDbtCommand } from "./commands";
-import type { RenderedProfile } from "./adapter-map";
+import { DBT_BQ_LABELS_ENV, type RenderedProfile } from "./adapter-map";
 import { buildDbtBaseEnv, resolveDbtBin } from "./dbt-bin";
 
 const logger = loggers.app();
@@ -504,6 +504,29 @@ function execDbtCommand(params: {
  * {@link runDbt} (subprocess) and the resident engine's prepare so both
  * operate on an identical tree.
  */
+/**
+ * Inject `query-comment` with `job-label: true` into `dbt_project.yml` when
+ * running against BigQuery and the project does not already define one.
+ *
+ * dbt-bigquery 1.12 attaches BigQuery job labels by parsing a JSON
+ * `query-comment` when `job-label: true` is set. Reading the JSON from
+ * `env_var('MAKO_DBT_BQ_LABELS', '{}')` keeps `dbt_project.yml` byte-identical
+ * across runs (so warm-dir partial parsing stays warm) while tagging every
+ * BigQuery job with per-run `mako_*` labels.
+ */
+export function injectBigQueryQueryComment(dbtProjectYml: string): string {
+  if (/^\s*query-comment\s*:/m.test(dbtProjectYml)) {
+    return dbtProjectYml;
+  }
+  const suffix =
+    `\nquery-comment:\n` +
+    `  comment: "{{ env_var('${DBT_BQ_LABELS_ENV}', '{}') }}"\n` +
+    `  job-label: true\n`;
+  return dbtProjectYml.endsWith("\n")
+    ? `${dbtProjectYml}${suffix.slice(1)}`
+    : `${dbtProjectYml}${suffix}`;
+}
+
 export async function materializeDbtProject(
   projectDir: string,
   params: {
@@ -529,13 +552,21 @@ export async function materializeDbtProject(
   const keep = new Set<string>(["profiles.yml"]);
   let changed = false;
 
+  const injectBqLabels =
+    params.profile.adapterPackage === "dbt-bigquery" &&
+    Boolean(params.profile.runtimeEnv?.[DBT_BQ_LABELS_ENV]);
+
   for (const file of params.files) {
     const safePath = ensureSafeRelativePath(file.path);
     keep.add(safePath);
+    const content =
+      injectBqLabels && safePath === "dbt_project.yml"
+        ? injectBigQueryQueryComment(file.content)
+        : file.content;
     if (
       await writeFileIfChanged(
         join(projectDir, ...safePath.split("/")),
-        file.content,
+        content,
       )
     ) {
       changed = true;
@@ -703,6 +734,7 @@ export async function runDbt(request: DbtRunRequest): Promise<DbtRunResult> {
       // dbt's env_var() would expose server secrets. See buildDbtBaseEnv.
       ...buildDbtBaseEnv(),
       ...request.profile.secretEnv,
+      ...request.profile.runtimeEnv,
       ...keyfileEnv,
       DBT_SEND_ANONYMOUS_USAGE_STATS: "false",
       HOME: projectDir,

@@ -1,9 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  DBT_BQ_LABELS_ENV,
   getDbtAdapterPackage,
   isDbtCompatibleConnectionType,
   renderDbtProfile,
 } from "./adapter-map";
+import { injectBigQueryQueryComment } from "./runner.service";
 import type {
   IDatabaseConnection,
   IDbtEnvironment,
@@ -96,5 +98,83 @@ describe("renderDbtProfile secret isolation", () => {
   it("rejects non-dbt-compatible connection types", () => {
     expect(isDbtCompatibleConnectionType("mongodb")).toBe(false);
     expect(() => renderDbtProfile(connection("mongodb"), env)).toThrow();
+  });
+});
+
+describe("BigQuery dbt priority, reservation, and job labels", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const sa = JSON.stringify({
+    type: "service_account",
+    project_id: "my-proj",
+    client_email: "svc@my-proj.iam.gserviceaccount.com",
+    private_key: "-----BEGIN PRIVATE KEY-----\nPK\n-----END PRIVATE KEY-----\n",
+  });
+
+  it("defaults to priority: interactive and emits sanitized MAKO_DBT_BQ_LABELS", () => {
+    vi.stubEnv("MAKO_ENV", "production");
+    const conn = {
+      ...connection("bigquery", { service_account_json: sa }),
+      workspaceId: "ws-123",
+    } as unknown as IDatabaseConnection;
+
+    const { profilesYml, runtimeEnv } = renderDbtProfile(conn, env);
+    expect(profilesYml).toContain("priority: interactive");
+    expect(profilesYml).not.toContain("reservation:");
+    expect(runtimeEnv?.[DBT_BQ_LABELS_ENV]).toBeDefined();
+    expect(JSON.parse(runtimeEnv![DBT_BQ_LABELS_ENV])).toEqual({
+      mako_source: "dbt",
+      mako_workspace: "ws-123",
+      mako_priority: "interactive",
+      mako_env: "production",
+    });
+  });
+
+  it("emits priority: batch, reservation, and job labels for scheduled dbt runs", () => {
+    vi.stubEnv("MAKO_ENV", "prod");
+    vi.stubEnv(
+      "BQ_BATCH_RESERVATION",
+      "projects/my-proj/locations/EU/reservations/dbt-batch",
+    );
+    const conn = {
+      ...connection("bigquery", { service_account_json: sa }),
+      workspaceId: "ws-999",
+    } as unknown as IDatabaseConnection;
+
+    const { profilesYml, runtimeEnv } = renderDbtProfile(conn, env, {
+      bigQueryPriority: "BATCH",
+      bigQueryLabels: {
+        mako_dbt_project: "Analytics Core",
+        mako_dbt_job: "nightly-build",
+        mako_trigger: "schedule",
+      },
+    });
+    expect(profilesYml).toContain("priority: batch");
+    expect(profilesYml).toContain(
+      "reservation: projects/my-proj/locations/EU/reservations/dbt-batch",
+    );
+    expect(JSON.parse(runtimeEnv![DBT_BQ_LABELS_ENV])).toEqual({
+      mako_source: "dbt",
+      mako_dbt_project: "analytics_core",
+      mako_dbt_job: "nightly-build",
+      mako_trigger: "schedule",
+      mako_workspace: "ws-999",
+      mako_priority: "batch",
+      mako_env: "prod",
+    });
+  });
+
+  it("injectBigQueryQueryComment adds job-label config when absent and preserves custom query-comment", () => {
+    const plain = "name: analytics\nversion: '1.0.0'\nprofile: mako\n";
+    const injected = injectBigQueryQueryComment(plain);
+    expect(injected).toContain("query-comment:");
+    expect(injected).toContain(`env_var('${DBT_BQ_LABELS_ENV}', '{}')`);
+    expect(injected).toContain("job-label: true");
+
+    const custom =
+      "name: analytics\nquery-comment:\n  comment: custom\n  job-label: false\n";
+    expect(injectBigQueryQueryComment(custom)).toBe(custom);
   });
 });
