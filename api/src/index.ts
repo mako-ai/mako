@@ -589,7 +589,7 @@ async function gracefulShutdown(
     // Abort any in-flight dbt subprocesses and release their project lane
     // locks while Mongo/Postgres pools are still open, so queued runs don't
     // stall for the 60-minute sweeper timeout during rollouts.
-    await shutdownActiveDbtRuns(signal);
+    await shutdownActiveDbtRuns(signal, { crashed: Boolean(forcedExitCode) });
 
     // Flush buffered Langfuse spans before the process exits
     logger.info("Flushing Langfuse traces");

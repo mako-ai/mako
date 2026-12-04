@@ -29,6 +29,11 @@ export interface ActiveRunControl {
   abort: (reason: string) => void;
   /** Best-effort cancel of any BigQuery jobs discovered for this run. */
   cancelWarehouseJobs: () => Promise<void>;
+  /**
+   * Number of prior SIGTERM/deploy auto-requeues for this run chain (0 for
+   * initial attempts). Capped at MAX_DEPLOY_RETRIES on shutdown.
+   */
+  deployRetryCount?: number;
 }
 
 const activeRuns = new Map<string, ActiveRunControl>();

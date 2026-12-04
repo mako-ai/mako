@@ -776,8 +776,120 @@ export async function applyJobScheduleChange(job: DbtJobRecord): Promise<void> {
 const DEFAULT_SHUTDOWN_RELEASE_TIMEOUT_MS = 5_000;
 
 /**
- * Abort any dbt runs actively executing in this process and immediately
- * release their project lane / job slot locks in the database.
+ * Maximum automatic requeues for a dbt run chain interrupted by `SIGTERM`.
+ * Caps retries so a crash-looping pod can never cause an infinite retry storm.
+ */
+export const MAX_DEPLOY_RETRIES = 2;
+
+/**
+ * Delay before Inngest delivers a `SIGTERM`-requeued `dbt/run.requested` event
+ * so the replacement pod has time to come up and take traffic.
+ */
+export const DBT_SIGTERM_REQUEUE_DELAY_MS = 30_000;
+
+const AUTO_REQUEUEABLE_TRIGGERS: ReadonlySet<DbtRunRecord["trigger"]> = new Set(
+  ["schedule", "manual"],
+);
+
+/**
+ * Whether an interrupted run is safe to automatically requeue after a server
+ * restart (`SIGTERM`). Allows scheduled jobs and committed-tree manual/API
+ * runs; excludes interactive agent runs, working-tree draft builds, and laptop
+ * overlay runs where a caller is actively tied to the original `runId`.
+ */
+export function isAutoRequeueableDbtRun(
+  run: Pick<
+    DbtRunRecord,
+    "trigger" | "localOverlay" | "workingTreeUserId" | "deploysAfterRun"
+  >,
+): boolean {
+  if (!AUTO_REQUEUEABLE_TRIGGERS.has(run.trigger)) return false;
+  if (run.localOverlay || run.workingTreeUserId || run.deploysAfterRun) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Create a replacement `queued` run preserving the interrupted run's exact
+ * parameters and emit a delayed, idempotently-keyed `dbt/run.requested` event
+ * so the new pod picks it up after the rolling deploy settles.
+ */
+async function requeueInterruptedDbtRun(
+  run: DbtRunRecord,
+  nextDeployRetryCount: number,
+  signal: string,
+): Promise<DbtRunRecord | null> {
+  const lane = run.lane ?? "default";
+  const replacement = await dbtRepo.createRun({
+    workspaceId: run.workspaceId,
+    projectId: run.projectId,
+    jobId: run.jobId,
+    environment: run.environment,
+    commands: run.commands,
+    status: "queued",
+    trigger: run.trigger,
+    triggeredBy: run.triggeredBy,
+    actor: run.actor,
+    lane,
+    gitBranch: run.gitBranch,
+    sourceBranch: run.sourceBranch,
+    sourceSha: run.sourceSha,
+    deferToProduction: run.deferToProduction,
+    ci: run.ci,
+    retryOfRunId: run._id,
+    restoreArtifactKeys: run.restoreArtifactKeys,
+  });
+
+  const eventId = `dbt-run-sigterm-requeue:${run._id}:${nextDeployRetryCount}`;
+  try {
+    await inngest.send({
+      id: eventId,
+      name: "dbt/run.requested",
+      ts: Date.now() + DBT_SIGTERM_REQUEUE_DELAY_MS,
+      data: {
+        workspaceId: run.workspaceId,
+        projectId: run.projectId,
+        runId: replacement._id.toString(),
+        jobId: run.jobId,
+        ...dbtRunQueueKeys({
+          projectId: run.projectId,
+          runId: replacement._id.toString(),
+          jobId: run.jobId,
+          lane,
+        }),
+        deployRetryCount: nextDeployRetryCount,
+      },
+    });
+    logger.info("Auto-requeued dbt run interrupted by shutdown", {
+      originalRunId: run._id,
+      requeuedRunId: replacement._id,
+      jobId: run.jobId,
+      projectId: run.projectId,
+      deployRetryCount: nextDeployRetryCount,
+      delayMs: DBT_SIGTERM_REQUEUE_DELAY_MS,
+      eventId,
+      signal,
+    });
+    return replacement;
+  } catch (sendError) {
+    await failUnenqueuedRun(replacement._id, sendError);
+    logger.warn("Failed to emit SIGTERM auto-requeue event for dbt run", {
+      error: sendError,
+      originalRunId: run._id,
+      requeuedRunId: replacement._id,
+      deployRetryCount: nextDeployRetryCount,
+      signal,
+    });
+    return null;
+  }
+}
+
+/**
+ * Abort any dbt runs actively executing in this process, immediately release
+ * their project lane / job slot locks in the database, and — on `SIGTERM` —
+ * automatically requeue eligible non-cancelled runs (up to `MAX_DEPLOY_RETRIES`)
+ * with a delayed Inngest event so rolling deploys never silently drop runs.
  *
  * Called from the process `SIGTERM` / `SIGINT` handler BEFORE Mongo/Postgres
  * pools close. Without this, a rolling deploy mid-run leaves the run stuck in
@@ -786,10 +898,10 @@ const DEFAULT_SHUTDOWN_RELEASE_TIMEOUT_MS = 5_000;
  */
 export async function shutdownActiveDbtRuns(
   signal: string,
-  options: { timeoutMs?: number } = {},
-): Promise<{ aborted: number; released: number }> {
+  options: { timeoutMs?: number; crashed?: boolean } = {},
+): Promise<{ aborted: number; released: number; requeued: number }> {
   const entries = drainActiveRuns();
-  if (entries.length === 0) return { aborted: 0, released: 0 };
+  if (entries.length === 0) return { aborted: 0, released: 0, requeued: 0 };
 
   const reason = `Process shutting down (${signal})`;
   const timeoutMs = options.timeoutMs ?? DEFAULT_SHUTDOWN_RELEASE_TIMEOUT_MS;
@@ -804,9 +916,11 @@ export async function shutdownActiveDbtRuns(
     }
   }
 
-  // 2. Release each run's DB lane lock (and best-effort cancel warehouse jobs)
-  //    within a bounded grace window so a stuck connection cannot stall exit.
+  // 2. Release each run's DB lane lock, requeue eligible SIGTERM-interrupted
+  //    runs via Inngest, and best-effort cancel warehouse jobs within a bounded
+  //    grace window so a stuck connection cannot stall exit.
   let released = 0;
+  let requeued = 0;
   const releaseOne = async (
     runId: string,
     control: (typeof entries)[number][1],
@@ -830,6 +944,23 @@ export async function shutdownActiveDbtRuns(
           signal,
         });
       } else {
+        const deployRetryCount = Math.max(
+          0,
+          Math.floor(control.deployRetryCount ?? 0),
+        );
+        const eligibleForRequeue =
+          signal === "SIGTERM" &&
+          !options.crashed &&
+          run != null &&
+          isAutoRequeueableDbtRun(run);
+        const shouldRequeue =
+          eligibleForRequeue && deployRetryCount < MAX_DEPLOY_RETRIES;
+
+        const error =
+          eligibleForRequeue && deployRetryCount >= MAX_DEPLOY_RETRIES
+            ? `Run interrupted by worker shutdown (${signal}); max auto-requeue retries (${MAX_DEPLOY_RETRIES}) reached`
+            : `Run interrupted by worker shutdown (${signal})`;
+
         const durationMs = run?.startedAt
           ? completedAt.getTime() - new Date(run.startedAt).getTime()
           : undefined;
@@ -839,15 +970,15 @@ export async function shutdownActiveDbtRuns(
             status: "error",
             completedAt,
             durationMs,
-            error: `Run interrupted by worker shutdown (${signal})`,
+            error,
           },
           "running",
         );
         if (updated) {
           released += 1;
-          await releaseHeldDeploys(runId).catch(error => {
+          await releaseHeldDeploys(runId).catch(err => {
             logger.warn("dbt shutdown releaseHeldDeploys failed", {
-              error,
+              error: err,
               runId,
               signal,
             });
@@ -855,7 +986,31 @@ export async function shutdownActiveDbtRuns(
           logger.warn("Released active dbt run project lane lock on shutdown", {
             runId,
             signal,
+            shouldRequeue,
+            deployRetryCount,
           });
+          if (shouldRequeue && run) {
+            const replacement = await requeueInterruptedDbtRun(
+              run,
+              deployRetryCount + 1,
+              signal,
+            );
+            if (replacement) {
+              requeued += 1;
+              await dbtRepo
+                .updateRun(runId, {
+                  error: `Interrupted by server restart (${signal}); automatically requeued`,
+                })
+                .catch(err => {
+                  logger.warn("Failed to annotate requeued dbt run error", {
+                    error: err,
+                    runId,
+                    requeuedRunId: replacement._id,
+                    signal,
+                  });
+                });
+            }
+          }
         }
       }
     } catch (error) {
@@ -880,6 +1035,7 @@ export async function shutdownActiveDbtRuns(
           signal,
           aborted: entries.length,
           released,
+          requeued,
           timeoutMs,
         });
         resolve();
@@ -892,5 +1048,5 @@ export async function shutdownActiveDbtRuns(
     await work;
   }
 
-  return { aborted: entries.length, released };
+  return { aborted: entries.length, released, requeued };
 }
