@@ -84,7 +84,7 @@ export interface BindingStateRow {
   projectId: Types.ObjectId;
   name: string;
   lastMaterializedAt?: Date;
-  history?: Array<{ status?: "ready" | "error" }>;
+  history?: Array<{ status?: "ready" | "error" | "skipped" }>;
 }
 
 const iso = (d: Date | string | undefined | null) =>

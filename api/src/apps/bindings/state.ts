@@ -12,10 +12,12 @@ import { type ParquetCodec } from "../../utils/parquet-compression";
  */
 export interface AppBindingRun {
   at: Date;
-  status: "ready" | "error";
+  status: "ready" | "error" | "skipped";
   rowCount?: number | null;
   durationMs?: number | null;
   error?: string | null;
+  /** Structured reason when status is "skipped" (e.g. "upstream_unchanged"). */
+  skipReason?: string | null;
   /**
    * The content-addressed artifact this run built. State is per binding
    * NAME while artifacts are per DEFINITION, so without this a run says

@@ -78,6 +78,8 @@ export default defineConfig({
       "src/apps/app-row-owners.test.ts",
       "src/apps/live-binding-guard.test.ts",
       "src/apps/binding-refresh.test.ts",
+      // BigQuery last_modified_time + artifactKey smart-refresh no-op gate.
+      "src/apps/binding-freshness.test.ts",
       // Phase events on the request doing the work (NDJSON), no shared state.
       "src/apps/binding-progress.test.ts",
       // The generated sandbox launcher parses, and relays build phases.

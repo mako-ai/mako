@@ -225,6 +225,7 @@ export function serializeBindingRun(
     ...(run.rowCount !== undefined ? { rowCount: run.rowCount } : {}),
     ...(run.durationMs !== undefined ? { durationMs: run.durationMs } : {}),
     ...(run.error !== undefined ? { error: run.error } : {}),
+    ...(run.skipReason !== undefined ? { skipReason: run.skipReason } : {}),
     ...(run.artifactKey !== undefined ? { artifactKey: run.artifactKey } : {}),
     ...(run.byteSize !== undefined ? { byteSize: run.byteSize } : {}),
     ...(run.compression !== undefined ? { compression: run.compression } : {}),
@@ -240,6 +241,7 @@ export function deserializeBindingRun(
     ...(run.rowCount !== undefined ? { rowCount: run.rowCount } : {}),
     ...(run.durationMs !== undefined ? { durationMs: run.durationMs } : {}),
     ...(run.error !== undefined ? { error: run.error } : {}),
+    ...(run.skipReason !== undefined ? { skipReason: run.skipReason } : {}),
     ...(run.artifactKey !== undefined ? { artifactKey: run.artifactKey } : {}),
     ...(run.byteSize !== undefined ? { byteSize: run.byteSize } : {}),
     ...(run.compression !== undefined
@@ -680,10 +682,11 @@ export interface MongoAppBindingStateLike {
   publicRefreshAt?: Date | string;
   history?: Array<{
     at: Date | string;
-    status: "ready" | "error";
+    status: "ready" | "error" | "skipped";
     rowCount?: number | null;
     durationMs?: number | null;
     error?: string | null;
+    skipReason?: string | null;
     artifactKey?: string | null;
     byteSize?: number | null;
     compression?: ParquetCodec | null;

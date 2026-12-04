@@ -1,33 +1,74 @@
 /**
- * Scheduled and on-demand binding builds share ONE concurrency budget: the
- * same env-scoped keys in both functions, so a workspace sees at most 4
- * builds in total and a binding is never built twice at once.
+ * Flow-control configuration for scheduled (`appsBindingMaterializeFunction`)
+ * and on-demand async (`appsBindingJobFunction`) binding builds:
+ *   - Shared per-workspace env concurrency cap (4) across both functions.
+ *   - Global env concurrency cap (8) + per-binding singleton(skip) + per-workspace
+ *     throttle (15 / 1m) on scheduled materializations.
+ *   - Per-binding env concurrency cap (1) on on-demand async jobs.
  */
 import { describe, expect, it } from "vitest";
-import { APPS_BINDING_BUILD_CONCURRENCY } from "./apps-binding-concurrency";
+import {
+  APPS_BINDING_BUILD_CONCURRENCY,
+  APPS_BINDING_GLOBAL_CONCURRENCY,
+  APPS_BINDING_MATERIALIZE_CONCURRENCY,
+  APPS_BINDING_MATERIALIZE_SINGLETON,
+  APPS_BINDING_MATERIALIZE_THROTTLE,
+  APPS_BINDING_PER_BINDING_CONCURRENCY,
+  APPS_BINDING_WORKSPACE_CONCURRENCY,
+} from "./apps-binding-concurrency";
 import { appsBindingMaterializeFunction } from "./apps-binding-refresh";
 import { appsBindingJobFunction } from "./apps-binding-job";
 
-function concurrencyOf(fn: unknown): unknown {
-  return (fn as { opts: { concurrency?: unknown } }).opts.concurrency;
+function optsOf(fn: unknown): {
+  concurrency?: unknown;
+  singleton?: unknown;
+  throttle?: unknown;
+} {
+  return (
+    fn as {
+      opts: { concurrency?: unknown; singleton?: unknown; throttle?: unknown };
+    }
+  ).opts;
 }
 
-describe("binding build concurrency", () => {
-  it("is shared across functions (env scope, same key strings)", () => {
-    for (const limit of APPS_BINDING_BUILD_CONCURRENCY) {
+describe("binding build flow control", () => {
+  it("uses env-scoped concurrency caps with global (8), workspace (4), and per-binding (1)", () => {
+    for (const limit of [
+      APPS_BINDING_GLOBAL_CONCURRENCY,
+      APPS_BINDING_WORKSPACE_CONCURRENCY,
+      APPS_BINDING_PER_BINDING_CONCURRENCY,
+    ]) {
       expect(limit.scope).toBe("env");
-      // A function-independent prefix: the key must evaluate to the same
-      // string in both functions for the budget to be shared.
-      expect(limit.key).toMatch(/^"apps-binding[-a-z]*:" \+ event\.data\./);
+      expect(limit.key).toMatch(/^"apps-binding[-a-z]*:?"/);
     }
+    expect(APPS_BINDING_MATERIALIZE_CONCURRENCY.map(l => l.limit)).toEqual([
+      8, 4,
+    ]);
     expect(APPS_BINDING_BUILD_CONCURRENCY.map(l => l.limit)).toEqual([4, 1]);
+    // Both functions share the exact same workspace concurrency budget.
+    expect(APPS_BINDING_MATERIALIZE_CONCURRENCY[1]).toBe(
+      APPS_BINDING_WORKSPACE_CONCURRENCY,
+    );
+    expect(APPS_BINDING_BUILD_CONCURRENCY[0]).toBe(
+      APPS_BINDING_WORKSPACE_CONCURRENCY,
+    );
   });
 
-  it("is what both the scheduler's worker and the async job use", () => {
-    expect(concurrencyOf(appsBindingMaterializeFunction)).toBe(
-      APPS_BINDING_BUILD_CONCURRENCY,
-    );
-    expect(concurrencyOf(appsBindingJobFunction)).toBe(
+  it("configures singleton(skip) and per-workspace throttle on appsBindingMaterializeFunction", () => {
+    const opts = optsOf(appsBindingMaterializeFunction);
+    expect(opts.concurrency).toBe(APPS_BINDING_MATERIALIZE_CONCURRENCY);
+    expect(opts.singleton).toEqual(APPS_BINDING_MATERIALIZE_SINGLETON);
+    expect(opts.singleton).toEqual({ key: "event.data.key", mode: "skip" });
+    expect(opts.throttle).toEqual(APPS_BINDING_MATERIALIZE_THROTTLE);
+    expect(opts.throttle).toEqual({
+      limit: 15,
+      period: "1m",
+      key: "event.data.workspaceId",
+    });
+  });
+
+  it("wires shared workspace + per-binding concurrency onto appsBindingJobFunction", () => {
+    expect(optsOf(appsBindingJobFunction).concurrency).toBe(
       APPS_BINDING_BUILD_CONCURRENCY,
     );
   });

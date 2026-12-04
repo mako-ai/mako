@@ -19,6 +19,10 @@ const state = vi.hoisted(() => ({
   } as Record<string, unknown> | null,
   artifactReady: false,
   bindingState: null as null | { history: Array<{ at: Date; status: string }> },
+  freshness: { skip: false, reason: "never_materialized" } as Record<
+    string,
+    unknown
+  >,
 }));
 
 vi.mock("../client", () => ({
@@ -46,6 +50,10 @@ vi.mock("../../apps/bindings.service", () => ({
   getBindingState: vi.fn(async () => state.bindingState),
   materializeAppBinding: vi.fn(async () => ({ rowCount: 7 })),
   readCommittedBinding: vi.fn(async () => state.binding),
+  recordBindingRun: vi.fn(async () => undefined),
+}));
+vi.mock("../../apps/binding-freshness", () => ({
+  checkBindingFreshness: vi.fn(async () => state.freshness),
 }));
 
 import { inngest } from "../client";
@@ -53,7 +61,9 @@ import { appsMetadataRepo } from "../../repositories/apps-metadata";
 import {
   materializeAppBinding,
   readCommittedBinding,
+  recordBindingRun,
 } from "../../apps/bindings.service";
+import { checkBindingFreshness } from "../../apps/binding-freshness";
 import {
   AFTER_PUBLISH_MAX_ATTEMPTS,
   APPS_BINDING_MATERIALIZE_EVENT,
@@ -81,6 +91,7 @@ beforeEach(() => {
   };
   state.artifactReady = false;
   state.bindingState = null;
+  state.freshness = { skip: false, reason: "never_materialized" };
   vi.clearAllMocks();
 });
 
@@ -229,6 +240,62 @@ describe("runBindingMaterializeEvent", () => {
       skipped: "superseded",
     });
     expect(materializeAppBinding).not.toHaveBeenCalled();
+  });
+
+  it("short-circuits a scheduled build when upstream BigQuery tables are unchanged", async () => {
+    state.freshness = {
+      skip: true,
+      reason: "upstream_unchanged",
+      artifactKey: "apps/bindings/warehouse/abc123.parquet",
+      maxLastModifiedAt: new Date("2026-12-04T09:00:00Z"),
+      lastMaterializedAt: new Date("2026-12-04T10:00:00Z"),
+      tables: ["proj.ds.orders"],
+    };
+
+    await expect(runBindingMaterializeEvent(scheduled)).resolves.toEqual({
+      skipped: "upstream_unchanged",
+    });
+    expect(materializeAppBinding).not.toHaveBeenCalled();
+    expect(recordBindingRun).toHaveBeenCalledWith(
+      "app",
+      "sales",
+      expect.objectContaining({
+        status: "skipped",
+        artifactKey: "apps/bindings/warehouse/abc123.parquet",
+        skipReason: "upstream_unchanged",
+      }),
+      "ws",
+    );
+  });
+
+  it("does not run the freshness no-op gate for after-publish refreshes", async () => {
+    state.freshness = {
+      skip: true,
+      reason: "upstream_unchanged",
+      artifactKey: "apps/bindings/warehouse/abc123.parquet",
+      maxLastModifiedAt: new Date("2026-12-04T09:00:00Z"),
+      lastMaterializedAt: new Date("2026-12-04T10:00:00Z"),
+      tables: ["proj.ds.orders"],
+    };
+
+    await expect(runBindingMaterializeEvent(afterPublish)).resolves.toEqual({
+      ok: true,
+      rowCount: 7,
+    });
+    expect(checkBindingFreshness).not.toHaveBeenCalled();
+    expect(materializeAppBinding).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails open and builds normally if checkBindingFreshness throws", async () => {
+    vi.mocked(checkBindingFreshness).mockRejectedValueOnce(
+      new Error("redis timeout"),
+    );
+
+    await expect(runBindingMaterializeEvent(scheduled)).resolves.toEqual({
+      ok: true,
+      rowCount: 7,
+    });
+    expect(materializeAppBinding).toHaveBeenCalledTimes(1);
   });
 });
 
