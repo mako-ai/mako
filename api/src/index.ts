@@ -58,6 +58,7 @@ import {
   initLangfuseTracing,
   shutdownLangfuse,
 } from "./observability/langfuse";
+import { shutdownActiveDbtRuns } from "./dbt/dbt-run.service";
 import { assertDevLoginSafeAtBoot } from "./auth/dev-login";
 import { initAppBindingParquetWriteOptions } from "./utils/parquet-compression";
 import { initParquetRowLimits } from "./utils/parquet-row-limit";
@@ -585,6 +586,11 @@ async function gracefulShutdown(
 
   let exitCode = forcedExitCode ?? 0;
   try {
+    // Abort any in-flight dbt subprocesses and release their project lane
+    // locks while Mongo/Postgres pools are still open, so queued runs don't
+    // stall for the 60-minute sweeper timeout during rollouts.
+    await shutdownActiveDbtRuns(signal);
+
     // Flush buffered Langfuse spans before the process exits
     logger.info("Flushing Langfuse traces");
     await shutdownLangfuse();

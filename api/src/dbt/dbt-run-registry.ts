@@ -60,6 +60,17 @@ export function isRunActiveLocally(runId: string): boolean {
 }
 
 /**
+ * Snapshot and clear all runs currently executing on this process. Used by
+ * graceful shutdown (`SIGTERM`/`SIGINT`) so every in-flight dbt subprocess can
+ * be aborted and its project lane lock released before DB pools close.
+ */
+export function drainActiveRuns(): Array<[string, ActiveRunControl]> {
+  const entries = [...activeRuns.entries()];
+  activeRuns.clear();
+  return entries;
+}
+
+/**
  * Abort a run executing on this process: SIGTERM/SIGKILL the dbt subprocess and
  * fire-and-forget a BigQuery job cancel. Returns whether a local handle existed
  * (false means the run is running elsewhere or already finished here).
