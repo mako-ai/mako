@@ -145,7 +145,22 @@ Three guards keep one noisy caller from taking an instance down:
 
 ### BigQuery Cost Attribution
 
-Mako runs every BigQuery job as one service account, so `INFORMATION_SCHEMA.JOBS` cannot split cost by user. Each job therefore carries `mako_*` labels: `mako_source` (`app_binding`, `console`, `adhoc`, `export`, `scheduled_query`, `agent`, `notebook`, `workflow`, `cdc`, `flow`, `metadata`, `connection_test` or `other`) and `mako_workspace`, plus `mako_app`, `mako_binding`, `mako_trigger`, `mako_user`, `mako_console`, `mako_flow`, `mako_table`, `mako_chat` and `mako_tool` where they apply. Group `INFORMATION_SCHEMA.JOBS` by these labels to see what an app refresh, a CDC MERGE or an agent query costs. Values are lowercased, any other character becomes `_`, and they are cut at 63 characters (BigQuery's label rules). The local BigQuery emulator gets no labels.
+Mako runs every BigQuery job as one service account, so `INFORMATION_SCHEMA.JOBS` cannot split cost by user. Each job therefore carries `mako_*` labels: `mako_source` (`app_binding`, `console`, `adhoc`, `export`, `scheduled_query`, `agent`, `notebook`, `workflow`, `cdc`, `flow`, `metadata`, `connection_test` or `other`) and `mako_workspace`, plus `mako_app`, `mako_binding`, `mako_trigger`, `mako_user`, `mako_console`, `mako_flow`, `mako_table`, `mako_chat` and `mako_tool` where they apply. Group `INFORMATION_SCHEMA.JOBS` by these labels to see what an app refresh, a CDC MERGE or an agent query costs. Values are lowercased, any other character becomes `_`, and they are cut at 63 characters (BigQuery's label rules). Jobs also carry `mako_priority` (`interactive` or `batch`) and `mako_env` (from `MAKO_ENV`, else `NODE_ENV`, omitted when neither is set), and dbt runs use the `dbt` and `dbt_defer` sources. The local BigQuery emulator gets no labels.
+
+### BigQuery Job Priority & Reservations
+
+Interactive work (consoles, notebooks, the agent, MCP, ad-hoc queries, viewer/preview/manual/publish app refreshes, manual and agent dbt runs) runs at `INTERACTIVE` priority. Background work defaults to `BATCH`, so it yields to people's queries on shared reservations: sync and CDC writes, **scheduled** app binding refreshes, and scheduled or CI dbt runs. A `BATCH` job that stays queued in `PENDING` longer than `BQ_BATCH_PENDING_MAX_WAIT_MS` (default 10 minutes, max 6 hours) is cancelled and the query fails with a "BATCH query still queued" error.
+
+| Variable                         | Default       | Purpose                                                                                     |
+| -------------------------------- | ------------- | ------------------------------------------------------------------------------------------- |
+| `BQ_SYNC_WRITE_PRIORITY`         | `BATCH`       | Sync/CDC writes. Set `INTERACTIVE` to roll back.                                            |
+| `BQ_BINDING_SCHEDULED_PRIORITY`  | `BATCH`       | Scheduled app binding refreshes. Set `INTERACTIVE` to roll back.                            |
+| `BQ_DBT_SCHEDULED_PRIORITY`      | `BATCH`       | Scheduled and CI dbt runs. Set `INTERACTIVE` to roll back.                                  |
+| `BQ_DBT_PRIORITY`                | unset         | `BATCH` or `INTERACTIVE` overrides the priority of every dbt run.                           |
+| `BQ_BATCH_RESERVATION`           | unset         | Reservation for `BATCH` jobs (`projects/{project}/locations/{location}/reservations/{name}`, or `none` for on-demand). |
+| `BQ_INTERACTIVE_RESERVATION`     | unset         | Same, for `INTERACTIVE` jobs.                                                               |
+
+A BigQuery connection can override the reservation with the `batch_reservation`, `interactive_reservation` or `reservation` field. Precedence: the tier-specific connection field (`batch_reservation` or `interactive_reservation`), then the connection's `reservation`, then the env var.
 
 ### LLM Observability (Langfuse)
 
