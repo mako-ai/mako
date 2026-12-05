@@ -20,6 +20,7 @@ import {
   type V1LocalObjectReference,
   type V1Pod,
 } from "@kubernetes/client-node";
+import { Agent, fetch as undiciFetch } from "undici";
 import {
   commandToRun,
   type SandboxBoxLifecycle,
@@ -40,7 +41,9 @@ const logger = loggers.connector("box-k8s");
 
 export const CONNECTOR_BOX_POD_NAME_LABEL = "mako-connector-box";
 export const CONNECTOR_BOX_COMPONENT_LABEL = "connector-box";
+export const CONNECTOR_BOX_KIND_LABEL = "mako.ai/box-kind";
 export const CONNECTOR_BOX_LABEL_SELECTOR = `app.kubernetes.io/name=${CONNECTOR_BOX_POD_NAME_LABEL}`;
+export const CONNECTOR_BOX_LEASED_SELECTOR = `${CONNECTOR_BOX_LABEL_SELECTOR},${CONNECTOR_BOX_KIND_LABEL}=leased`;
 
 const DEFAULT_NAMESPACE = "mako-connectors";
 const DEFAULT_RUNTIME_CLASS = "gvisor";
@@ -52,10 +55,33 @@ const DEFAULT_IMAGE_PULL_SECRET = "gcp-gar-pull";
 const DEFAULT_PORT = 8090;
 const DEFAULT_READY_TIMEOUT_MS = 60_000;
 const DEFAULT_MAX_AGE_SECONDS = 6 * 60 * 60; // 6h activeDeadlineSeconds safety net
+const PROACTIVE_REFRESH_MARGIN_SECONDS = 30 * 60; // Recreate idle sync/build pods 30m before deadline
 const DEFAULT_COMMAND_TIMEOUT_MS = 10 * 60 * 1000;
 const POD_POLL_INTERVAL_MS = 500;
 const BOX_HOME = "/home/mako";
 const BOX_SCRATCH = "/tmp/mako-scratch";
+
+let cachedLongPollAgent: Agent | null = null;
+
+function longPollAgent(): Agent {
+  cachedLongPollAgent ??= new Agent({
+    headersTimeout: 0,
+    bodyTimeout: 0,
+    connectTimeout: 10_000,
+  });
+  return cachedLongPollAgent;
+}
+
+/**
+ * Default fetch implementation using an undici Agent with disabled
+ * headersTimeout/bodyTimeout so long-running `/exec` calls (> 300s) are
+ * governed solely by their per-command `AbortSignal.timeout`.
+ */
+const defaultPodFetch: typeof fetch = (input, init) =>
+  undiciFetch(input as Parameters<typeof undiciFetch>[0], {
+    ...(init as Parameters<typeof undiciFetch>[1]),
+    dispatcher: longPollAgent(),
+  }) as unknown as Promise<Response>;
 
 // ── Env configuration (read at call time) ────────────────────────────────────
 
@@ -132,10 +158,27 @@ export function connectorBoxMaxAgeSeconds(): number {
     : DEFAULT_MAX_AGE_SECONDS;
 }
 
-export function connectorBoxAuthToken(podName: string): string | undefined {
+export function connectorBoxAuthToken(podName: string): string {
   const secret = process.env.CONNECTOR_BOX_AUTH_SECRET?.trim();
-  if (!secret) return undefined;
+  if (!secret) {
+    throw new Error(
+      "CONNECTOR_BOX_AUTH_SECRET must be set when CONNECTOR_BOX_PROVIDER=k8s",
+    );
+  }
   return createHmac("sha256", secret).update(podName).digest("hex");
+}
+
+function isConnectorBoxKey(sessionKey: string): boolean {
+  return sessionKey.startsWith("connector-box:");
+}
+
+export function connectorBoxKind(
+  sessionKey: string,
+): "leased" | "sync" | "build" | "other" {
+  if (sessionKey.startsWith("connector-box:")) return "leased";
+  if (sessionKey.startsWith("connector-sync:")) return "sync";
+  if (sessionKey.startsWith("connector-build:")) return "build";
+  return "other";
 }
 
 function sessionHash(sessionKey: string): string {
@@ -180,10 +223,15 @@ export function buildConnectorPodSpec(
       labels: {
         "app.kubernetes.io/name": CONNECTOR_BOX_POD_NAME_LABEL,
         "app.kubernetes.io/component": CONNECTOR_BOX_COMPONENT_LABEL,
+        [CONNECTOR_BOX_KIND_LABEL]: connectorBoxKind(sessionKey),
         "mako.ai/box-hash": sessionHash(sessionKey),
       },
       annotations: {
         "mako.ai/session-key": sessionKey,
+        "kubernetes.io/egress-bandwidth":
+          process.env.CONNECTOR_BOX_EGRESS_BANDWIDTH?.trim() || "50M",
+        "kubernetes.io/ingress-bandwidth":
+          process.env.CONNECTOR_BOX_INGRESS_BANDWIDTH?.trim() || "100M",
       },
     },
     spec: {
@@ -208,9 +256,7 @@ export function buildConnectorPodSpec(
           ports: [{ name: "runner", containerPort: port }],
           env: [
             { name: "CONNECTOR_BOX_PORT", value: String(port) },
-            ...(authToken
-              ? [{ name: "MAKO_BOX_TOKEN", value: authToken }]
-              : []),
+            { name: "MAKO_BOX_TOKEN", value: authToken },
           ],
           resources: {
             requests: {
@@ -221,6 +267,9 @@ export function buildConnectorPodSpec(
             limits: {
               cpu: process.env.CONNECTOR_BOX_CPU_LIMIT?.trim() || "2",
               memory: process.env.CONNECTOR_BOX_MEMORY_LIMIT?.trim() || "2Gi",
+              "ephemeral-storage":
+                process.env.CONNECTOR_BOX_EPHEMERAL_STORAGE_LIMIT?.trim() ||
+                "4Gi",
             },
           },
           securityContext: {
@@ -344,12 +393,12 @@ export class K8sConnectorBoxProvider
 
   constructor(deps: K8sConnectorBoxDeps = {}) {
     this.loadCoreApi = deps.loadCoreApi ?? loadInClusterCoreApi;
-    this.fetchImpl = deps.fetch ?? globalThis.fetch.bind(globalThis);
+    this.fetchImpl = deps.fetch ?? defaultPodFetch;
     this.sleep = deps.sleep ?? defaultSleep;
     this.now = deps.now ?? Date.now;
     this.boxLifecycle = {
       create: async (sessionKey: string) => {
-        await this.ensurePod(sessionKey);
+        await this.ensurePod(sessionKey, { allowCreateConnectorBox: true });
       },
       pause: async (sessionKey: string) => {
         await this.destroySession(sessionKey);
@@ -372,9 +421,24 @@ export class K8sConnectorBoxProvider
   private headersFor(podName: string, extra?: Record<string, string>) {
     const token = connectorBoxAuthToken(podName);
     return {
-      ...(token ? { authorization: `Bearer ${token}` } : {}),
+      authorization: `Bearer ${token}`,
       ...extra,
     };
+  }
+
+  private async deletePod(podName: string, uid?: string): Promise<void> {
+    try {
+      await this.core().deleteNamespacedPod({
+        name: podName,
+        namespace: connectorBoxNamespace(),
+        gracePeriodSeconds: 5,
+        ...(uid ? { body: { preconditions: { uid } } } : {}),
+      });
+    } catch (error) {
+      const code = statusCode(error);
+      if (code === 404 || code === 409 || code === 412) return;
+      throw error;
+    }
   }
 
   private async readPod(podName: string): Promise<V1Pod | null> {
@@ -394,11 +458,13 @@ export class K8sConnectorBoxProvider
     timeoutMs: number,
   ): Promise<ReadyPod> {
     const deadline = this.now() + timeoutMs;
+    let lastUid: string | undefined;
     while (this.now() < deadline) {
       const pod = await this.readPod(podName);
       if (!pod) {
         throw sandboxGoneError(`Connector box pod ${podName} disappeared`);
       }
+      lastUid = pod.metadata?.uid || lastUid;
       const podIP = podIPOf(pod);
       if (podIP) {
         return {
@@ -414,15 +480,32 @@ export class K8sConnectorBoxProvider
       }
       await this.sleep(POD_POLL_INTERVAL_MS);
     }
-    throw new Error(
+    // Delete the stuck Pending/unready pod so subsequent attempts recreate it
+    // cleanly (e.g. after fixing a bad image, pull secret, or node selector).
+    await this.deletePod(podName, lastUid).catch(() => undefined);
+    throw sandboxGoneError(
       `Timed out after ${timeoutMs}ms waiting for connector box pod ${podName} to become Ready`,
     );
   }
 
+  private isNearDeadline(pod: V1Pod): boolean {
+    const createdAt = pod.metadata?.creationTimestamp
+      ? new Date(pod.metadata.creationTimestamp).getTime()
+      : 0;
+    if (!createdAt) return false;
+    const maxAgeSec = connectorBoxMaxAgeSeconds();
+    if (maxAgeSec <= PROACTIVE_REFRESH_MARGIN_SECONDS) return false;
+    const refreshThresholdMs =
+      (maxAgeSec - PROACTIVE_REFRESH_MARGIN_SECONDS) * 1000;
+    return this.now() - createdAt >= refreshThresholdMs;
+  }
+
   private async ensurePod(
     sessionKey: string,
-    expectSandboxId?: string,
+    options?: { expectSandboxId?: string; allowCreateConnectorBox?: boolean },
   ): Promise<ReadyPod> {
+    const expectSandboxId = options?.expectSandboxId;
+    const allowCreateConnectorBox = options?.allowCreateConnectorBox === true;
     const podName = connectorPodName(sessionKey);
     const namespace = connectorBoxNamespace();
     const existing = await this.readPod(podName);
@@ -436,9 +519,23 @@ export class K8sConnectorBoxProvider
             `Connector box pod ${podName} was replaced (expected ${expectSandboxId}, found ${uid})`,
           );
         }
-        return { podName, podIP: existingIP, uid };
-      }
-      if (!podIsTerminal(existing)) {
+        // Proactively rotate long-lived workspace sync/build pods before
+        // activeDeadlineSeconds kills an in-flight command.
+        if (
+          !expectSandboxId &&
+          !isConnectorBoxKey(sessionKey) &&
+          this.isNearDeadline(existing)
+        ) {
+          await this.deletePod(podName, existing.metadata?.uid);
+          const waitEnd = this.now() + 15_000;
+          while (this.now() < waitEnd) {
+            if (!(await this.readPod(podName))) break;
+            await this.sleep(POD_POLL_INTERVAL_MS);
+          }
+        } else {
+          return { podName, podIP: existingIP, uid };
+        }
+      } else if (!podIsTerminal(existing)) {
         const ready = await this.waitForPodReady(
           podName,
           connectorBoxReadyTimeoutMs(),
@@ -449,23 +546,33 @@ export class K8sConnectorBoxProvider
           );
         }
         return ready;
-      }
-      // Existing pod is terminal/terminating.
-      if (expectSandboxId) {
-        throw sandboxGoneError(
-          `Pinned connector box pod ${podName} (${expectSandboxId}) is gone`,
-        );
-      }
-      await this.destroySession(sessionKey);
-      // Wait briefly for termination to complete so create does not 409.
-      const waitEnd = this.now() + 15_000;
-      while (this.now() < waitEnd) {
-        if (!(await this.readPod(podName))) break;
-        await this.sleep(POD_POLL_INTERVAL_MS);
+      } else {
+        // Existing pod is terminal/terminating.
+        if (expectSandboxId) {
+          throw sandboxGoneError(
+            `Pinned connector box pod ${podName} (${expectSandboxId}) is gone`,
+          );
+        }
+        if (isConnectorBoxKey(sessionKey) && !allowCreateConnectorBox) {
+          throw sandboxGoneError(
+            `Connector box ${sessionKey} is gone; only its scheduler may create it.`,
+          );
+        }
+        await this.destroySession(sessionKey);
+        // Wait briefly for termination to complete so create does not 409.
+        const waitEnd = this.now() + 15_000;
+        while (this.now() < waitEnd) {
+          if (!(await this.readPod(podName))) break;
+          await this.sleep(POD_POLL_INTERVAL_MS);
+        }
       }
     } else if (expectSandboxId) {
       throw sandboxGoneError(
         `Pinned connector box pod ${podName} (${expectSandboxId}) not found`,
+      );
+    } else if (isConnectorBoxKey(sessionKey) && !allowCreateConnectorBox) {
+      throw sandboxGoneError(
+        `Connector box ${sessionKey} is gone; only its scheduler may create it.`,
       );
     }
 
@@ -488,6 +595,47 @@ export class K8sConnectorBoxProvider
     return ready;
   }
 
+  /**
+   * Perform an HTTP request to a connector pod, translating 401 (auth secret
+   * rotation) and mid-flight pod termination into `SandboxNotFoundError` so
+   * callers and `BoxScheduler` recover cleanly.
+   */
+  private async fetchPod(
+    pod: ReadyPod,
+    url: string,
+    init: RequestInit,
+  ): Promise<Response> {
+    let response: Response;
+    try {
+      response = await this.fetchImpl(url, init);
+    } catch (error) {
+      if (
+        !(error instanceof Error && error.name === "TimeoutError") &&
+        !(error instanceof Error && error.name === "AbortError")
+      ) {
+        const current = await this.readPod(pod.podName).catch(() => undefined);
+        if (
+          current === null ||
+          (current &&
+            (podIsTerminal(current) ||
+              (current.metadata?.uid && current.metadata.uid !== pod.uid)))
+        ) {
+          throw sandboxGoneError(
+            `Connector box pod ${pod.podName} disappeared during request`,
+          );
+        }
+      }
+      throw error;
+    }
+    if (response.status === 401) {
+      await this.deletePod(pod.podName, pod.uid).catch(() => undefined);
+      throw sandboxGoneError(
+        `Connector box pod ${pod.podName} rejected auth token (401); deleted for recreation`,
+      );
+    }
+    return response;
+  }
+
   // ── ConnectorSandboxProvider methods ─────────────────────────────────────
 
   async exec(
@@ -496,7 +644,9 @@ export class K8sConnectorBoxProvider
     options?: SandboxExecOptions,
   ): Promise<SandboxExecResult> {
     const ctx = "boxId" in ctxOrBox ? boxContext(ctxOrBox) : ctxOrBox;
-    const pod = await this.ensurePod(ctx.sessionKey, options?.expectSandboxId);
+    const pod = await this.ensurePod(ctx.sessionKey, {
+      expectSandboxId: options?.expectSandboxId,
+    });
     const port = connectorBoxPort();
     const { command: effectiveCommand, env: mergedEnv } = commandToRun(
       command,
@@ -510,19 +660,23 @@ export class K8sConnectorBoxProvider
     const timeoutMs = options?.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
     const env = Object.keys(mergedEnv).length > 0 ? mergedEnv : undefined;
 
-    const response = await this.fetchImpl(`http://${pod.podIP}:${port}/exec`, {
-      method: "POST",
-      headers: this.headersFor(pod.podName, {
-        "content-type": "application/json",
-      }),
-      body: JSON.stringify({
-        command: effectiveCommand,
-        cwd,
-        env,
-        timeoutMs,
-      }),
-      signal: AbortSignal.timeout(timeoutMs + 15_000),
-    });
+    const response = await this.fetchPod(
+      pod,
+      `http://${pod.podIP}:${port}/exec`,
+      {
+        method: "POST",
+        headers: this.headersFor(pod.podName, {
+          "content-type": "application/json",
+        }),
+        body: JSON.stringify({
+          command: effectiveCommand,
+          cwd,
+          env,
+          timeoutMs,
+        }),
+        signal: AbortSignal.timeout(timeoutMs + 15_000),
+      },
+    );
     if (!response.ok) {
       const detail = await response.text().catch(() => "");
       throw new Error(
@@ -551,21 +705,27 @@ export class K8sConnectorBoxProvider
     options?: SandboxFileOptions,
   ): Promise<void> {
     if (files.length === 0) return;
-    const pod = await this.ensurePod(ctx.sessionKey, options?.expectSandboxId);
-    const port = connectorBoxPort();
-    const response = await this.fetchImpl(`http://${pod.podIP}:${port}/files`, {
-      method: "POST",
-      headers: this.headersFor(pod.podName, {
-        "content-type": "application/json",
-      }),
-      body: JSON.stringify({
-        files: files.map(f => ({
-          path: f.path,
-          dataBase64: Buffer.from(f.bytes).toString("base64"),
-        })),
-      }),
-      signal: AbortSignal.timeout(60_000),
+    const pod = await this.ensurePod(ctx.sessionKey, {
+      expectSandboxId: options?.expectSandboxId,
     });
+    const port = connectorBoxPort();
+    const response = await this.fetchPod(
+      pod,
+      `http://${pod.podIP}:${port}/files`,
+      {
+        method: "POST",
+        headers: this.headersFor(pod.podName, {
+          "content-type": "application/json",
+        }),
+        body: JSON.stringify({
+          files: files.map(f => ({
+            path: f.path,
+            dataBase64: Buffer.from(f.bytes).toString("base64"),
+          })),
+        }),
+        signal: AbortSignal.timeout(60_000),
+      },
+    );
     if (!response.ok) {
       const detail = await response.text().catch(() => "");
       throw new Error(
@@ -579,9 +739,12 @@ export class K8sConnectorBoxProvider
     remotePath: string,
     options?: SandboxFileOptions,
   ): Promise<Uint8Array> {
-    const pod = await this.ensurePod(ctx.sessionKey, options?.expectSandboxId);
+    const pod = await this.ensurePod(ctx.sessionKey, {
+      expectSandboxId: options?.expectSandboxId,
+    });
     const port = connectorBoxPort();
-    const response = await this.fetchImpl(
+    const response = await this.fetchPod(
+      pod,
       `http://${pod.podIP}:${port}/file?path=${encodeURIComponent(remotePath)}`,
       {
         method: "GET",
@@ -615,12 +778,15 @@ export class K8sConnectorBoxProvider
   // ── BoxProvider methods (used by BoxScheduler) ───────────────────────────
 
   async lease(box: BoxHandle, _options: { template?: string }): Promise<void> {
-    await this.ensurePod(boxContext(box).sessionKey);
+    await this.ensurePod(boxContext(box).sessionKey, {
+      allowCreateConnectorBox: true,
+    });
   }
 
   /**
-   * Non-creating liveness check: returns false if the pod does not exist,
-   * is not Ready, or does not answer `/health` within `timeoutMs`.
+   * Non-creating authenticated liveness check: returns false if the pod does
+   * not exist, is not Ready, or does not answer authenticated `/ping` within
+   * `timeoutMs` (catching auth secret rotations immediately).
    */
   async ping(box: BoxHandle, timeoutMs: number): Promise<boolean> {
     const podName = connectorPodName(boxContext(box).sessionKey);
@@ -629,8 +795,9 @@ export class K8sConnectorBoxProvider
       const podIP = pod ? podIPOf(pod) : undefined;
       if (!podIP) return false;
       const port = connectorBoxPort();
-      const response = await this.fetchImpl(`http://${podIP}:${port}/health`, {
+      const response = await this.fetchImpl(`http://${podIP}:${port}/ping`, {
         method: "GET",
+        headers: this.headersFor(podName),
         signal: AbortSignal.timeout(timeoutMs),
       });
       return response.ok;
@@ -664,7 +831,7 @@ export class K8sConnectorBoxProvider
   async countRunning(): Promise<number> {
     const list = await this.core().listNamespacedPod({
       namespace: connectorBoxNamespace(),
-      labelSelector: CONNECTOR_BOX_LABEL_SELECTOR,
+      labelSelector: CONNECTOR_BOX_LEASED_SELECTOR,
     });
     return (list.items ?? []).filter(p => !podIsTerminal(p)).length;
   }

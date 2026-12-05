@@ -8,7 +8,8 @@
  * strict Cilium NetworkPolicy (ingress from `ns/mako-prod` `app=mako-api` only).
  *
  * Endpoints:
- *   GET  /health              -> 200 { ok: true }
+ *   GET  /health              -> 200 { ok: true } (unauthenticated kubelet probe)
+ *   GET  /ping                -> 200 { ok: true } (authenticated liveness check)
  *   POST /exec                -> 200 { exitCode, stdout, stderr, timedOut, durationMs, truncated }
  *   POST /files               -> 200 { ok: true, count }
  *   GET  /file?path=<absPath> -> 200 application/octet-stream
@@ -37,7 +38,7 @@ const BASE_CHILD_ENV = Object.freeze({
 });
 
 function authorized(req) {
-  if (!AUTH_TOKEN) return true;
+  if (!AUTH_TOKEN) return false;
   const header = req.headers.authorization;
   if (!header || !header.startsWith("Bearer ")) return false;
   const supplied = Buffer.from(header.slice("Bearer ".length), "utf8");
@@ -107,6 +108,8 @@ function execCommand({ command, cwd, env, timeoutMs }) {
     let truncated = false;
     let timedOut = false;
     let killEscalation = null;
+    let drainTimer = null;
+    let settled = false;
 
     const append = (chunks, currentBytes, chunk) => {
       if (currentBytes >= MAX_OUTPUT_BYTES) {
@@ -152,8 +155,11 @@ function execCommand({ command, cwd, env, timeoutMs }) {
     timer.unref?.();
 
     const finish = exitCode => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       if (killEscalation) clearTimeout(killEscalation);
+      if (drainTimer) clearTimeout(drainTimer);
       resolve({
         exitCode,
         stdout: Buffer.concat(stdoutChunks).toString("utf8"),
@@ -164,17 +170,28 @@ function execCommand({ command, cwd, env, timeoutMs }) {
       });
     };
 
+    const resolveCode = (code, signal) =>
+      typeof code === "number" ? code : signal ? 128 : 1;
+
     child.on("error", error => {
       stderrChunks.push(Buffer.from(`${error.message}\n`, "utf8"));
       finish(1);
     });
 
+    // Resolve on exit after a short stdio drain so a detached child that
+    // inherits stdout/stderr cannot hang /exec indefinitely.
+    child.on("exit", (code, signal) => {
+      if (settled) return;
+      drainTimer = setTimeout(() => {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finish(resolveCode(code, signal));
+      }, 200);
+      drainTimer.unref?.();
+    });
+
     child.on("close", (code, signal) => {
-      if (typeof code === "number") {
-        finish(code);
-      } else {
-        finish(signal ? 128 : 1);
-      }
+      finish(resolveCode(code, signal));
     });
   });
 }
@@ -189,6 +206,11 @@ const server = http.createServer(async (req, res) => {
 
     if (!authorized(req)) {
       sendJson(res, 401, { error: "Unauthorized" });
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/ping") {
+      sendJson(res, 200, { ok: true });
       return;
     }
 

@@ -9,7 +9,9 @@ import {
 import { connectorBoxProviderId } from "./config";
 import {
   buildConnectorPodSpec,
+  CONNECTOR_BOX_KIND_LABEL,
   CONNECTOR_BOX_LABEL_SELECTOR,
+  CONNECTOR_BOX_LEASED_SELECTOR,
   CONNECTOR_BOX_POD_NAME_LABEL,
   connectorBoxAuthToken,
   connectorBoxImagePullSecrets,
@@ -33,6 +35,9 @@ const ENV_KEYS = [
   "CONNECTOR_BOX_CPU_LIMIT",
   "CONNECTOR_BOX_MEMORY_REQUEST",
   "CONNECTOR_BOX_MEMORY_LIMIT",
+  "CONNECTOR_BOX_EPHEMERAL_STORAGE_LIMIT",
+  "CONNECTOR_BOX_EGRESS_BANDWIDTH",
+  "CONNECTOR_BOX_INGRESS_BANDWIDTH",
   "CONNECTOR_BOX_READY_TIMEOUT_MS",
   "CONNECTOR_BOX_MAX_AGE_SECONDS",
 ] as const;
@@ -47,6 +52,7 @@ beforeEach(() => {
   }
   process.env.CONNECTOR_BOX_IMAGE =
     "europe-west1-docker.pkg.dev/mako-ai-prod/mako/connector-box:abc1234";
+  process.env.CONNECTOR_BOX_AUTH_SECRET = "default-test-secret";
 });
 
 afterEach(() => {
@@ -147,10 +153,13 @@ describe("buildConnectorPodSpec & env config", () => {
     expect(pod.metadata?.labels).toMatchObject({
       "app.kubernetes.io/name": CONNECTOR_BOX_POD_NAME_LABEL,
       "app.kubernetes.io/component": "connector-box",
+      [CONNECTOR_BOX_KIND_LABEL]: "leased",
     });
-    expect(pod.metadata?.annotations?.["mako.ai/session-key"]).toBe(
-      "connector-box:cbx_abc123",
-    );
+    expect(pod.metadata?.annotations).toMatchObject({
+      "mako.ai/session-key": "connector-box:cbx_abc123",
+      "kubernetes.io/egress-bandwidth": "50M",
+      "kubernetes.io/ingress-bandwidth": "100M",
+    });
 
     // gVisor + bare-metal nodeSelector + GAR pull secret
     expect(pod.spec?.runtimeClassName).toBe("gvisor");
@@ -189,6 +198,34 @@ describe("buildConnectorPodSpec & env config", () => {
       path: "/health",
       port: "runner",
     });
+    expect(container?.resources?.limits?.["ephemeral-storage"]).toBe("4Gi");
+  });
+
+  it("throws when CONNECTOR_BOX_AUTH_SECRET is unset (fail closed)", () => {
+    delete process.env.CONNECTOR_BOX_AUTH_SECRET;
+    expect(() => connectorBoxAuthToken("cbox-test")).toThrow(
+      /CONNECTOR_BOX_AUTH_SECRET must be set/,
+    );
+    expect(() => buildConnectorPodSpec("connector-box:cbx_noauth")).toThrow(
+      /CONNECTOR_BOX_AUTH_SECRET must be set/,
+    );
+  });
+
+  it("respects env overrides for ephemeral-storage and Cilium bandwidth annotations", () => {
+    process.env.CONNECTOR_BOX_EPHEMERAL_STORAGE_LIMIT = "8Gi";
+    process.env.CONNECTOR_BOX_EGRESS_BANDWIDTH = "25M";
+    process.env.CONNECTOR_BOX_INGRESS_BANDWIDTH = "50M";
+    const pod = buildConnectorPodSpec("connector-sync:v2:ws_1");
+    expect(pod.metadata?.labels?.[CONNECTOR_BOX_KIND_LABEL]).toBe("sync");
+    expect(pod.metadata?.annotations?.["kubernetes.io/egress-bandwidth"]).toBe(
+      "25M",
+    );
+    expect(pod.metadata?.annotations?.["kubernetes.io/ingress-bandwidth"]).toBe(
+      "50M",
+    );
+    expect(
+      pod.spec?.containers?.[0]?.resources?.limits?.["ephemeral-storage"],
+    ).toBe("8Gi");
   });
 
   it("injects deterministic HMAC MAKO_BOX_TOKEN when CONNECTOR_BOX_AUTH_SECRET is set", () => {
@@ -402,18 +439,24 @@ describe("K8sConnectorBoxProvider lifecycle, exec, files & reap", () => {
     );
   });
 
-  it("ping() returns false without creating a pod when absent, and true when Ready + /health 200", async () => {
+  it("ping() returns false without creating a pod when absent, and calls authenticated /ping when Ready", async () => {
     const box = { boxId: "cbx_ping" };
     const podName = connectorPodName(boxContext(box).sessionKey);
     const core = mockCoreApi();
     core.readNamespacedPod
       .mockRejectedValueOnce(notFoundError())
+      .mockResolvedValueOnce(readyPod(podName, { ip: "10.244.4.9" }))
       .mockResolvedValueOnce(readyPod(podName, { ip: "10.244.4.9" }));
 
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(
         new Response(JSON.stringify({ ok: true }), { status: 200 }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401,
+        }),
       );
 
     const provider = new K8sConnectorBoxProvider({
@@ -426,9 +469,165 @@ describe("K8sConnectorBoxProvider lifecycle, exec, files & reap", () => {
 
     expect(await provider.ping(box, 2_000)).toBe(true);
     expect(fetchMock).toHaveBeenCalledWith(
-      "http://10.244.4.9:8090/health",
-      expect.objectContaining({ method: "GET" }),
+      "http://10.244.4.9:8090/ping",
+      expect.objectContaining({
+        method: "GET",
+        headers: expect.objectContaining({
+          authorization: `Bearer ${connectorBoxAuthToken(podName)}`,
+        }),
+      }),
     );
+
+    // 401 after auth secret rotation reports unhealthy so scheduler replaces pod.
+    expect(await provider.ping(box, 2_000)).toBe(false);
+  });
+
+  it("refuses to recreate missing or terminal connector-box: pods outside lease/create", async () => {
+    const ctx = { sessionKey: "connector-box:cbx_killed" };
+    const core = mockCoreApi();
+    core.readNamespacedPod.mockRejectedValue(notFoundError());
+
+    const provider = new K8sConnectorBoxProvider({
+      loadCoreApi: () => core,
+      sleep: async () => undefined,
+    });
+
+    await expect(provider.exec(ctx, "echo hi")).rejects.toMatchObject({
+      name: "SandboxNotFoundError",
+    });
+    expect(core.createNamespacedPod).not.toHaveBeenCalled();
+  });
+
+  it("deletes pod and throws SandboxNotFoundError on 401 auth mismatch or ready timeout", async () => {
+    const ctx = { sessionKey: "connector-sync:v2:ws_rot" };
+    const podName = connectorPodName(ctx.sessionKey);
+    const core = mockCoreApi();
+    core.readNamespacedPod.mockResolvedValue(
+      readyPod(podName, { uid: "uid-stale-auth", ip: "10.244.5.10" }),
+    );
+    core.deleteNamespacedPod.mockResolvedValue({});
+
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: "Unauthorized" }), {
+        status: 401,
+      }),
+    );
+
+    const provider = new K8sConnectorBoxProvider({
+      loadCoreApi: () => core,
+      fetch: fetchMock as unknown as typeof fetch,
+      sleep: async () => undefined,
+    });
+
+    await expect(provider.exec(ctx, "echo hi")).rejects.toMatchObject({
+      name: "SandboxNotFoundError",
+    });
+    expect(core.deleteNamespacedPod).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: podName,
+        body: { preconditions: { uid: "uid-stale-auth" } },
+      }),
+    );
+
+    // Ready timeout deletes stuck Pending pod and throws SandboxNotFoundError.
+    let fakeNow = 1_000;
+    const coreTimeout = mockCoreApi();
+    coreTimeout.readNamespacedPod.mockResolvedValue(
+      readyPod(podName, { uid: "uid-stuck", phase: "Pending", ready: false }),
+    );
+    coreTimeout.deleteNamespacedPod.mockResolvedValue({});
+    process.env.CONNECTOR_BOX_READY_TIMEOUT_MS = "1000";
+
+    const timeoutProvider = new K8sConnectorBoxProvider({
+      loadCoreApi: () => coreTimeout,
+      now: () => fakeNow,
+      sleep: async ms => {
+        fakeNow += ms;
+      },
+    });
+
+    await expect(timeoutProvider.exec(ctx, "echo hi")).rejects.toMatchObject({
+      name: "SandboxNotFoundError",
+    });
+    expect(coreTimeout.deleteNamespacedPod).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: podName,
+        body: { preconditions: { uid: "uid-stuck" } },
+      }),
+    );
+  });
+
+  it("maps mid-flight fetch failure to SandboxNotFoundError when pod disappears", async () => {
+    const ctx = { sessionKey: "connector-sync:v2:ws_gone" };
+    const podName = connectorPodName(ctx.sessionKey);
+    const core = mockCoreApi();
+    core.readNamespacedPod
+      .mockResolvedValueOnce(
+        readyPod(podName, { uid: "uid-live", ip: "10.244.6.2" }),
+      )
+      .mockRejectedValueOnce(notFoundError());
+
+    const fetchMock = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError("fetch failed"));
+
+    const provider = new K8sConnectorBoxProvider({
+      loadCoreApi: () => core,
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    await expect(provider.exec(ctx, "echo hi")).rejects.toMatchObject({
+      name: "SandboxNotFoundError",
+    });
+  });
+
+  it("proactively rotates near-deadline workspace sync pods before activeDeadlineSeconds", async () => {
+    const nowMs = Date.parse("2026-12-05T12:00:00Z");
+    const ctx = { sessionKey: "connector-sync:v2:ws_old" };
+    const podName = connectorPodName(ctx.sessionKey);
+    const core = mockCoreApi();
+    core.readNamespacedPod
+      .mockResolvedValueOnce(
+        readyPod(podName, {
+          uid: "uid-expiring",
+          creationTimestamp: new Date("2026-12-05T06:20:00Z"), // 5h40m old (> 5h30m threshold)
+        }),
+      )
+      .mockRejectedValueOnce(notFoundError()) // termination poll
+      .mockResolvedValueOnce(
+        readyPod(podName, {
+          uid: "uid-fresh",
+          creationTimestamp: new Date("2026-12-05T12:00:00Z"),
+        }),
+      );
+    core.deleteNamespacedPod.mockResolvedValue({});
+    core.createNamespacedPod.mockResolvedValue({});
+
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          exitCode: 0,
+          stdout: "ok\n",
+          stderr: "",
+          timedOut: false,
+          durationMs: 5,
+          truncated: false,
+        }),
+        { status: 200 },
+      ),
+    );
+
+    const provider = new K8sConnectorBoxProvider({
+      loadCoreApi: () => core,
+      fetch: fetchMock as unknown as typeof fetch,
+      now: () => nowMs,
+      sleep: async () => undefined,
+    });
+
+    const result = await provider.exec(ctx, "echo ok");
+    expect(result.sandboxId).toBe("uid-fresh");
+    expect(core.deleteNamespacedPod).toHaveBeenCalledTimes(1);
+    expect(core.createNamespacedPod).toHaveBeenCalledTimes(1);
   });
 
   it("pause() and kill() delete the pod and ignore 404", async () => {
@@ -482,10 +681,14 @@ describe("K8sConnectorBoxProvider lifecycle, exec, files & reap", () => {
     expect(await provider.countRunning()).toBe(2);
     expect(core.listNamespacedPod).toHaveBeenCalledWith({
       namespace: "mako-connectors",
-      labelSelector: CONNECTOR_BOX_LABEL_SELECTOR,
+      labelSelector: CONNECTOR_BOX_LEASED_SELECTOR,
     });
 
     const reaped = await provider.reapOrphanedPods(6 * 60 * 60 * 1000);
+    expect(core.listNamespacedPod).toHaveBeenLastCalledWith({
+      namespace: "mako-connectors",
+      labelSelector: CONNECTOR_BOX_LABEL_SELECTOR,
+    });
     expect(reaped.deleted).toEqual(["cbox-old", "cbox-failed"]);
     expect(core.deleteNamespacedPod).toHaveBeenCalledTimes(2);
   });
