@@ -19,7 +19,7 @@
  */
 import fs from "node:fs/promises";
 import path from "node:path";
-import { getSandboxProvider } from "../../../apps/sandbox/provider";
+import { getConnectorSandboxProvider } from "../boxes/box-provider";
 import { loggers } from "../../../logging";
 import { parseConnectorFile, validateSpec } from "../connector-file";
 import { buildBundleInBox } from "../bundle/build-box";
@@ -665,7 +665,7 @@ async function describeBundle(input: {
 
 /** Tear down the release's boxes (the local provider's directories in CI). */
 export async function cleanupPublishBoxes(): Promise<void> {
-  const provider = getSandboxProvider();
+  const provider = getConnectorSandboxProvider();
   // Each build box is torn down by the build itself; the sync box is not.
   const ctx = syncBoxContext(REGISTRY_BOX_KEY);
   await provider.destroySession?.(ctx.sessionKey).catch(() => undefined);

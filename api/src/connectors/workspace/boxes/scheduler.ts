@@ -981,6 +981,14 @@ export class BoxScheduler {
       }
     }
 
+    if (this.provider.reapOrphaned) {
+      await this.provider.reapOrphaned().catch(error =>
+        logger.warn("Connector box orphan sweep failed", {
+          error: message(error),
+        }),
+      );
+    }
+
     for (const box of await this.store.listLive()) {
       summary.counts[box.state]++;
     }

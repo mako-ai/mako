@@ -25,10 +25,8 @@
  * the sync runtime provides at the version the hash was computed with.
  */
 import path from "node:path";
-import {
-  getSandboxProvider,
-  type SandboxExecContext,
-} from "../../../apps/sandbox/provider";
+import { type SandboxExecContext } from "../../../apps/sandbox/provider";
+import { getConnectorSandboxProvider } from "../boxes/box-provider";
 import { loggers } from "../../../logging";
 import { connectorRuntimeNodePath } from "../sync-box";
 import { ensureConnectorRuntime } from "../resolver";
@@ -81,7 +79,7 @@ export async function buildBundleInBox(input: {
   files: ReadonlyMap<string, Uint8Array>;
 }): Promise<BuildResult> {
   const { workspaceId, slug, hash, entry, files } = input;
-  const provider = getSandboxProvider();
+  const provider = getConnectorSandboxProvider();
   const buildId = `${hash.slice(0, 16)}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   const ctx = buildBoxContext(workspaceId, buildId);
 
@@ -215,7 +213,7 @@ wc -c < ${q(outFile)}`,
 }
 
 async function destroyBuildBox(ctx: SandboxExecContext): Promise<void> {
-  const provider = getSandboxProvider();
+  const provider = getConnectorSandboxProvider();
   try {
     if (provider.destroySession) {
       await provider.destroySession(ctx.sessionKey);
