@@ -3,6 +3,7 @@
  * `makoData` / `makoEyes` plugins and the box's reports to Mako.
  */
 
+import { appsSandboxProviderEnv } from "../config";
 import { previewHostSuffix } from "../sandbox/e2b-domain";
 
 /**
@@ -24,7 +25,11 @@ export function launcherSource(
   slug: string,
   boxEnv: string,
   appEnv: Record<string, string>,
-  allowedHost: string = previewHostSuffix(),
+  allowedHost: string | true = appsSandboxProviderEnv()
+    ?.trim()
+    .toLowerCase() === "k8s"
+    ? true
+    : previewHostSuffix(),
 ): string {
   return `
 import { createServer } from "${appDir}/node_modules/vite/dist/node/index.js";
@@ -467,7 +472,8 @@ const server = await createServer({
     strictPort: true,
     // The browser reaches us on the sandbox's public origin; without this
     // Vite answers 403 "Blocked request. This host is not allowed."
-    allowedHosts: [${JSON.stringify(allowedHost)}],
+    // Under K8s, Cilium NetworkPolicy restricts ingress strictly to mako-api.
+    allowedHosts: ${allowedHost === true ? "true" : `[${JSON.stringify(allowedHost)}]`},
     // inotify does not fire in the E2B microVM (verified: fs.watch gets no
     // event even for a same-process append), so without polling the module
     // graph never invalidates: edits commit and land on disk but the served
