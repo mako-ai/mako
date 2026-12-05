@@ -43,6 +43,7 @@ import { workspaceRepoRoutes } from "./workspace-repo";
 import { appsGitRoutes } from "./apps-git";
 import { appsBoxRoutes } from "./apps-box";
 import { appsPreviewRoutes } from "./apps-preview";
+import { appsSandboxPreviewRoutes } from "./apps-sandbox-preview";
 import { favouriteRoutes } from "./favourites";
 import {
   workflowHookRoutes,
@@ -127,6 +128,7 @@ export function registerApiRoutes(app: OpenAPIHono<AuthEnv>): void {
   // Public: a workflow's webhook URL, which carries its own secret.
   app.route("/api/workflows/hooks", workflowHookRoutes);
   app.route("/api/apps-preview", appsPreviewRoutes);
+  app.route("/api/apps-sandbox-preview", appsSandboxPreviewRoutes);
   // Intentionally public: the workspace repo over git's own HTTP protocol,
   // authorized by a scoped `mgt_` token. This is what makes a sandbox a
   // normal machine with a normal remote.

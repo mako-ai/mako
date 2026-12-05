@@ -63,6 +63,7 @@ import { assertDevLoginSafeAtBoot } from "./auth/dev-login";
 import { initAppBindingParquetWriteOptions } from "./utils/parquet-compression";
 import { initParquetRowLimits } from "./utils/parquet-row-limit";
 import { attachAppsTerminalWs } from "./apps/terminal-ws";
+import { attachAppsSandboxPreviewWs } from "./routes/apps-sandbox-preview";
 import { e2bStartupInfo } from "./apps/sandbox/e2b-domain";
 import {
   isGkeWorkerConfigured,
@@ -492,6 +493,7 @@ async function main(): Promise<void> {
   // between a browser and a PTY in the sandbox. Nothing of the tenant's runs
   // here; the API only moves them.
   attachAppsTerminalWs(server);
+  attachAppsSandboxPreviewWs(server);
 
   if (!process.env.AI_GATEWAY_API_KEY) {
     logger.error(

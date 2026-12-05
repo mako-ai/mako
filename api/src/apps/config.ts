@@ -91,7 +91,7 @@ export class RepoRequiredError extends Error {
   }
 }
 
-export type AppsSandboxProviderId = "local" | "e2b";
+export type AppsSandboxProviderId = "local" | "e2b" | "k8s";
 
 /** Default and ceiling for sandbox command execution time. */
 export const APPS_EXEC_DEFAULT_TIMEOUT_MS = 120_000;

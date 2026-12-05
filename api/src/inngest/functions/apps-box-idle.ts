@@ -15,6 +15,8 @@
  */
 import { inngest } from "../client";
 import { loggers } from "../../logging";
+import { getSandboxProvider } from "../../apps/sandbox/provider";
+import { k8sAppsSandboxProvider } from "../../apps/sandbox/k8s-provider";
 import {
   boxIdleConfig,
   boxIdleSweepAvailable,
@@ -80,6 +82,27 @@ export const appsBoxPausedReaperFunction = inngest.createFunction(
     // off -> dryrun (plan and log, touch nothing) -> read the logs -> on.
     if (!config.enabled || config.reaperMode === "off") {
       return { skipped: "APPS_BOX_REAPER is off" };
+    }
+    if (getSandboxProvider().id === "k8s") {
+      return step.run("k8s-gc-idle-pvcs", async () => {
+        const dryRun = config.reaperMode === "dryrun";
+        const gc = await k8sAppsSandboxProvider.gcIdlePvcs({ dryRun });
+        log.info("K8s apps sandbox PVC GC complete", {
+          mode: config.reaperMode,
+          scanned: gc.scanned,
+          deleted: gc.deleted.length,
+          kept: gc.kept.length,
+          errors: gc.errors.length,
+        });
+        return {
+          provider: "k8s",
+          mode: config.reaperMode,
+          scanned: gc.scanned,
+          deleted: gc.deleted.length,
+          kept: gc.kept.length,
+          errors: gc.errors.length,
+        };
+      });
     }
     if (!boxIdleSweepAvailable()) return { skipped: "no e2b provider" };
     if (config.reaperMode === "dryrun") {

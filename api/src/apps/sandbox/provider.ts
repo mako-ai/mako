@@ -21,6 +21,7 @@
  */
 import { appsSandboxProviderEnv, type AppsSandboxProviderId } from "../config";
 import { e2bSandboxProvider } from "./e2b-provider";
+import { k8sAppsSandboxProvider } from "./k8s-provider";
 import { localSandboxProvider } from "./local-provider";
 
 /**
@@ -339,8 +340,12 @@ export interface SandboxProvider {
  * API process (see local-provider.ts).
  */
 export function getSandboxProvider(): SandboxProvider {
-  if (appsSandboxProviderEnv() === "local") {
+  const configured = appsSandboxProviderEnv()?.trim().toLowerCase();
+  if (configured === "local") {
     return localSandboxProvider;
+  }
+  if (configured === "k8s") {
+    return k8sAppsSandboxProvider;
   }
   return e2bSandboxProvider;
 }

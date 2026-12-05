@@ -3,6 +3,7 @@
  * `makoData` / `makoEyes` plugins and the box's reports to Mako.
  */
 
+import { appsSandboxProviderEnv } from "../config";
 import { previewHostSuffix } from "../sandbox/e2b-domain";
 
 /**
@@ -24,8 +25,21 @@ export function launcherSource(
   slug: string,
   boxEnv: string,
   appEnv: Record<string, string>,
-  allowedHost: string = previewHostSuffix(),
+  allowedHost: string | true = appsSandboxProviderEnv()
+    ?.trim()
+    .toLowerCase() === "k8s"
+    ? true
+    : previewHostSuffix(),
+  basePath: string = "/",
 ): string {
+  const normalizedBase =
+    basePath && basePath !== "/"
+      ? `/${basePath.replace(/^\/+|\/+$/g, "")}/`
+      : "/";
+  const baseTrim =
+    normalizedBase === "/" ? "" : normalizedBase.replace(/\/+$/, "");
+  const eyesScriptPath = `${normalizedBase}__mako_eyes.js`;
+  const eyesConsolePath = `${normalizedBase}__mako/console`;
   return `
 import { createServer } from "${appDir}/node_modules/vite/dist/node/index.js";
 import { appendFileSync, createReadStream, existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -222,11 +236,23 @@ async function liveBuild(name, persist, onPhase) {
   return { buf, rowCount: ready.rowCount || 0, materializedAt: ready.materializedAt || null };
 }
 
+const BASE_PATH = ${JSON.stringify(normalizedBase)};
+const BASE_TRIM = ${JSON.stringify(baseTrim)};
 const makoData = {
   name: "mako-data",
   configureServer(server) {
     server.middlewares.use((req, res, next) => {
-      const url = (req.url || "").split("?")[0];
+      const rawUrl = (req.url || "").split("?")[0];
+      if (BASE_TRIM && (rawUrl === "/" || rawUrl === "/package.json")) {
+        res.statusCode = 302;
+        res.setHeader("location", rawUrl === "/" ? BASE_PATH : BASE_PATH + "package.json");
+        res.end();
+        return;
+      }
+      const url =
+        BASE_TRIM && rawUrl.startsWith(BASE_TRIM + "/")
+          ? rawUrl.slice(BASE_TRIM.length)
+          : rawUrl;
       if (url === "/__data/index.json") {
         // The staged-binding list, for the SDK's useDuckDB. Missing file
         // (no bindings staged yet) is an empty list, not an error.
@@ -401,7 +427,7 @@ const EYES_CLIENT = \`(() => {
     if (!q.length) return Promise.resolve();
     const batch = q.splice(0);
     const shed = dropped; dropped = 0;
-    return fetch("/__mako/console", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ entries: batch, dropped: shed }), keepalive: true }).catch(() => {});
+    return fetch(${JSON.stringify(eyesConsolePath)}, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ entries: batch, dropped: shed }), keepalive: true }).catch(() => {});
   };
   // Deterministic flush for the headless browser: hidden pages throttle
   // timers, so the 500ms batch timer can fire only as the runner closes the
@@ -425,14 +451,16 @@ const EYES_CLIENT = \`(() => {
 const makoEyes = {
   name: "mako-eyes",
   transformIndexHtml() {
-    return [{ tag: "script", attrs: { src: "/__mako_eyes.js" }, injectTo: "head" }];
+    return [{ tag: "script", attrs: { src: ${JSON.stringify(eyesScriptPath)} }, injectTo: "head" }];
   },
   configureServer(server) {
-    server.middlewares.use("/__mako_eyes.js", (req, res) => {
+    const serveEyes = (_req, res) => {
       res.setHeader("content-type", "text/javascript");
       res.end(EYES_CLIENT);
-    });
-    server.middlewares.use("/__mako/console", (req, res) => {
+    };
+    server.middlewares.use("/__mako_eyes.js", serveEyes);
+    if (BASE_TRIM) server.middlewares.use(${JSON.stringify(eyesScriptPath)}, serveEyes);
+    const handleConsole = (req, res) => {
       if (req.method !== "POST") { res.statusCode = 405; return res.end(); }
       let body = "";
       req.on("data", c => { body += c; if (body.length > 100000) req.destroy(); });
@@ -454,12 +482,14 @@ const makoEyes = {
         res.statusCode = 204;
         res.end();
       });
-    });
+    };
+    server.middlewares.use("/__mako/console", handleConsole);
+    if (BASE_TRIM) server.middlewares.use(${JSON.stringify(eyesConsolePath)}, handleConsole);
   },
 };
 
 const server = await createServer({
-  root: ${JSON.stringify(appDir)},
+  root: ${JSON.stringify(appDir)},${normalizedBase !== "/" ? `\n  base: ${JSON.stringify(normalizedBase)},` : ""}
   plugins: [makoData, makoEyes],
   server: {
     host: "0.0.0.0",
@@ -467,7 +497,8 @@ const server = await createServer({
     strictPort: true,
     // The browser reaches us on the sandbox's public origin; without this
     // Vite answers 403 "Blocked request. This host is not allowed."
-    allowedHosts: [${JSON.stringify(allowedHost)}],
+    // Under K8s, Cilium NetworkPolicy restricts ingress strictly to mako-api.
+    allowedHosts: ${allowedHost === true ? "true" : `[${JSON.stringify(allowedHost)}]`},
     // inotify does not fire in the E2B microVM (verified: fs.watch gets no
     // event even for a same-process append), so without polling the module
     // graph never invalidates: edits commit and land on disk but the served
