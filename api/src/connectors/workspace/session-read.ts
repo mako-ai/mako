@@ -26,11 +26,11 @@
 import { randomBytes, randomInt } from "node:crypto";
 import path from "node:path";
 import {
-  getSandboxProvider,
   isSandboxGone,
   type SandboxExecContext,
   type SandboxExecResult,
 } from "../../apps/sandbox/provider";
+import { getConnectorSandboxProvider } from "./boxes/box-provider";
 import { loggers } from "../../logging";
 import { incomingPath, lowMemoryMb, runLayout } from "./run-isolation";
 import { sessionLimits } from "./session-config";
@@ -189,7 +189,7 @@ export function endedOutcome(input: {
 
 /** Sessions need real Unix users: the box provider must have them. */
 export function sessionReadsSupported(): boolean {
-  return getSandboxProvider().supportsRunUsers === true;
+  return getConnectorSandboxProvider().supportsRunUsers === true;
 }
 
 function lastMarker(stdout: string): string | undefined {
@@ -222,7 +222,7 @@ export function boxSessionTransport(input: {
   now?: () => number;
 }): ReadSessionTransport {
   const { ctx } = input;
-  const provider = () => getSandboxProvider();
+  const provider = () => getConnectorSandboxProvider();
   const limits = input.limits ?? sessionLimits();
   const batchTimeoutMs = input.batchTimeoutMs ?? BATCH_TIMEOUT_MS;
   const waitSliceMs = input.waitSliceMs ?? WAIT_SLICE_MS;

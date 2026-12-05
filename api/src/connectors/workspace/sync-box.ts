@@ -43,13 +43,13 @@ import {
 } from "./run-isolation";
 import path from "node:path";
 import {
-  getSandboxProvider,
   isSandboxGone,
   type SandboxExecContext,
   type SandboxExecOptions,
   type SandboxExecResult,
   type SandboxFileOptions,
 } from "../../apps/sandbox/provider";
+import { getConnectorSandboxProvider } from "./boxes/box-provider";
 import { BoxLowMemoryError } from "../../apps/sandbox/box-memory";
 import { loggers } from "../../logging";
 
@@ -194,7 +194,7 @@ const legacyRetired = new Map<string, Promise<void>>();
  * standing root shell for whatever a pre-fix connector left running in it.
  */
 export async function retireLegacySyncBox(workspaceId: string): Promise<void> {
-  const provider = getSandboxProvider();
+  const provider = getConnectorSandboxProvider();
   if (!provider.supportsRunUsers || !provider.destroySession) return;
   let pending = legacyRetired.get(workspaceId);
   if (!pending) {
@@ -242,7 +242,7 @@ function runtimeRoot(ctx: SandboxExecContext, runtimeId: string): string {
     return path.posix.join(ISOLATED_RUNTIME, "versions", runtimeId);
   }
   return path.posix.join(
-    getSandboxProvider().scratch(ctx),
+    getConnectorSandboxProvider().scratch(ctx),
     "connector-runtime",
     "versions",
     runtimeId,
@@ -260,7 +260,7 @@ function runtimeRoot(ctx: SandboxExecContext, runtimeId: string): string {
  * the original behaviour.
  */
 function runsIsolated(): boolean {
-  return getSandboxProvider().supportsRunUsers === true;
+  return getConnectorSandboxProvider().supportsRunUsers === true;
 }
 
 /** File options for the API's own writes into the sync box. */
@@ -320,7 +320,7 @@ async function installVerifiedTree(input: {
   parents: string[];
 }): Promise<void> {
   const { ctx, dir, id, what } = input;
-  const provider = getSandboxProvider();
+  const provider = getConnectorSandboxProvider();
   const check = await provider.exec(
     ctx,
     `${verifyTreeShell()}
@@ -586,7 +586,7 @@ export async function hasConnectorRuntime(
   ctx: SandboxExecContext,
   runtimeId: string,
 ): Promise<boolean> {
-  const provider = getSandboxProvider();
+  const provider = getConnectorSandboxProvider();
   const root = runtimeRoot(ctx, runtimeId);
   // The box is tenant-controlled, so do not read even this marker into the API
   // process. `exec` bounds output and only returns the comparison result.
@@ -619,7 +619,7 @@ export async function installConnectorRuntime(
   runtimeId: string,
   files: Map<string, Uint8Array>,
 ): Promise<void> {
-  const provider = getSandboxProvider();
+  const provider = getConnectorSandboxProvider();
   const root = runtimeRoot(ctx, runtimeId);
   const stage = `${root}.staging-${randomBytes(6).toString("hex")}`;
   const base = path.posix.join(stage, SDK_PACKAGE_DIR);
@@ -670,18 +670,26 @@ ${verifyRuntimeShell()}
 runtime_node="$stage/node/bin/node"
 platform="$(uname -s)"
 if test "$platform" = Linux; then
-  case "$(uname -m)" in
-    x86_64) node_arch=x64; expected=${CONNECTOR_NODE_SHA256.x64} ;;
-    aarch64|arm64) node_arch=arm64; expected=${CONNECTOR_NODE_SHA256.arm64} ;;
-    *) echo "Unsupported connector runtime architecture: $(uname -m)" >&2; exit 1 ;;
-  esac
-  archive="node-v${CONNECTOR_NODE_VERSION}-linux-$node_arch.tar.xz"
-  download="$stage/$archive"
-  mkdir -p "$stage/node"
-  curl -fsSL --retry 3 "https://nodejs.org/dist/v${CONNECTOR_NODE_VERSION}/$archive" -o "$download"
-  printf '%s  %s\n' "$expected" "$download" | sha256sum -c -
-  tar -xJf "$download" -C "$stage/node" --strip-components=1
-  rm -f "$download"
+  system_node="$(command -v node || true)"
+  if test -n "$system_node" && test "$("$system_node" -v 2>/dev/null || true)" = "v${CONNECTOR_NODE_VERSION}"; then
+    mkdir -p "$(dirname "$runtime_node")"
+    ln -sf "$system_node" "$runtime_node"
+    system_npm="$(dirname "$system_node")/npm"
+    if test -x "$system_npm"; then ln -sf "$system_npm" "$(dirname "$runtime_node")/npm"; fi
+  else
+    case "$(uname -m)" in
+      x86_64) node_arch=x64; expected=${CONNECTOR_NODE_SHA256.x64} ;;
+      aarch64|arm64) node_arch=arm64; expected=${CONNECTOR_NODE_SHA256.arm64} ;;
+      *) echo "Unsupported connector runtime architecture: $(uname -m)" >&2; exit 1 ;;
+    esac
+    archive="node-v${CONNECTOR_NODE_VERSION}-linux-$node_arch.tar.xz"
+    download="$stage/$archive"
+    mkdir -p "$stage/node"
+    curl -fsSL --retry 3 "https://nodejs.org/dist/v${CONNECTOR_NODE_VERSION}/$archive" -o "$download"
+    printf '%s  %s\n' "$expected" "$download" | sha256sum -c -
+    tar -xJf "$download" -C "$stage/node" --strip-components=1
+    rm -f "$download"
+  fi
 else
   system_node="$(command -v node || true)"
   if test -z "$system_node"; then echo "Node is not installed" >&2; exit 1; fi
@@ -741,10 +749,14 @@ export async function prepareBox(
   ctx: SandboxExecContext,
 ): Promise<string | undefined> {
   if (prepared.has(ctx.sessionKey)) return prepared.get(ctx.sessionKey);
-  const result = await getSandboxProvider().exec(ctx, prepareBoxScript(), {
-    timeoutMs: 30_000,
-    asRoot: true,
-  });
+  const result = await getConnectorSandboxProvider().exec(
+    ctx,
+    prepareBoxScript(),
+    {
+      timeoutMs: 30_000,
+      asRoot: true,
+    },
+  );
   const missing = result.stdout
     .split("\n")
     .map(line => line.trim())
@@ -824,7 +836,7 @@ export async function retireSyncBox(
     reason,
   });
   prepared.delete(key);
-  await getSandboxProvider().destroySession?.(key);
+  await getConnectorSandboxProvider().destroySession?.(key);
 }
 
 /** The pinned Node binary of a runtime root, for boxes that build bundles. */
@@ -1009,7 +1021,7 @@ export async function writeAll(
   options?: SandboxFileOptions,
 ): Promise<void> {
   if (files.length === 0) return;
-  const provider = getSandboxProvider();
+  const provider = getConnectorSandboxProvider();
   if (provider.writeFiles) {
     await (options
       ? provider.writeFiles(ctx, files, options)
@@ -1032,7 +1044,7 @@ async function runIsolated(
   inputs: RunFiles,
   argv: (inputDir: string) => string,
 ): Promise<RunResult> {
-  const provider = getSandboxProvider();
+  const provider = getConnectorSandboxProvider();
   const { ctx } = input;
   let pinned: string | undefined;
   try {
@@ -1203,7 +1215,7 @@ async function abandonRun(
 ): Promise<void> {
   let detail: string;
   try {
-    const result = await getSandboxProvider().exec(
+    const result = await getConnectorSandboxProvider().exec(
       input.ctx,
       abandonScript(layout),
       { ...owner, timeoutMs: 60_000 },
@@ -1235,7 +1247,7 @@ async function runShared(
   inputs: RunFiles,
   argv: (inputDir: string) => string,
 ): Promise<RunResult> {
-  const provider = getSandboxProvider();
+  const provider = getConnectorSandboxProvider();
   const { ctx } = input;
   const runId = randomBytes(8).toString("hex");
   const runDir = path.posix.join(

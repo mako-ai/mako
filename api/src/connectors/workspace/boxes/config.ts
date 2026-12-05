@@ -10,6 +10,19 @@ export function connectorBoxLeasesEnabled(): boolean {
   return process.env.CONNECTOR_BOX_LEASES === "true";
 }
 
+export type ConnectorBoxProviderId = "e2b" | "k8s";
+
+/**
+ * Which backend runs connector boxes:
+ * - `"k8s"` when `CONNECTOR_BOX_PROVIDER=k8s` (in-cluster gVisor pods in `ns/mako-connectors`)
+ * - `"e2b"` (default) delegates to the apps `SandboxProvider` (E2B in prod, local in dev/test).
+ */
+export function connectorBoxProviderId(): ConnectorBoxProviderId {
+  return process.env.CONNECTOR_BOX_PROVIDER?.trim().toLowerCase() === "k8s"
+    ? "k8s"
+    : "e2b";
+}
+
 export interface BoxLeaseConfig {
   /** Idle running box is paused after this long without a lease. */
   idlePauseMs: number;
