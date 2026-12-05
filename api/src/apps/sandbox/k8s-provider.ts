@@ -73,7 +73,9 @@ const PREVIEW_TOKEN_PREFIX = "k8sp.";
 
 export const K8S_SANDBOX_ROOT = "/workspace";
 export const K8S_SANDBOX_SCRATCH = "/tmp/mako-scratch";
+export const K8S_SANDBOX_HOME = "/home/mako";
 export const K8S_SANDBOX_CACHE = "/home/mako/.cache";
+const LAST_USED_ANNOTATION = "mako.ai/last-used-at";
 
 let cachedLongPollAgent: Agent | null = null;
 
@@ -113,23 +115,27 @@ export function appsSandboxRuntimeClass(): string | undefined {
   return DEFAULT_RUNTIME_CLASS;
 }
 
-export function appsSandboxNodeSelector(): Record<string, string> {
-  const raw = process.env.APPS_SANDBOX_NODE_SELECTOR?.trim();
-  if (!raw) return { ...DEFAULT_NODE_SELECTOR };
-  const entries = raw
-    .split(",")
-    .map(pair => pair.trim())
-    .filter(Boolean)
-    .map(pair => {
-      const eq = pair.indexOf("=");
-      if (eq <= 0 || eq === pair.length - 1) {
-        throw new Error(
-          `Invalid APPS_SANDBOX_NODE_SELECTOR entry "${pair}" (expected key=value)`,
-        );
-      }
-      return [pair.slice(0, eq).trim(), pair.slice(eq + 1).trim()] as const;
-    });
-  return Object.fromEntries(entries);
+export function appsSandboxNodeSelector(): Record<string, string> | undefined {
+  const raw = process.env.APPS_SANDBOX_NODE_SELECTOR;
+  if (raw !== undefined) {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.toLowerCase() === "none") return undefined;
+    const entries = trimmed
+      .split(",")
+      .map(pair => pair.trim())
+      .filter(Boolean)
+      .map(pair => {
+        const eq = pair.indexOf("=");
+        if (eq <= 0 || eq === pair.length - 1) {
+          throw new Error(
+            `Invalid APPS_SANDBOX_NODE_SELECTOR entry "${pair}" (expected key=value)`,
+          );
+        }
+        return [pair.slice(0, eq).trim(), pair.slice(eq + 1).trim()] as const;
+      });
+    return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+  }
+  return { ...DEFAULT_NODE_SELECTOR };
 }
 
 export function appsSandboxImagePullSecrets():
@@ -362,6 +368,7 @@ export function buildSandboxPodSpec(
   }
   const port = appsSandboxPort();
   const runtimeClassName = appsSandboxRuntimeClass();
+  const nodeSelector = appsSandboxNodeSelector();
   const pullSecrets = appsSandboxImagePullSecrets();
   const authToken = appsSandboxAuthToken(podName);
 
@@ -388,7 +395,7 @@ export function buildSandboxPodSpec(
       restartPolicy: "Never",
       activeDeadlineSeconds: appsSandboxMaxAgeSeconds(),
       ...(runtimeClassName ? { runtimeClassName } : {}),
-      nodeSelector: appsSandboxNodeSelector(),
+      ...(nodeSelector ? { nodeSelector } : {}),
       ...(pullSecrets ? { imagePullSecrets: pullSecrets } : {}),
       automountServiceAccountToken: false,
       securityContext: {
@@ -433,7 +440,7 @@ export function buildSandboxPodSpec(
           volumeMounts: [
             { name: "workspace", mountPath: K8S_SANDBOX_ROOT },
             { name: "tmp", mountPath: "/tmp" },
-            { name: "cache", mountPath: K8S_SANDBOX_CACHE },
+            { name: "home", mountPath: K8S_SANDBOX_HOME },
           ],
           readinessProbe: {
             httpGet: { path: "/health", port: "runner" },
@@ -453,7 +460,7 @@ export function buildSandboxPodSpec(
           persistentVolumeClaim: { claimName: pvcName },
         },
         { name: "tmp", emptyDir: { sizeLimit: "1Gi" } },
-        { name: "cache", emptyDir: { sizeLimit: "1Gi" } },
+        { name: "home", emptyDir: { sizeLimit: "1Gi" } },
       ],
     },
   };
@@ -518,6 +525,21 @@ interface ReadyPod {
   podName: string;
   podIP: string;
   uid: string;
+  createdAtMs: number;
+}
+
+function previewTokenTtlMs(): number {
+  return Math.max(
+    PREVIEW_TOKEN_TTL_MS,
+    (appsSandboxMaxAgeSeconds() + 3600) * 1000,
+  );
+}
+
+function podCreatedAtMs(pod: V1Pod, fallbackNow: number): number {
+  const ts = pod.metadata?.creationTimestamp;
+  if (!ts) return fallbackNow;
+  const parsed = new Date(ts).getTime();
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallbackNow;
 }
 
 export interface K8sAppsSandboxDeps {
@@ -618,22 +640,78 @@ export class K8sAppsSandboxProvider implements SandboxProvider {
     }
   }
 
+  private async waitForPvcDeleted(
+    pvcName: string,
+    timeoutMs = 30_000,
+  ): Promise<void> {
+    const deadline = this.now() + timeoutMs;
+    while (this.now() < deadline) {
+      const current = await this.readPvc(pvcName);
+      if (!current) return;
+      if (!current.metadata?.deletionTimestamp) return;
+      await this.sleep(POD_POLL_INTERVAL_MS);
+    }
+    throw new Error(
+      `Timed out after ${timeoutMs}ms waiting for terminating PVC ${pvcName} to finish deleting`,
+    );
+  }
+
+  private async touchPvcLastUsed(pvcName: string): Promise<void> {
+    const core = this.core();
+    if (typeof core.patchNamespacedPersistentVolumeClaim !== "function") return;
+    try {
+      await core.patchNamespacedPersistentVolumeClaim({
+        name: pvcName,
+        namespace: appsSandboxNamespace(),
+        body: {
+          metadata: {
+            annotations: {
+              [LAST_USED_ANNOTATION]: new Date(this.now()).toISOString(),
+            },
+          },
+        },
+      });
+    } catch {
+      // Best effort: older RBAC or race with deletion must not break sandbox ops.
+    }
+  }
+
   private async ensurePvc(sessionKey: string): Promise<string> {
     const pvcName = sandboxPvcName(sessionKey);
     const existing = await this.readPvc(pvcName);
     if (existing && !existing.metadata?.deletionTimestamp) {
       return pvcName;
     }
-    const body = buildSandboxPvcSpec(sessionKey, pvcName);
-    try {
-      await this.core().createNamespacedPersistentVolumeClaim({
-        namespace: appsSandboxNamespace(),
-        body,
-      });
-    } catch (error) {
-      if (!isAlreadyExists(error)) throw error;
+    if (existing?.metadata?.deletionTimestamp) {
+      await this.waitForPvcDeleted(pvcName);
     }
-    return pvcName;
+    const body = buildSandboxPvcSpec(sessionKey, pvcName);
+    if (body.metadata) {
+      body.metadata.annotations = {
+        ...body.metadata.annotations,
+        [LAST_USED_ANNOTATION]: new Date(this.now()).toISOString(),
+      };
+    }
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await this.core().createNamespacedPersistentVolumeClaim({
+          namespace: appsSandboxNamespace(),
+          body,
+        });
+        return pvcName;
+      } catch (error) {
+        if (!isAlreadyExists(error)) throw error;
+        const current = await this.readPvc(pvcName);
+        if (current && !current.metadata?.deletionTimestamp) {
+          return pvcName;
+        }
+        if (current?.metadata?.deletionTimestamp) {
+          await this.waitForPvcDeleted(pvcName);
+          continue;
+        }
+      }
+    }
+    throw new Error(`Failed to create sandbox PVC ${pvcName} after retries`);
   }
 
   private async deletePodOnly(podName: string, uid?: string): Promise<boolean> {
@@ -683,6 +761,7 @@ export class K8sAppsSandboxProvider implements SandboxProvider {
           podName,
           podIP,
           uid: pod.metadata?.uid || podName,
+          createdAtMs: podCreatedAtMs(pod, this.now()),
         };
       }
       if (podIsTerminal(pod)) {
@@ -716,7 +795,12 @@ export class K8sAppsSandboxProvider implements SandboxProvider {
             `Apps sandbox pod ${podName} was replaced (expected ${expectSandboxId}, found ${uid})`,
           );
         }
-        return { podName, podIP: existingIP, uid };
+        return {
+          podName,
+          podIP: existingIP,
+          uid,
+          createdAtMs: podCreatedAtMs(existing, this.now()),
+        };
       }
       if (!podIsTerminal(existing)) {
         const ready = await this.waitForPodReady(
@@ -750,6 +834,7 @@ export class K8sAppsSandboxProvider implements SandboxProvider {
 
     // Ensure durable ZFS PVC exists (creating if absent, reusing if resumed).
     const pvcName = await this.ensurePvc(sessionKey);
+    void this.touchPvcLastUsed(pvcName);
     const body = buildSandboxPodSpec(sessionKey, podName, pvcName);
     try {
       await this.core().createNamespacedPod({ namespace, body });
@@ -852,6 +937,30 @@ export class K8sAppsSandboxProvider implements SandboxProvider {
     }
   }
 
+  private async throwIfMissingCwd(
+    response: Response,
+    fallbackCwd: string,
+  ): Promise<void> {
+    if (response.status !== 422) return;
+    const text = await response.text().catch(() => "");
+    try {
+      const parsed = JSON.parse(text) as { code?: string; cwd?: string };
+      if (parsed.code === "MISSING_CWD") {
+        throw new Error(`cwd '${parsed.cwd || fallbackCwd}' does not exist`);
+      }
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        /cwd '.*' does not exist/i.test(error.message)
+      ) {
+        throw error;
+      }
+    }
+    throw new Error(
+      `Apps sandbox request rejected (422): ${text.slice(0, 500)}`,
+    );
+  }
+
   async exec(
     ctx: SandboxExecContext,
     command: string,
@@ -887,6 +996,7 @@ export class K8sAppsSandboxProvider implements SandboxProvider {
       },
     );
     if (!response.ok) {
+      await this.throwIfMissingCwd(response, cwd);
       const detail = await response.text().catch(() => "");
       throw new Error(
         `Apps sandbox exec failed (${response.status}): ${detail.slice(0, 500)}`,
@@ -932,6 +1042,7 @@ export class K8sAppsSandboxProvider implements SandboxProvider {
       },
     );
     if (!response.ok) {
+      await this.throwIfMissingCwd(response, cwd);
       const detail = await response.text().catch(() => "");
       throw new Error(
         `Apps sandbox execDetached failed (${response.status}): ${detail.slice(0, 500)}`,
@@ -1050,7 +1161,12 @@ export class K8sAppsSandboxProvider implements SandboxProvider {
     const pod = await this.ensurePod(ctx.sessionKey);
     const proxyBase = appsSandboxPreviewBaseUrl();
     if (proxyBase) {
-      const token = mintSandboxPreviewToken(ctx.sessionKey, port, this.now());
+      const token = mintSandboxPreviewToken(
+        ctx.sessionKey,
+        port,
+        pod.createdAtMs,
+        previewTokenTtlMs(),
+      );
       return `${proxyBase}/api/apps-sandbox-preview/${token}/`;
     }
     return `http://${pod.podIP}:${port}`;
@@ -1060,11 +1176,17 @@ export class K8sAppsSandboxProvider implements SandboxProvider {
     ctx: SandboxExecContext,
     port: number,
   ): Promise<string | null> {
-    const podIP = await this.resolvePodIp(ctx.sessionKey);
-    if (!podIP) return null;
+    const pod = await this.readPod(sandboxPodName(ctx.sessionKey));
+    const podIP = pod ? podIPOf(pod) : undefined;
+    if (!pod || !podIP) return null;
     const proxyBase = appsSandboxPreviewBaseUrl();
     if (proxyBase) {
-      const token = mintSandboxPreviewToken(ctx.sessionKey, port, this.now());
+      const token = mintSandboxPreviewToken(
+        ctx.sessionKey,
+        port,
+        podCreatedAtMs(pod, this.now()),
+        previewTokenTtlMs(),
+      );
       return `${proxyBase}/api/apps-sandbox-preview/${token}/`;
     }
     return `http://${podIP}:${port}`;
@@ -1088,6 +1210,7 @@ export class K8sAppsSandboxProvider implements SandboxProvider {
       signal: AbortSignal.timeout(15_000),
     });
     if (!createRes.ok) {
+      await this.throwIfMissingCwd(createRes, cwd);
       const detail = await createRes.text().catch(() => "");
       throw new Error(
         `Apps sandbox openTerminal failed (${createRes.status}): ${detail.slice(0, 500)}`,
@@ -1132,18 +1255,24 @@ export class K8sAppsSandboxProvider implements SandboxProvider {
       }
     })();
 
-    const postInput = async (data: Uint8Array) => {
-      const res = await this.fetchImpl(`${base}/pty/${id}/input`, {
-        method: "POST",
-        headers: this.headersFor(pod.podName, {
-          "content-type": "application/octet-stream",
-        }),
-        body: Buffer.from(data),
-        signal: AbortSignal.timeout(10_000),
+    let inputChain: Promise<void> = Promise.resolve();
+    const postInput = (data: Uint8Array): Promise<void> => {
+      const copy = Buffer.from(data);
+      const next = inputChain.then(async () => {
+        const res = await this.fetchImpl(`${base}/pty/${id}/input`, {
+          method: "POST",
+          headers: this.headersFor(pod.podName, {
+            "content-type": "application/octet-stream",
+          }),
+          body: copy,
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (!res.ok) {
+          throw new Error(`Apps sandbox PTY input failed (${res.status})`);
+        }
       });
-      if (!res.ok) {
-        throw new Error(`Apps sandbox PTY input failed (${res.status})`);
-      }
+      inputChain = next.catch(() => undefined);
+      return next;
     };
 
     return {
@@ -1180,12 +1309,14 @@ export class K8sAppsSandboxProvider implements SandboxProvider {
    */
   async pause(sessionKey: string): Promise<boolean> {
     const podName = sandboxPodName(sessionKey);
+    const pvcName = sandboxPvcName(sessionKey);
     const deleted = await this.deletePodOnly(podName);
     if (deleted) {
+      await this.touchPvcLastUsed(pvcName);
       logger.info("K8s Apps sandbox paused (pod deleted, ZFS PVC kept)", {
         sessionKey,
         podName,
-        pvcName: sandboxPvcName(sessionKey),
+        pvcName,
       });
     }
     return deleted;
@@ -1294,10 +1425,15 @@ export class K8sAppsSandboxProvider implements SandboxProvider {
         continue;
       }
 
-      const createdAt = pvc.metadata?.creationTimestamp
-        ? new Date(pvc.metadata.creationTimestamp).getTime()
-        : 0;
-      if (!createdAt || now - createdAt < ttlMs) {
+      const lastUsedRaw =
+        pvc.metadata?.annotations?.[LAST_USED_ANNOTATION] ??
+        pvc.metadata?.creationTimestamp;
+      const lastUsedAt = lastUsedRaw ? new Date(lastUsedRaw).getTime() : 0;
+      if (
+        !lastUsedAt ||
+        !Number.isFinite(lastUsedAt) ||
+        now - lastUsedAt < ttlMs
+      ) {
         result.kept.push(name);
         continue;
       }
@@ -1305,6 +1441,19 @@ export class K8sAppsSandboxProvider implements SandboxProvider {
       if (options?.dryRun) {
         result.deleted.push(name);
         continue;
+      }
+
+      // Re-check live pod attachments right before deleting so a concurrent
+      // resume cannot lose its PVC.
+      const sessionKey = pvc.metadata?.annotations?.["mako.ai/session-key"];
+      if (sessionKey) {
+        const livePod = await this.readPod(sandboxPodName(sessionKey)).catch(
+          () => null,
+        );
+        if (livePod && !podIsTerminal(livePod)) {
+          result.kept.push(name);
+          continue;
+        }
       }
 
       try {

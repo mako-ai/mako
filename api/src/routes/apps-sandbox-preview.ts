@@ -16,7 +16,7 @@ import type { IncomingMessage } from "node:http";
 import net from "node:net";
 import type { Duplex } from "node:stream";
 import type { Context } from "hono";
-import { sandboxAppDocument } from "../apps/app-document-sandbox";
+import { APP_DOCUMENT_SANDBOX } from "../apps/app-document-sandbox";
 import { appIdFromHost, requestHost } from "../apps/app-origin";
 import {
   k8sAppsSandboxProvider,
@@ -40,15 +40,19 @@ const HOP_BY_HOP_HEADERS = new Set([
   "cookie",
 ]);
 
-function stripPrefix(reqPath: string, token: string): string {
-  for (const prefix of [`${SANDBOX_PREVIEW_PREFIX}${token}`, `/${token}`]) {
-    if (reqPath.startsWith(prefix)) {
-      const rest = reqPath.slice(prefix.length);
-      return rest.startsWith("/") ? rest : `/${rest}`;
-    }
-  }
-  return "/";
-}
+const STRIP_REQUEST_HEADERS = new Set([
+  ...HOP_BY_HOP_HEADERS,
+  "accept-encoding",
+]);
+
+const STRIP_RESPONSE_HEADERS = new Set([
+  ...HOP_BY_HOP_HEADERS,
+  "set-cookie",
+  "set-cookie2",
+  "www-authenticate",
+  "content-encoding",
+  "content-length",
+]);
 
 export function createAppsSandboxPreviewRouter(deps?: {
   resolvePodIp?: (sessionKey: string) => Promise<string | null>;
@@ -72,18 +76,19 @@ export function createAppsSandboxPreviewRouter(deps?: {
     }
 
     const reqUrl = new URL(c.req.url);
-    const upstreamPath = stripPrefix(reqUrl.pathname, token);
-    const targetUrl = `http://${podIP}:${verified.port}${upstreamPath}${reqUrl.search}`;
+    const targetUrl = `http://${podIP}:${verified.port}${reqUrl.pathname}${reqUrl.search}`;
 
     const outHeaders = new Headers();
     c.req.raw.headers.forEach((value, key) => {
-      if (!HOP_BY_HOP_HEADERS.has(key.toLowerCase())) {
+      if (!STRIP_REQUEST_HEADERS.has(key.toLowerCase())) {
         outHeaders.set(key, value);
       }
     });
     outHeaders.set("host", `127.0.0.1:${verified.port}`);
 
     const hasBody = c.req.method !== "GET" && c.req.method !== "HEAD";
+    const connectAbort = new AbortController();
+    const connectTimer = setTimeout(() => connectAbort.abort(), 30_000);
     let upstream: Response;
     try {
       upstream = await fetchImpl(targetUrl, {
@@ -91,21 +96,26 @@ export function createAppsSandboxPreviewRouter(deps?: {
         headers: outHeaders,
         ...(hasBody ? { body: await c.req.arrayBuffer() } : {}),
         redirect: "manual",
-        signal: AbortSignal.timeout(30_000),
+        signal: connectAbort.signal,
       });
     } catch {
       return fail(c, 502, "Failed to reach sandbox dev server");
+    } finally {
+      clearTimeout(connectTimer);
     }
 
     const resHeaders = new Headers();
     upstream.headers.forEach((value, key) => {
-      if (!HOP_BY_HOP_HEADERS.has(key.toLowerCase())) {
+      if (!STRIP_RESPONSE_HEADERS.has(key.toLowerCase())) {
         resHeaders.append(key, value);
       }
     });
     resHeaders.set("Access-Control-Allow-Origin", "*");
+    resHeaders.set("X-Content-Type-Options", "nosniff");
     const onAppHost = appIdFromHost(requestHost(name => c.req.header(name)));
-    if (!onAppHost) sandboxAppDocument(resHeaders);
+    if (!onAppHost) {
+      resHeaders.set("Content-Security-Policy", APP_DOCUMENT_SANDBOX);
+    }
 
     return new Response(upstream.body, {
       status: upstream.status,
@@ -153,8 +163,9 @@ export function attachAppsSandboxPreviewWs(
       return;
     }
 
-    const upstreamPath =
-      (slash === -1 ? "/" : rest.slice(slash) || "/") + parsed.search;
+    // Forward the full pathname + search so Vite (configured with `base` set to
+    // `/api/apps-sandbox-preview/<token>/`) accepts the HMR WebSocket directly.
+    const upstreamPath = parsed.pathname + parsed.search;
 
     void (async () => {
       const podIP = await resolvePodIp(verified.sk).catch(() => null);

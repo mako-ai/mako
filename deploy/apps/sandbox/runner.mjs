@@ -23,8 +23,10 @@
  */
 import { spawn } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdirSync } from "node:fs";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 
 const PORT = Number(process.env.APPS_SANDBOX_PORT || 8090);
@@ -34,6 +36,19 @@ const MAX_OUTPUT_BYTES = 1024 * 1024; // 1 MiB per stream (matches APPS_EXEC_MAX
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_TIMEOUT_MS = 600_000;
 const WORKSPACE_ROOT = "/workspace";
+const SCRATCH_DIR = "/tmp/mako-scratch";
+const CACHE_DIR = "/home/mako/.cache";
+const MAX_PTY_BACKLOG_BYTES = 64 * 1024;
+
+// Ensure ephemeral writable directories exist on every fresh/resumed pod
+// (the /tmp and /home/mako emptyDirs hide image-time subdirectories).
+for (const dir of [SCRATCH_DIR, CACHE_DIR]) {
+  try {
+    mkdirSync(dir, { recursive: true });
+  } catch {
+    // Ignore when running outside the container image.
+  }
+}
 
 /** Allowlisted base environment for child commands — never leaks runner/K8s env. */
 const BASE_CHILD_ENV = Object.freeze({
@@ -100,6 +115,31 @@ function buildChildEnv(extra) {
     }
   }
   return childEnv;
+}
+
+async function assertCwdExists(cwd) {
+  const effectiveCwd = cwd || WORKSPACE_ROOT;
+  try {
+    const info = await stat(effectiveCwd);
+    if (!info.isDirectory()) {
+      throw Object.assign(new Error(`cwd '${effectiveCwd}' does not exist`), {
+        status: 422,
+        code: "MISSING_CWD",
+        cwd: effectiveCwd,
+      });
+    }
+  } catch (error) {
+    if (error && typeof error.status === "number") throw error;
+    if (error && (error.code === "ENOENT" || error.code === "ENOTDIR")) {
+      throw Object.assign(new Error(`cwd '${effectiveCwd}' does not exist`), {
+        status: 422,
+        code: "MISSING_CWD",
+        cwd: effectiveCwd,
+      });
+    }
+    throw error;
+  }
+  return effectiveCwd;
 }
 
 function execCommand({ command, cwd, env, timeoutMs }) {
@@ -191,8 +231,12 @@ function execCommand({ command, cwd, env, timeoutMs }) {
       });
     };
 
-    const resolveCode = (code, signal) =>
-      typeof code === "number" ? code : signal ? 128 : 1;
+    const resolveCode = (code, signal) => {
+      if (timedOut) return 124;
+      if (typeof code === "number") return code;
+      if (signal) return 128 + (os.constants.signals[signal] || 0);
+      return 1;
+    };
 
     child.on("error", error => {
       stderrChunks.push(Buffer.from(`${error.message}\n`, "utf8"));
@@ -224,6 +268,9 @@ function execDetached({ command, cwd, env }) {
     detached: true,
     stdio: "ignore",
   });
+  child.on("error", () => {
+    // Prevent unhandled spawn error from crashing the runner process.
+  });
   child.unref();
   return { ok: true, pid: child.pid ?? 0 };
 }
@@ -251,10 +298,33 @@ function createPtySession({ cwd, cols, rows, env }) {
     pid: child.pid ?? 0,
     child,
     listeners: new Set(),
+    backlog: [],
+    backlogBytes: 0,
     closed: false,
   };
 
+  const closeSession = () => {
+    if (session.closed) return;
+    session.closed = true;
+    for (const res of session.listeners) {
+      try {
+        res.end();
+      } catch {}
+    }
+    session.listeners.clear();
+    ptySessions.delete(id);
+  };
+
   const broadcast = chunk => {
+    if (session.listeners.size === 0) {
+      if (session.backlogBytes < MAX_PTY_BACKLOG_BYTES) {
+        const remaining = MAX_PTY_BACKLOG_BYTES - session.backlogBytes;
+        const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+        session.backlog.push(slice);
+        session.backlogBytes += slice.length;
+      }
+      return;
+    }
     for (const res of session.listeners) {
       try {
         res.write(chunk);
@@ -264,18 +334,13 @@ function createPtySession({ cwd, cols, rows, env }) {
     }
   };
 
+  child.stdin.on("error", () => {
+    // Ignore EPIPE when the shell exits before a pending write completes.
+  });
+  child.on("error", closeSession);
   child.stdout.on("data", broadcast);
   child.stderr.on("data", broadcast);
-  child.on("exit", () => {
-    session.closed = true;
-    for (const res of session.listeners) {
-      try {
-        res.end();
-      } catch {}
-    }
-    session.listeners.clear();
-    ptySessions.delete(id);
-  });
+  child.on("exit", closeSession);
 
   ptySessions.set(id, session);
   return { id, pid: session.pid };
@@ -326,7 +391,8 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 400, { error: "Missing command" });
         return;
       }
-      const result = await execCommand(body);
+      const cwd = await assertCwdExists(body.cwd);
+      const result = await execCommand({ ...body, cwd });
       sendJson(res, 200, result);
       return;
     }
@@ -337,7 +403,8 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 400, { error: "Missing command" });
         return;
       }
-      const result = execDetached(body);
+      const cwd = await assertCwdExists(body.cwd);
+      const result = execDetached({ ...body, cwd });
       sendJson(res, 200, result);
       return;
     }
@@ -391,7 +458,8 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && url.pathname === "/pty") {
       const body = await readJsonBody(req);
-      const created = createPtySession(body);
+      const cwd = await assertCwdExists(body.cwd);
+      const created = createPtySession({ ...body, cwd });
       sendJson(res, 200, created);
       return;
     }
@@ -411,6 +479,15 @@ const server = http.createServer(async (req, res) => {
           "content-type": "application/octet-stream",
           "cache-control": "no-store",
         });
+        if (session.backlog.length > 0) {
+          for (const chunk of session.backlog) {
+            try {
+              res.write(chunk);
+            } catch {}
+          }
+          session.backlog.length = 0;
+          session.backlogBytes = 0;
+        }
         session.listeners.add(res);
         req.on("close", () => session.listeners.delete(res));
         return;
@@ -445,7 +522,11 @@ const server = http.createServer(async (req, res) => {
     const status =
       error && typeof error.status === "number" ? error.status : 500;
     const message = error instanceof Error ? error.message : String(error);
-    sendJson(res, status, { error: message });
+    sendJson(res, status, {
+      error: message,
+      ...(error && typeof error.code === "string" ? { code: error.code } : {}),
+      ...(error && typeof error.cwd === "string" ? { cwd: error.cwd } : {}),
+    });
   }
 });
 

@@ -8,7 +8,6 @@ import { createAppsSandboxPreviewRouter } from "../../routes/apps-sandbox-previe
 import { launcherSource } from "../dev-server/launcher";
 import {
   APPS_SANDBOX_POD_NAME_LABEL,
-  K8S_SANDBOX_CACHE,
   K8S_SANDBOX_ROOT,
   K8sAppsSandboxProvider,
   appsSandboxAuthToken,
@@ -240,7 +239,7 @@ describe("K8sAppsSandboxProvider", () => {
     expect(container?.volumeMounts).toEqual([
       { name: "workspace", mountPath: K8S_SANDBOX_ROOT },
       { name: "tmp", mountPath: "/tmp" },
-      { name: "cache", mountPath: K8S_SANDBOX_CACHE },
+      { name: "home", mountPath: "/home/mako" },
     ]);
     expect(pod.spec?.volumes).toEqual([
       {
@@ -248,8 +247,15 @@ describe("K8sAppsSandboxProvider", () => {
         persistentVolumeClaim: { claimName: sandboxPvcName(key) },
       },
       { name: "tmp", emptyDir: { sizeLimit: "1Gi" } },
-      { name: "cache", emptyDir: { sizeLimit: "1Gi" } },
+      { name: "home", emptyDir: { sizeLimit: "1Gi" } },
     ]);
+
+    // APPS_SANDBOX_RUNTIME_CLASS=none and APPS_SANDBOX_NODE_SELECTOR=none omit them (dev clusters).
+    process.env.APPS_SANDBOX_RUNTIME_CLASS = "none";
+    process.env.APPS_SANDBOX_NODE_SELECTOR = "none";
+    const devPod = buildSandboxPodSpec(key);
+    expect(devPod.spec?.runtimeClassName).toBeUndefined();
+    expect(devPod.spec?.nodeSelector).toBeUndefined();
   });
 
   it("fails closed when APPS_SANDBOX_AUTH_SECRET is missing", () => {
@@ -450,37 +456,50 @@ describe("K8sAppsSandboxProvider", () => {
       v: 1,
       sk: ctx.sessionKey,
       port: 5173,
-      exp: nowMs + 4 * 60 * 60 * 1000,
+      exp: nowMs + 7 * 60 * 60 * 1000,
     });
     // Tampered token fails verification.
     expect(verifySandboxPreviewToken(`${token}x`, nowMs + 1000)).toBeNull();
 
-    // Proxy router forwards HTTP to resolved pod IP with rewritten Host.
+    // Proxy router forwards HTTP with full path (matching Vite base), strips
+    // Set-Cookie / Content-Encoding, and enforces nosniff + CSP sandbox.
+    const liveTok = mintSandboxPreviewToken(ctx.sessionKey, 5173);
     const upstreamFetch = vi.fn(async (url: string, init?: RequestInit) => {
-      expect(url).toBe("http://10.244.0.10:5173/assets/index.js?v=1");
+      expect(url).toBe(
+        `http://10.244.0.10:5173/${liveTok}/assets/index.js?v=1`,
+      );
       expect((init?.headers as Headers).get("host")).toBe("127.0.0.1:5173");
+      expect((init?.headers as Headers).get("accept-encoding")).toBeNull();
       return new Response("console.log('hi')", {
         status: 200,
-        headers: { "content-type": "application/javascript" },
+        headers: {
+          "content-type": "application/javascript",
+          "set-cookie": "mako_session=evil; Path=/",
+          "content-encoding": "gzip",
+        },
       });
     });
     const router = createAppsSandboxPreviewRouter({
       resolvePodIp: async sk => (sk === ctx.sessionKey ? "10.244.0.10" : null),
       fetch: upstreamFetch as unknown as typeof fetch,
     });
-    const res = await router.request(
-      `/${mintSandboxPreviewToken(ctx.sessionKey, 5173)}/assets/index.js?v=1`,
-    );
+    const res = await router.request(`/${liveTok}/assets/index.js?v=1`, {
+      headers: { "accept-encoding": "gzip, br" },
+    });
     expect(res.status).toBe(200);
     expect(await res.text()).toBe("console.log('hi')");
     expect(res.headers.get("access-control-allow-origin")).toBe("*");
+    expect(res.headers.get("set-cookie")).toBeNull();
+    expect(res.headers.get("content-encoding")).toBeNull();
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(res.headers.get("content-security-policy")).toContain("sandbox");
 
     // Invalid token -> 404
     const bad = await router.request("/k8sp.invalid.sig/");
     expect(bad.status).toBe(404);
   });
 
-  it("configures Vite launcher allowedHosts: true under APPS_SANDBOX_PROVIDER=k8s", () => {
+  it("configures Vite launcher allowedHosts: true and base path under APPS_SANDBOX_PROVIDER=k8s", () => {
     process.env.APPS_SANDBOX_PROVIDER = "k8s";
     const src = launcherSource(
       "/workspace/apps/demo",
@@ -489,7 +508,11 @@ describe("K8sAppsSandboxProvider", () => {
       "demo",
       "/tmp/mako-box-env",
       {},
+      undefined,
+      "/api/apps-sandbox-preview/k8sp.tok/",
     );
     expect(src).toContain("allowedHosts: true");
+    expect(src).toContain('base: "/api/apps-sandbox-preview/k8sp.tok/"');
+    expect(src).toContain("/api/apps-sandbox-preview/k8sp.tok/__mako_eyes.js");
   });
 });
