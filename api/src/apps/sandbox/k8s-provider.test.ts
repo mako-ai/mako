@@ -604,5 +604,20 @@ describe("K8sAppsSandboxProvider", () => {
     expect(
       after.filter(b => b.state === "paused").map(b => b.sessionKey),
     ).toEqual([idleKey]);
+
+    // If a running pod temporarily flips NotReady (e.g. CPU saturation),
+    // execIfReady throws without deleting the pod so the sweep keeps it alive.
+    const activePod = cluster.pods.get(sandboxPodName(activeKey));
+    if (activePod?.status) {
+      activePod.status.conditions = [{ type: "Ready", status: "False" }];
+    }
+    const deletesBefore = cluster.deletePodCalls;
+    await expect(
+      provider.execIfReady(activeKey, "true", {
+        expectSandboxId: activePod?.metadata?.uid,
+      }),
+    ).rejects.toThrow(/not Ready/);
+    expect(cluster.deletePodCalls).toBe(deletesBefore);
+    expect(cluster.pods.has(sandboxPodName(activeKey))).toBe(true);
   });
 });

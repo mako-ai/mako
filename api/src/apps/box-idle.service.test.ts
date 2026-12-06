@@ -1168,15 +1168,17 @@ describe("k8s provider idle sweep", () => {
         appBox({ sandboxId: "uid-idle", sessionKey: KEY }),
         appBox({ sandboxId: "uid-active", sessionKey: activeKey }),
       ]);
-    const execSpy = vi.spyOn(k8sAppsSandboxProvider, "exec").mockResolvedValue({
-      exitCode: 0,
-      stdout: "",
-      stderr: "",
-      timedOut: false,
-      durationMs: 10,
-      truncated: false,
-      sandboxId: "uid-idle",
-    });
+    const execSpy = vi
+      .spyOn(k8sAppsSandboxProvider, "execIfReady")
+      .mockResolvedValue({
+        exitCode: 0,
+        stdout: "",
+        stderr: "",
+        timedOut: false,
+        durationMs: 10,
+        truncated: false,
+        sandboxId: "uid-idle",
+      });
     const pauseSpy = vi
       .spyOn(k8sAppsSandboxProvider, "pause")
       .mockResolvedValue(true);
@@ -1208,13 +1210,12 @@ describe("k8s provider idle sweep", () => {
       expect(pauseAppBox).not.toHaveBeenCalled();
 
       expect(listSpy).toHaveBeenCalledTimes(1);
-      expect(execSpy).toHaveBeenCalledWith(
-        { sessionKey: KEY },
-        RUNNING_WORK_PROBE,
-        { timeoutMs: 15_000, expectSandboxId: "uid-idle" },
-      );
+      expect(execSpy).toHaveBeenCalledWith(KEY, RUNNING_WORK_PROBE, {
+        timeoutMs: 15_000,
+        expectSandboxId: "uid-idle",
+      });
       expect(pauseSpy).toHaveBeenCalledTimes(1);
-      expect(pauseSpy).toHaveBeenCalledWith(KEY);
+      expect(pauseSpy).toHaveBeenCalledWith(KEY, "uid-idle");
       expect(result.pausedNow).toEqual([
         { sessionKey: KEY, sandboxId: "uid-idle", idleMinutes: 15 },
       ]);

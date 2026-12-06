@@ -1345,13 +1345,67 @@ export class K8sAppsSandboxProvider implements SandboxProvider {
   }
 
   /**
+   * Run a command against an already-Ready pod WITHOUT waiting, creating, or
+   * deleting it. Used by the idle sweep's running-work probe so a temporarily
+   * NotReady pod (e.g. CPU-saturated build) is never deleted on timeout.
+   *
+   * Returns `null` when the pod is already gone, terminal, or replaced.
+   * Throws when the pod exists and is non-terminal but NotReady (so the sweep
+   * treats the probe as failed and keeps the pod running).
+   */
+  async execIfReady(
+    sessionKey: string,
+    command: string,
+    options?: { timeoutMs?: number; expectSandboxId?: string },
+  ): Promise<SandboxExecResult | null> {
+    const podName = sandboxPodName(sessionKey);
+    const pod = await this.readPod(podName);
+    if (!pod || podIsTerminal(pod)) return null;
+    const uid = pod.metadata?.uid || podName;
+    if (options?.expectSandboxId && uid !== options.expectSandboxId) {
+      return null;
+    }
+    const podIP = podIPOf(pod);
+    if (!podIP) {
+      throw new Error(`Apps sandbox pod ${podName} is not Ready`);
+    }
+    const port = appsSandboxPort();
+    const timeoutMs = options?.timeoutMs ?? 15_000;
+    const response = await this.fetchImpl(`http://${podIP}:${port}/exec`, {
+      method: "POST",
+      headers: this.headersFor(podName, {
+        "content-type": "application/json",
+      }),
+      body: JSON.stringify({
+        command,
+        cwd: K8S_SANDBOX_ROOT,
+        timeoutMs,
+      }),
+      signal: AbortSignal.timeout(timeoutMs + 5_000),
+    });
+    if (!response.ok) {
+      const detail = await response.text().catch(() => "");
+      throw new Error(
+        `Apps sandbox probe exec failed (${response.status}): ${detail.slice(0, 500)}`,
+      );
+    }
+    const payload = (await response.json()) as Omit<
+      SandboxExecResult,
+      "sandboxId"
+    >;
+    return { ...payload, sandboxId: uid };
+  }
+
+  /**
    * Pause a sandbox: deletes ONLY the Pod (freeing 100% of CPU & RAM),
    * keeping the OpenEBS ZFS PVC intact so `/workspace` survives resume.
+   * When `expectedUid` is supplied, Kubernetes only deletes the pod if its UID
+   * still matches (preventing a race with a concurrent resume).
    */
-  async pause(sessionKey: string): Promise<boolean> {
+  async pause(sessionKey: string, expectedUid?: string): Promise<boolean> {
     const podName = sandboxPodName(sessionKey);
     const pvcName = sandboxPvcName(sessionKey);
-    const deleted = await this.deletePodOnly(podName);
+    const deleted = await this.deletePodOnly(podName, expectedUid);
     if (deleted) {
       await this.touchPvcLastUsed(pvcName);
       logger.info("K8s Apps sandbox paused (pod deleted, ZFS PVC kept)", {

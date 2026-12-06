@@ -51,8 +51,8 @@ import {
   type AppBoxInfo,
 } from "./sandbox/e2b-fleet";
 import { noteSessionPaused } from "./sandbox/e2b-provider";
-import { k8sAppsSandboxProvider } from "./sandbox/k8s-provider";
-import { getSandboxProvider, isSandboxGone } from "./sandbox/provider";
+import { k8sAppsSandboxProvider, sandboxPodName } from "./sandbox/k8s-provider";
+import { getSandboxProvider } from "./sandbox/provider";
 import { forgetTerminalCaches } from "./terminal/sessions";
 import { forgetBoxCaches, resolveActorIdentity } from "./worktree/box-session";
 import { isPersonActorId } from "./worktree/worktrees";
@@ -696,17 +696,13 @@ async function runningWork(box: AppBoxInfo): Promise<RunningWork | null> {
 }
 
 async function k8sRunningWork(box: AppBoxInfo): Promise<RunningWork | null> {
-  try {
-    const result = await k8sAppsSandboxProvider.exec(
-      { sessionKey: box.sessionKey },
-      RUNNING_WORK_PROBE,
-      { timeoutMs: 15_000, expectSandboxId: box.sandboxId },
-    );
-    return parseRunningWork(result.stdout);
-  } catch (error) {
-    if (isSandboxGone(error)) return null;
-    throw error;
-  }
+  const result = await k8sAppsSandboxProvider.execIfReady(
+    box.sessionKey,
+    RUNNING_WORK_PROBE,
+    { timeoutMs: 15_000, expectSandboxId: box.sandboxId },
+  );
+  if (!result) return null;
+  return parseRunningWork(result.stdout);
 }
 
 async function announceAsleep(sessionKey: string): Promise<void> {
@@ -826,10 +822,16 @@ export function realSweepDeps(): SweepDeps {
       trackingSince: ensureTrackingSince,
       runningWork: k8sRunningWork,
       announceAsleep,
-      pause: (_sandboxId, sessionKey) =>
-        sessionKey
-          ? k8sAppsSandboxProvider.pause(sessionKey)
-          : Promise.resolve(false),
+      pause: (sandboxId, sessionKey) => {
+        if (!sessionKey) return Promise.resolve(false);
+        const expectedUid =
+          sandboxId &&
+          sandboxId !== sessionKey &&
+          sandboxId !== sandboxPodName(sessionKey)
+            ? sandboxId
+            : undefined;
+        return k8sAppsSandboxProvider.pause(sessionKey, expectedUid);
+      },
       pauseHistory,
       recordPause,
       holdPausing,
