@@ -203,9 +203,21 @@ async function ensureDevServerLaunch(
         error: error instanceof Error ? error.message : String(error),
       });
     }
+    let previewBasePath = "/";
+    if (provider.id === "k8s") {
+      try {
+        const previewUrl = await provider.publicUrlForPort(ctx, port);
+        const parsed = new URL(previewUrl);
+        if (parsed.pathname && parsed.pathname !== "/") {
+          previewBasePath = parsed.pathname;
+        }
+      } catch {
+        // Fall back to root base path if preview URL resolution fails.
+      }
+    }
     const write = await provider.exec(
       ctx,
-      `cat > ${launcher} <<'MAKO_LAUNCHER_EOF'\n${launcherSource(appDir, port, dataDir(handle), appSlug(handle), boxEnvPath(ctx), appEnv)}\nMAKO_LAUNCHER_EOF\nprintf %s ${sh(appDir)} > /tmp/mako-dev-${appSlug(handle)}.dir\necho written`,
+      `cat > ${launcher} <<'MAKO_LAUNCHER_EOF'\n${launcherSource(appDir, port, dataDir(handle), appSlug(handle), boxEnvPath(ctx), appEnv, undefined, previewBasePath)}\nMAKO_LAUNCHER_EOF\nprintf %s ${sh(appDir)} > /tmp/mako-dev-${appSlug(handle)}.dir\necho written`,
       { timeoutMs: 30_000 },
     );
     if (write.exitCode !== 0) {

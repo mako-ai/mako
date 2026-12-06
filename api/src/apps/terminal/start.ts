@@ -190,7 +190,7 @@ export async function startSession(
         // root and say so.
         const cwdProbe = await provider.exec(
           ctx,
-          `test -d ${JSON.stringify(`/home/user/app/${handle.appRoot}`)} && echo yes || echo no`,
+          `test -d ${JSON.stringify(`${provider.root(ctx)}/${handle.appRoot}`)} && echo yes || echo no`,
           { timeoutMs: 15_000 },
         );
         const appDirExists = cwdProbe.stdout.includes("yes");
