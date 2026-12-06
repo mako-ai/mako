@@ -36,6 +36,7 @@ import {
 import { Agent, fetch as undiciFetch } from "undici";
 import { loggers } from "../../logging";
 import { commandToRun } from "./hidden-command";
+import type { AppBoxInfo } from "./e2b-fleet";
 import type {
   SandboxBoxLifecycle,
   SandboxExecContext,
@@ -540,6 +541,46 @@ function podCreatedAtMs(pod: V1Pod, fallbackNow: number): number {
   if (!ts) return fallbackNow;
   const parsed = new Date(ts).getTime();
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallbackNow;
+}
+
+function parseCpuCores(raw: string | undefined, fallback: number): number {
+  if (!raw) return fallback;
+  const trimmed = raw.trim();
+  if (trimmed.endsWith("m")) {
+    const n = Number(trimmed.slice(0, -1));
+    return Number.isFinite(n) && n > 0 ? n / 1000 : fallback;
+  }
+  const n = Number(trimmed);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+function parseMemoryMB(raw: string | undefined, fallback: number): number {
+  if (!raw) return fallback;
+  const trimmed = raw.trim();
+  const match = /^([0-9]+(?:\.[0-9]+)?)(Ki|Mi|Gi|Ti|K|M|G|T)?$/.exec(trimmed);
+  if (!match) return fallback;
+  const n = Number(match[1]);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  switch (match[2]) {
+    case "Ti":
+      return Math.round(n * 1024 * 1024);
+    case "Gi":
+      return Math.round(n * 1024);
+    case "Mi":
+      return Math.round(n);
+    case "Ki":
+      return Math.round(n / 1024);
+    case "T":
+      return Math.round(n * 1_000_000);
+    case "G":
+      return Math.round(n * 1_000);
+    case "M":
+      return Math.round(n);
+    case "K":
+      return Math.round(n / 1_000);
+    default:
+      return Math.round(n / (1024 * 1024));
+  }
 }
 
 export interface K8sAppsSandboxDeps {
@@ -1304,13 +1345,67 @@ export class K8sAppsSandboxProvider implements SandboxProvider {
   }
 
   /**
+   * Run a command against an already-Ready pod WITHOUT waiting, creating, or
+   * deleting it. Used by the idle sweep's running-work probe so a temporarily
+   * NotReady pod (e.g. CPU-saturated build) is never deleted on timeout.
+   *
+   * Returns `null` when the pod is already gone, terminal, or replaced.
+   * Throws when the pod exists and is non-terminal but NotReady (so the sweep
+   * treats the probe as failed and keeps the pod running).
+   */
+  async execIfReady(
+    sessionKey: string,
+    command: string,
+    options?: { timeoutMs?: number; expectSandboxId?: string },
+  ): Promise<SandboxExecResult | null> {
+    const podName = sandboxPodName(sessionKey);
+    const pod = await this.readPod(podName);
+    if (!pod || podIsTerminal(pod)) return null;
+    const uid = pod.metadata?.uid || podName;
+    if (options?.expectSandboxId && uid !== options.expectSandboxId) {
+      return null;
+    }
+    const podIP = podIPOf(pod);
+    if (!podIP) {
+      throw new Error(`Apps sandbox pod ${podName} is not Ready`);
+    }
+    const port = appsSandboxPort();
+    const timeoutMs = options?.timeoutMs ?? 15_000;
+    const response = await this.fetchImpl(`http://${podIP}:${port}/exec`, {
+      method: "POST",
+      headers: this.headersFor(podName, {
+        "content-type": "application/json",
+      }),
+      body: JSON.stringify({
+        command,
+        cwd: K8S_SANDBOX_ROOT,
+        timeoutMs,
+      }),
+      signal: AbortSignal.timeout(timeoutMs + 5_000),
+    });
+    if (!response.ok) {
+      const detail = await response.text().catch(() => "");
+      throw new Error(
+        `Apps sandbox probe exec failed (${response.status}): ${detail.slice(0, 500)}`,
+      );
+    }
+    const payload = (await response.json()) as Omit<
+      SandboxExecResult,
+      "sandboxId"
+    >;
+    return { ...payload, sandboxId: uid };
+  }
+
+  /**
    * Pause a sandbox: deletes ONLY the Pod (freeing 100% of CPU & RAM),
    * keeping the OpenEBS ZFS PVC intact so `/workspace` survives resume.
+   * When `expectedUid` is supplied, Kubernetes only deletes the pod if its UID
+   * still matches (preventing a race with a concurrent resume).
    */
-  async pause(sessionKey: string): Promise<boolean> {
+  async pause(sessionKey: string, expectedUid?: string): Promise<boolean> {
     const podName = sandboxPodName(sessionKey);
     const pvcName = sandboxPvcName(sessionKey);
-    const deleted = await this.deletePodOnly(podName);
+    const deleted = await this.deletePodOnly(podName, expectedUid);
     if (deleted) {
       await this.touchPvcLastUsed(pvcName);
       logger.info("K8s Apps sandbox paused (pod deleted, ZFS PVC kept)", {
@@ -1372,6 +1467,65 @@ export class K8sAppsSandboxProvider implements SandboxProvider {
       labelSelector: APPS_SANDBOX_LABEL_SELECTOR,
     });
     return (list.items ?? []).filter(p => Boolean(podIPOf(p))).length;
+  }
+
+  /**
+   * Fleet view of K8s apps sandboxes for the idle sweep & usage metrics:
+   * Ready pods are reported as `running`, and unattached durable ZFS PVCs
+   * (paused sessions) are reported as `paused`. Never creates or resumes.
+   */
+  async listAppBoxes(): Promise<AppBoxInfo[]> {
+    const namespace = appsSandboxNamespace();
+    const [podList, pvcList] = await Promise.all([
+      this.core().listNamespacedPod({
+        namespace,
+        labelSelector: APPS_SANDBOX_LABEL_SELECTOR,
+      }),
+      this.core().listNamespacedPersistentVolumeClaim({
+        namespace,
+        labelSelector: APPS_SANDBOX_LABEL_SELECTOR,
+      }),
+    ]);
+
+    const out: AppBoxInfo[] = [];
+    const runningSessionKeys = new Set<string>();
+
+    for (const pod of podList.items ?? []) {
+      if (podIsTerminal(pod) || !podIPOf(pod)) continue;
+      const sessionKey = pod.metadata?.annotations?.["mako.ai/session-key"];
+      if (!sessionKey) continue;
+      runningSessionKeys.add(sessionKey);
+      const startedAtRaw =
+        pod.status?.startTime ?? pod.metadata?.creationTimestamp;
+      const limits = pod.spec?.containers?.[0]?.resources?.limits;
+      out.push({
+        sandboxId: pod.metadata?.uid || pod.metadata?.name || sessionKey,
+        sessionKey,
+        state: "running",
+        startedAt: startedAtRaw ? new Date(startedAtRaw) : new Date(this.now()),
+        cpuCount: parseCpuCores(limits?.cpu, 2),
+        memoryMB: parseMemoryMB(limits?.memory, 2048),
+      });
+    }
+
+    for (const pvc of pvcList.items ?? []) {
+      if (pvc.metadata?.deletionTimestamp) continue;
+      const sessionKey = pvc.metadata?.annotations?.["mako.ai/session-key"];
+      if (!sessionKey || runningSessionKeys.has(sessionKey)) continue;
+      const startedAtRaw =
+        pvc.metadata?.annotations?.[LAST_USED_ANNOTATION] ??
+        pvc.metadata?.creationTimestamp;
+      out.push({
+        sandboxId: pvc.metadata?.uid || pvc.metadata?.name || sessionKey,
+        sessionKey,
+        state: "paused",
+        startedAt: startedAtRaw ? new Date(startedAtRaw) : new Date(this.now()),
+        cpuCount: 0,
+        memoryMB: 0,
+      });
+    }
+
+    return out;
   }
 
   /**

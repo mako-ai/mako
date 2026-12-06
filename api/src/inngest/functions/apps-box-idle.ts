@@ -11,7 +11,8 @@
  *   rescuing uncommitted work to a mako-presave/ branch first, at most
  *   APPS_BOX_REAP_BATCH (default 10) per run, one step per session.
  *
- * APPS_BOX_IDLE_SWEEP=off turns both off. Neither runs without E2B.
+ * APPS_BOX_IDLE_SWEEP=off turns both off. Runs against E2B (with E2B_API_KEY)
+ * or K8s (`APPS_SANDBOX_PROVIDER=k8s`).
  */
 import { inngest } from "../client";
 import { loggers } from "../../logging";
@@ -42,7 +43,9 @@ export const appsBoxIdleSweepFunction = inngest.createFunction(
   async ({ step }) => {
     const config = boxIdleConfig();
     if (!config.enabled) return { skipped: "APPS_BOX_IDLE_SWEEP=off" };
-    if (!boxIdleSweepAvailable()) return { skipped: "no e2b provider" };
+    if (!boxIdleSweepAvailable()) {
+      return { skipped: "no idle-sweepable sandbox provider" };
+    }
     return step.run("sweep", async () => {
       const result = await sweepIdleBoxes(realSweepDeps(), config);
       logBoxUsage(result.usage);
@@ -104,7 +107,9 @@ export const appsBoxPausedReaperFunction = inngest.createFunction(
         };
       });
     }
-    if (!boxIdleSweepAvailable()) return { skipped: "no e2b provider" };
+    if (!boxIdleSweepAvailable()) {
+      return { skipped: "no idle-sweepable sandbox provider" };
+    }
     if (config.reaperMode === "dryrun") {
       // Plan only: every due session, none resumed, settled or pushed. A
       // settling dry run would wake the same oldest sessions every hour and

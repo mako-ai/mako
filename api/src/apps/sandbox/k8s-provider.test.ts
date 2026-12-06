@@ -5,6 +5,7 @@ import type {
 } from "@kubernetes/client-node";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createAppsSandboxPreviewRouter } from "../../routes/apps-sandbox-preview";
+import { boxIdleConfig, sweepIdleBoxes } from "../box-idle.service";
 import { launcherSource } from "../dev-server/launcher";
 import {
   APPS_SANDBOX_POD_NAME_LABEL,
@@ -514,5 +515,109 @@ describe("K8sAppsSandboxProvider", () => {
     expect(src).toContain("allowedHosts: true");
     expect(src).toContain('base: "/api/apps-sandbox-preview/k8sp.tok/"');
     expect(src).toContain("/api/apps-sandbox-preview/k8sp.tok/__mako_eyes.js");
+  });
+
+  it("listAppBoxes() and sweepIdleBoxes() pause idle K8s pods (keeping PVCs) and keep active pods running", async () => {
+    const nowMs = Date.parse("2026-12-06T12:00:00Z");
+    const MIN = 60_000;
+    const cluster = createMockCluster({ now: () => nowMs });
+    const mockFetch = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            exitCode: 0,
+            stdout: "",
+            stderr: "",
+            timedOut: false,
+            durationMs: 5,
+            truncated: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    );
+    const provider = new K8sAppsSandboxProvider({
+      loadCoreApi: () => cluster.coreApi,
+      fetch: mockFetch as unknown as typeof fetch,
+      sleep: async () => undefined,
+      now: () => nowMs,
+    });
+
+    const ws = "6846e6a01b05af0948070582";
+    const idleKey = `${ws}:6846e6a01b05af0`;
+    const activeKey = `${ws}:2ej8m72pihz87dy`;
+
+    // Boot two running K8s pods (each with its own ZFS PVC).
+    await provider.exec({ sessionKey: idleKey }, "echo hi");
+    await provider.exec({ sessionKey: activeKey }, "echo hi");
+    expect(cluster.pods.size).toBe(2);
+    expect(cluster.pvcs.size).toBe(2);
+
+    const listed = await provider.listAppBoxes();
+    expect(listed).toHaveLength(2);
+    expect(listed.every(b => b.state === "running")).toBe(true);
+
+    // Run sweep: idleKey last active 15 min ago (> 10 min), activeKey 2 min ago (< 10 min).
+    const result = await sweepIdleBoxes(
+      {
+        listBoxes: () => provider.listAppBoxes(),
+        getActivity: async keys =>
+          new Map(
+            keys.map(k => [
+              k,
+              {
+                known: true,
+                lastActivityAt: new Date(
+                  nowMs - (k === idleKey ? 15 : 2) * MIN,
+                ),
+                activeUntil: null,
+              },
+            ]),
+          ),
+        trackingSince: async () => new Date(nowMs - 30 * 86_400_000),
+        runningWork: async () => null,
+        announceAsleep: async () => undefined,
+        pause: async (_sandboxId, sessionKey) =>
+          sessionKey ? provider.pause(sessionKey) : false,
+        pauseHistory: async () => ({ pausedAt: [], holdUntil: null }),
+        recordPause: async () => undefined,
+        holdPausing: async () => undefined,
+        lastResumeCaller: async () => null,
+        now: () => nowMs,
+      },
+      boxIdleConfig({}),
+    );
+
+    expect(result.pausedNow).toHaveLength(1);
+    expect(result.pausedNow[0].sessionKey).toBe(idleKey);
+
+    // Idle pod deleted, its ZFS PVC preserved; active pod + PVC untouched.
+    expect(cluster.pods.has(sandboxPodName(idleKey))).toBe(false);
+    expect(cluster.pvcs.has(sandboxPvcName(idleKey))).toBe(true);
+    expect(cluster.pods.has(sandboxPodName(activeKey))).toBe(true);
+    expect(cluster.pvcs.has(sandboxPvcName(activeKey))).toBe(true);
+
+    // After pause, listAppBoxes reports 1 running + 1 paused.
+    const after = await provider.listAppBoxes();
+    expect(
+      after.filter(b => b.state === "running").map(b => b.sessionKey),
+    ).toEqual([activeKey]);
+    expect(
+      after.filter(b => b.state === "paused").map(b => b.sessionKey),
+    ).toEqual([idleKey]);
+
+    // If a running pod temporarily flips NotReady (e.g. CPU saturation),
+    // execIfReady throws without deleting the pod so the sweep keeps it alive.
+    const activePod = cluster.pods.get(sandboxPodName(activeKey));
+    if (activePod?.status) {
+      activePod.status.conditions = [{ type: "Ready", status: "False" }];
+    }
+    const deletesBefore = cluster.deletePodCalls;
+    await expect(
+      provider.execIfReady(activeKey, "true", {
+        expectSandboxId: activePod?.metadata?.uid,
+      }),
+    ).rejects.toThrow(/not Ready/);
+    expect(cluster.deletePodCalls).toBe(deletesBefore);
+    expect(cluster.pods.has(sandboxPodName(activeKey))).toBe(true);
   });
 });
