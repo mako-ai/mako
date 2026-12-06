@@ -36,6 +36,7 @@ import {
 import { Agent, fetch as undiciFetch } from "undici";
 import { loggers } from "../../logging";
 import { commandToRun } from "./hidden-command";
+import type { AppBoxInfo } from "./e2b-fleet";
 import type {
   SandboxBoxLifecycle,
   SandboxExecContext,
@@ -540,6 +541,46 @@ function podCreatedAtMs(pod: V1Pod, fallbackNow: number): number {
   if (!ts) return fallbackNow;
   const parsed = new Date(ts).getTime();
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallbackNow;
+}
+
+function parseCpuCores(raw: string | undefined, fallback: number): number {
+  if (!raw) return fallback;
+  const trimmed = raw.trim();
+  if (trimmed.endsWith("m")) {
+    const n = Number(trimmed.slice(0, -1));
+    return Number.isFinite(n) && n > 0 ? n / 1000 : fallback;
+  }
+  const n = Number(trimmed);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+function parseMemoryMB(raw: string | undefined, fallback: number): number {
+  if (!raw) return fallback;
+  const trimmed = raw.trim();
+  const match = /^([0-9]+(?:\.[0-9]+)?)(Ki|Mi|Gi|Ti|K|M|G|T)?$/.exec(trimmed);
+  if (!match) return fallback;
+  const n = Number(match[1]);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  switch (match[2]) {
+    case "Ti":
+      return Math.round(n * 1024 * 1024);
+    case "Gi":
+      return Math.round(n * 1024);
+    case "Mi":
+      return Math.round(n);
+    case "Ki":
+      return Math.round(n / 1024);
+    case "T":
+      return Math.round(n * 1_000_000);
+    case "G":
+      return Math.round(n * 1_000);
+    case "M":
+      return Math.round(n);
+    case "K":
+      return Math.round(n / 1_000);
+    default:
+      return Math.round(n / (1024 * 1024));
+  }
 }
 
 export interface K8sAppsSandboxDeps {
@@ -1372,6 +1413,65 @@ export class K8sAppsSandboxProvider implements SandboxProvider {
       labelSelector: APPS_SANDBOX_LABEL_SELECTOR,
     });
     return (list.items ?? []).filter(p => Boolean(podIPOf(p))).length;
+  }
+
+  /**
+   * Fleet view of K8s apps sandboxes for the idle sweep & usage metrics:
+   * Ready pods are reported as `running`, and unattached durable ZFS PVCs
+   * (paused sessions) are reported as `paused`. Never creates or resumes.
+   */
+  async listAppBoxes(): Promise<AppBoxInfo[]> {
+    const namespace = appsSandboxNamespace();
+    const [podList, pvcList] = await Promise.all([
+      this.core().listNamespacedPod({
+        namespace,
+        labelSelector: APPS_SANDBOX_LABEL_SELECTOR,
+      }),
+      this.core().listNamespacedPersistentVolumeClaim({
+        namespace,
+        labelSelector: APPS_SANDBOX_LABEL_SELECTOR,
+      }),
+    ]);
+
+    const out: AppBoxInfo[] = [];
+    const runningSessionKeys = new Set<string>();
+
+    for (const pod of podList.items ?? []) {
+      if (podIsTerminal(pod) || !podIPOf(pod)) continue;
+      const sessionKey = pod.metadata?.annotations?.["mako.ai/session-key"];
+      if (!sessionKey) continue;
+      runningSessionKeys.add(sessionKey);
+      const startedAtRaw =
+        pod.status?.startTime ?? pod.metadata?.creationTimestamp;
+      const limits = pod.spec?.containers?.[0]?.resources?.limits;
+      out.push({
+        sandboxId: pod.metadata?.uid || pod.metadata?.name || sessionKey,
+        sessionKey,
+        state: "running",
+        startedAt: startedAtRaw ? new Date(startedAtRaw) : new Date(this.now()),
+        cpuCount: parseCpuCores(limits?.cpu, 2),
+        memoryMB: parseMemoryMB(limits?.memory, 2048),
+      });
+    }
+
+    for (const pvc of pvcList.items ?? []) {
+      if (pvc.metadata?.deletionTimestamp) continue;
+      const sessionKey = pvc.metadata?.annotations?.["mako.ai/session-key"];
+      if (!sessionKey || runningSessionKeys.has(sessionKey)) continue;
+      const startedAtRaw =
+        pvc.metadata?.annotations?.[LAST_USED_ANNOTATION] ??
+        pvc.metadata?.creationTimestamp;
+      out.push({
+        sandboxId: pvc.metadata?.uid || pvc.metadata?.name || sessionKey,
+        sessionKey,
+        state: "paused",
+        startedAt: startedAtRaw ? new Date(startedAtRaw) : new Date(this.now()),
+        cpuCount: 0,
+        memoryMB: 0,
+      });
+    }
+
+    return out;
   }
 
   /**

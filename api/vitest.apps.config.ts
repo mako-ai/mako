@@ -56,6 +56,7 @@ export default defineConfig({
       // App-box idle policy: pause after idle, delete after retention,
       // commit before delete; polls never record activity or wake a box.
       "src/apps/box-idle.service.test.ts",
+      "src/inngest/functions/apps-box-idle.test.ts",
       "src/apps/box-activity.test.ts",
       // A paused box + 10 min of workbench polls: 0 resumes.
       "src/apps/box-resume-loop.test.ts",

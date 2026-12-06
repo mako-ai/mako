@@ -15,7 +15,12 @@ vi.mock("./sandbox/e2b-fleet", () => ({
   pauseAppBox: vi.fn(),
   killAppBox: vi.fn(),
 }));
-vi.mock("./sandbox/e2b-provider", () => ({ noteSessionPaused: vi.fn() }));
+vi.mock("./sandbox/e2b-provider", () => ({
+  noteSessionPaused: vi.fn(),
+  e2bSandboxProvider: { id: "e2b" },
+  isSandboxGone: (error: unknown) =>
+    error instanceof Error && error.name === "SandboxNotFoundError",
+}));
 vi.mock("./box-state.service", () => ({ markBoxOffline: vi.fn() }));
 vi.mock("./terminal/sessions", () => ({ forgetTerminalCaches: vi.fn() }));
 vi.mock("./worktree/box-session", () => ({
@@ -28,11 +33,13 @@ import { isPersonActorId, isSystemActor } from "./worktree/worktrees";
 import {
   RUNNING_WORK_PROBE,
   boxIdleConfig,
+  boxIdleSweepAvailable,
   idleDeadline,
   isPersonSession,
   lastUseOf,
   parseRunningWork,
   planReap,
+  realSweepDeps,
   reapPausedBoxes,
   reapSession,
   sweepIdleBoxes,
@@ -41,7 +48,13 @@ import {
   type SweepDeps,
 } from "./box-idle.service";
 import type { RescueResult } from "./box/rescue-commit";
-import type { AppBoxInfo } from "./sandbox/e2b-fleet";
+import {
+  listAppBoxes,
+  openAppBoxById,
+  pauseAppBox,
+  type AppBoxInfo,
+} from "./sandbox/e2b-fleet";
+import { k8sAppsSandboxProvider } from "./sandbox/k8s-provider";
 
 const WS = "6846e6a01b05af0948070582";
 // Real Mako user ids: 15 characters (auth.service.ts generateId). Hex today,
@@ -1113,5 +1126,110 @@ describe("reapSession", () => {
     const { plan, outcomes } = await reapPausedBoxes(deps, reaperOn);
     expect(plan.due).toHaveLength(1);
     expect(outcomes[0].action).toBe("deleted");
+  });
+});
+
+describe("k8s provider idle sweep", () => {
+  it("boxIdleSweepAvailable() returns true for k8s even without E2B_API_KEY", () => {
+    const prevProvider = process.env.APPS_SANDBOX_PROVIDER;
+    const prevKey = process.env.E2B_API_KEY;
+    try {
+      delete process.env.E2B_API_KEY;
+      process.env.APPS_SANDBOX_PROVIDER = "k8s";
+      expect(boxIdleSweepAvailable()).toBe(true);
+
+      process.env.APPS_SANDBOX_PROVIDER = "local";
+      expect(boxIdleSweepAvailable()).toBe(false);
+
+      process.env.APPS_SANDBOX_PROVIDER = "e2b";
+      expect(boxIdleSweepAvailable()).toBe(false);
+
+      process.env.E2B_API_KEY = "e2b-test-key";
+      expect(boxIdleSweepAvailable()).toBe(true);
+    } finally {
+      if (prevProvider === undefined) delete process.env.APPS_SANDBOX_PROVIDER;
+      else process.env.APPS_SANDBOX_PROVIDER = prevProvider;
+      if (prevKey === undefined) delete process.env.E2B_API_KEY;
+      else process.env.E2B_API_KEY = prevKey;
+    }
+  });
+
+  it("realSweepDeps() uses k8s provider (never E2B) to pause idle pods and keep active pods", async () => {
+    const prevProvider = process.env.APPS_SANDBOX_PROVIDER;
+    const prevKey = process.env.E2B_API_KEY;
+    vi.mocked(listAppBoxes).mockClear();
+    vi.mocked(openAppBoxById).mockClear();
+    vi.mocked(pauseAppBox).mockClear();
+
+    const activeKey = `${WS}:${BASE36_USER}`;
+    const listSpy = vi
+      .spyOn(k8sAppsSandboxProvider, "listAppBoxes")
+      .mockResolvedValue([
+        appBox({ sandboxId: "uid-idle", sessionKey: KEY }),
+        appBox({ sandboxId: "uid-active", sessionKey: activeKey }),
+      ]);
+    const execSpy = vi.spyOn(k8sAppsSandboxProvider, "exec").mockResolvedValue({
+      exitCode: 0,
+      stdout: "",
+      stderr: "",
+      timedOut: false,
+      durationMs: 10,
+      truncated: false,
+      sandboxId: "uid-idle",
+    });
+    const pauseSpy = vi
+      .spyOn(k8sAppsSandboxProvider, "pause")
+      .mockResolvedValue(true);
+
+    try {
+      delete process.env.E2B_API_KEY;
+      process.env.APPS_SANDBOX_PROVIDER = "k8s";
+
+      const base = realSweepDeps();
+      const result = await sweepIdleBoxes(
+        {
+          ...base,
+          getActivity: mapOf({
+            [KEY]: activity(15),
+            [activeKey]: activity(3),
+          }),
+          trackingSince: async () => new Date(NOW - 30 * DAY),
+          pauseHistory: vi.fn(async () => ({ pausedAt: [], holdUntil: null })),
+          recordPause: vi.fn(async () => undefined),
+          holdPausing: vi.fn(async () => undefined),
+          lastResumeCaller: vi.fn(async () => null),
+          now: () => NOW,
+        },
+        config,
+      );
+
+      expect(listAppBoxes).not.toHaveBeenCalled();
+      expect(openAppBoxById).not.toHaveBeenCalled();
+      expect(pauseAppBox).not.toHaveBeenCalled();
+
+      expect(listSpy).toHaveBeenCalledTimes(1);
+      expect(execSpy).toHaveBeenCalledWith(
+        { sessionKey: KEY },
+        RUNNING_WORK_PROBE,
+        { timeoutMs: 15_000, expectSandboxId: "uid-idle" },
+      );
+      expect(pauseSpy).toHaveBeenCalledTimes(1);
+      expect(pauseSpy).toHaveBeenCalledWith(KEY);
+      expect(result.pausedNow).toEqual([
+        { sessionKey: KEY, sandboxId: "uid-idle", idleMinutes: 15 },
+      ]);
+      expect(result.skipped).toContainEqual({
+        sessionKey: activeKey,
+        reason: "not idle yet: due in 7 min",
+      });
+    } finally {
+      listSpy.mockRestore();
+      execSpy.mockRestore();
+      pauseSpy.mockRestore();
+      if (prevProvider === undefined) delete process.env.APPS_SANDBOX_PROVIDER;
+      else process.env.APPS_SANDBOX_PROVIDER = prevProvider;
+      if (prevKey === undefined) delete process.env.E2B_API_KEY;
+      else process.env.E2B_API_KEY = prevKey;
+    }
   });
 });

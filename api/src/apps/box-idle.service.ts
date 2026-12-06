@@ -51,7 +51,8 @@ import {
   type AppBoxInfo,
 } from "./sandbox/e2b-fleet";
 import { noteSessionPaused } from "./sandbox/e2b-provider";
-import { getSandboxProvider } from "./sandbox/provider";
+import { k8sAppsSandboxProvider } from "./sandbox/k8s-provider";
+import { getSandboxProvider, isSandboxGone } from "./sandbox/provider";
 import { forgetTerminalCaches } from "./terminal/sessions";
 import { forgetBoxCaches, resolveActorIdentity } from "./worktree/box-session";
 import { isPersonActorId } from "./worktree/worktrees";
@@ -223,7 +224,7 @@ export interface SweepDeps {
   runningWork(box: AppBoxInfo): Promise<RunningWork | string | null>;
   /** Tell open tabs the box is asleep BEFORE pausing it (see below). */
   announceAsleep(sessionKey: string): Promise<void>;
-  pause(sandboxId: string): Promise<boolean>;
+  pause(sandboxId: string, sessionKey?: string): Promise<boolean>;
   /** Idle pauses so far and any safety-valve hold (see SAFETY_VALVE_*). */
   pauseHistory(sessionKey: string): Promise<PauseHistory>;
   recordPause(sessionKey: string, at: Date): Promise<void>;
@@ -418,8 +419,8 @@ export async function sweepIdleBoxes(
     let pausedAny = false;
     for (const box of list) {
       try {
-        if (!(await deps.pause(box.sandboxId))) {
-          // E2B said it was not running (already paused): nothing happened.
+        if (!(await deps.pause(box.sandboxId, box.sessionKey))) {
+          // Provider said it was not running (already paused): nothing happened.
           continue;
         }
         pausedAny = true;
@@ -694,6 +695,20 @@ async function runningWork(box: AppBoxInfo): Promise<RunningWork | null> {
   return parseRunningWork(result.stdout);
 }
 
+async function k8sRunningWork(box: AppBoxInfo): Promise<RunningWork | null> {
+  try {
+    const result = await k8sAppsSandboxProvider.exec(
+      { sessionKey: box.sessionKey },
+      RUNNING_WORK_PROBE,
+      { timeoutMs: 15_000, expectSandboxId: box.sandboxId },
+    );
+    return parseRunningWork(result.stdout);
+  } catch (error) {
+    if (isSandboxGone(error)) return null;
+    throw error;
+  }
+}
+
 async function announceAsleep(sessionKey: string): Promise<void> {
   const parts = parseSessionKey(sessionKey);
   noteSessionPaused(sessionKey);
@@ -804,6 +819,24 @@ async function holdPausing(sessionKey: string, until: Date): Promise<void> {
 }
 
 export function realSweepDeps(): SweepDeps {
+  if (getSandboxProvider().id === "k8s") {
+    return {
+      listBoxes: () => k8sAppsSandboxProvider.listAppBoxes(),
+      getActivity: getBoxActivity,
+      trackingSince: ensureTrackingSince,
+      runningWork: k8sRunningWork,
+      announceAsleep,
+      pause: (_sandboxId, sessionKey) =>
+        sessionKey
+          ? k8sAppsSandboxProvider.pause(sessionKey)
+          : Promise.resolve(false),
+      pauseHistory,
+      recordPause,
+      holdPausing,
+      lastResumeCaller: lastBoxResume,
+      now: Date.now,
+    };
+  }
   return {
     listBoxes: () => listAppBoxes(["running", "paused"]),
     getActivity: getBoxActivity,
@@ -832,9 +865,11 @@ export function realReapDeps(): ReapDeps {
   };
 }
 
-/** The sweeps only mean something against E2B with a key. */
+/** True when the active sandbox provider supports idle-box sweeping (E2B with key, or K8s). */
 export function boxIdleSweepAvailable(): boolean {
-  return getSandboxProvider().id === "e2b" && !!process.env.E2B_API_KEY;
+  const id = getSandboxProvider().id;
+  if (id === "k8s") return true;
+  return id === "e2b" && !!process.env.E2B_API_KEY;
 }
 
 /** Structured logs: one line per workspace plus a total. */
