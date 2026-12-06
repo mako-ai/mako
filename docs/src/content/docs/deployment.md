@@ -28,7 +28,7 @@ The image bundles both the API and the pre-built React frontend. The API serves 
 
 The runtime stage runs as the unprivileged `node` user (uid 1000) with no compilers. pnpm comes from the `packageManager` pin, production dependencies are installed with a frozen lockfile in a separate stage, and code is root-owned. The only writable in-image path is `api/.data`, the default for the filesystem artifact store; mount a volume there (or use GCS) if you rely on it.
 
-CI (`deploy-app.yml`) builds once on the runner with `pnpm run build:ci`, then packages with `USE_PREBUILT=1` and BuildKit registry cache so apt/dbt/pnpm layers are reused across deploys.
+CI (`deploy-k8s-prod.yml`) builds once on the runner with `pnpm run build:ci`, then packages with `USE_PREBUILT=1` and BuildKit registry cache so apt/dbt/pnpm layers are reused across deploys.
 
 ### Docker Compose (Development)
 
@@ -66,7 +66,7 @@ pnpm run docker:clean
 
 ## Google Cloud Run
 
-> **Legacy path.** Production and PR previews now run on the self-hosted Kubernetes stack (`deploy-k8s-prod.yml` on push to `master`, `preview-k8s.yml` per PR). The Cloud Run workflow `deploy-app.yml` only runs manually (`workflow_dispatch`) as a fallback.
+> **Legacy path.** Production and PR previews now run on the self-hosted Kubernetes stack (`deploy-k8s-prod.yml` on push to `master`, `preview-k8s.yml` per PR). The Cloud Run GitHub workflow (`deploy-app.yml`) was removed in #1609, so `deploy.sh` below is the only remaining Cloud Run path and runs by hand.
 
 Mako includes a deploy script for Cloud Run:
 
@@ -161,6 +161,29 @@ Interactive work (consoles, notebooks, the agent, MCP, ad-hoc queries, viewer/pr
 | `BQ_INTERACTIVE_RESERVATION`     | unset         | Same, for `INTERACTIVE` jobs.                                                               |
 
 A BigQuery connection can override the reservation with the `batch_reservation`, `interactive_reservation` or `reservation` field. Precedence: the tier-specific connection field (`batch_reservation` or `interactive_reservation`), then the connection's `reservation`, then the env var.
+
+### Connector boxes on Kubernetes
+
+Workspace connectors (folder connectors that run in a sandbox) execute in a "box". By default boxes are E2B sandboxes (`CONNECTOR_BOX_PROVIDER` unset or `e2b`, delegating to `APPS_SANDBOX_PROVIDER`). Set `CONNECTOR_BOX_PROVIDER=k8s` to run them as in-cluster gVisor pods instead. The API creates the pods and talks to a small runner in each one directly over the cluster network, authenticating with a per-pod HMAC token derived from `CONNECTOR_BOX_AUTH_SECRET`.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `CONNECTOR_BOX_PROVIDER` | `e2b` | `k8s` turns on in-cluster pods |
+| `CONNECTOR_BOX_AUTH_SECRET` | none | **Required in k8s mode** (for example `openssl rand -hex 32`). Boxes cannot start without it |
+| `CONNECTOR_BOX_IMAGE` | none | Box image, built from `deploy/connectors/box` by `connector-box-image.yml` and published as `connector-box` |
+| `CONNECTOR_BOX_NAMESPACE` | `mako-connectors` | Namespace for box pods |
+| `CONNECTOR_BOX_RUNTIME_CLASS` | `gvisor` | Pod runtime class |
+| `CONNECTOR_BOX_NODE_SELECTOR` | `gvisor=true,node-role.mako.ai/baremetal=true` | `key=value,...` node selector |
+| `CONNECTOR_BOX_IMAGE_PULL_SECRET` | `gcp-gar-pull` | Image pull secret name (comma-separated list; empty or `none` for no secret) |
+| `CONNECTOR_BOX_PORT` | `8090` | Runner port inside the pod |
+| `CONNECTOR_BOX_READY_TIMEOUT_MS` | `60000` | How long to wait for a pod to become ready |
+| `CONNECTOR_BOX_MAX_AGE_SECONDS` | `21600` (6h) | Pod `activeDeadlineSeconds`; idle sync and build pods are recreated 30 minutes before it |
+| `CONNECTOR_BOX_CPU_REQUEST` / `CONNECTOR_BOX_CPU_LIMIT` | `250m` / `2` | Pod CPU |
+| `CONNECTOR_BOX_MEMORY_REQUEST` / `CONNECTOR_BOX_MEMORY_LIMIT` | `512Mi` / `2Gi` | Pod memory |
+| `CONNECTOR_BOX_EPHEMERAL_STORAGE_LIMIT` | `4Gi` | Scratch disk limit |
+| `CONNECTOR_BOX_EGRESS_BANDWIDTH` / `CONNECTOR_BOX_INGRESS_BANDWIDTH` | `50M` / `100M` | Pod bandwidth caps |
+
+The API authenticates to Kubernetes with its in-cluster ServiceAccount, so it needs permission to manage pods in the box namespace.
 
 ### LLM Observability (Langfuse)
 
