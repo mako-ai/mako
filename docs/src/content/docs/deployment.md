@@ -185,6 +185,33 @@ Workspace connectors (folder connectors that run in a sandbox) execute in a "box
 
 The API authenticates to Kubernetes with its in-cluster ServiceAccount, so it needs permission to manage pods in the box namespace.
 
+### App sandboxes on Kubernetes
+
+App sandboxes (the per-person working copy, terminal and Vite dev server behind [Apps](/apps/)) run on E2B by default. Set `APPS_SANDBOX_PROVIDER=k8s` to run them as in-cluster gVisor pods instead. Each session gets a pod plus a persistent volume claim (OpenEBS ZFS) that holds `/workspace`. The API talks to a small runner in each pod directly over the cluster network, authenticating with a per-pod token derived from `APPS_SANDBOX_AUTH_SECRET`.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `APPS_SANDBOX_PROVIDER` | `e2b` | `k8s` turns on in-cluster pods (`local` is for development only) |
+| `APPS_SANDBOX_AUTH_SECRET` | none | **Required in k8s mode** (for example `openssl rand -hex 32`). Also signs preview URLs |
+| `APPS_SANDBOX_IMAGE` | none | **Required in k8s mode.** Built from `deploy/apps/sandbox` by `apps-sandbox-image.yml` |
+| `APPS_SANDBOX_NAMESPACE` | `mako-sandboxes` | Namespace for sandbox pods and PVCs |
+| `APPS_SANDBOX_RUNTIME_CLASS` | `gvisor` | Pod runtime class (empty or `none` for the cluster default) |
+| `APPS_SANDBOX_NODE_SELECTOR` | `gvisor=true,node-role.mako.ai/baremetal=true` | `key=value,...` node selector (empty or `none` for dev clusters) |
+| `APPS_SANDBOX_IMAGE_PULL_SECRET` | `gcp-gar-pull` | Image pull secret name (comma-separated list; empty or `none` for no secret) |
+| `APPS_SANDBOX_STORAGE_CLASS` | `openebs-zfs-pg` | Storage class for the workspace PVC |
+| `APPS_SANDBOX_PVC_SIZE` | `2Gi` | Workspace PVC size |
+| `APPS_SANDBOX_PVC_TTL_DAYS` | `14` | A PVC with no pod, unused for this long, is garbage-collected |
+| `APPS_SANDBOX_PORT` | `8090` | Runner port inside the pod |
+| `APPS_SANDBOX_READY_TIMEOUT_MS` | `60000` | How long to wait for a pod to become ready |
+| `APPS_SANDBOX_MAX_AGE_SECONDS` | `21600` (6h) | Pod `activeDeadlineSeconds` |
+| `APPS_SANDBOX_CPU_REQUEST` / `APPS_SANDBOX_CPU_LIMIT` | `250m` / `2` | Pod CPU |
+| `APPS_SANDBOX_MEMORY_REQUEST` / `APPS_SANDBOX_MEMORY_LIMIT` | `512Mi` / `2Gi` | Pod memory |
+| `APPS_SANDBOX_EPHEMERAL_STORAGE_LIMIT` | `4Gi` | Scratch disk limit |
+| `APPS_SANDBOX_EGRESS_BANDWIDTH` / `APPS_SANDBOX_INGRESS_BANDWIDTH` | `50M` / `100M` | Pod bandwidth caps |
+| `APPS_SANDBOX_PREVIEW_BASE_URL` | unset | Public base URL of the API (for example `https://app.mako.ai`). Browsers then reach the Vite preview through `<base>/api/apps-sandbox-preview/<signed-token>/` (HTTP and HMR WebSocket). Unset, previews use the pod's internal address, which only works inside the cluster |
+
+Pausing a sandbox deletes only the pod; the PVC stays, so `/workspace` survives the next resume. The idle sweep (`APPS_BOX_IDLE_SWEEP`, `APPS_BOX_IDLE_MINUTES`) works the same as on E2B. With `APPS_BOX_REAPER` set to `dryrun` or `on`, the hourly job garbage-collects old PVCs by `APPS_SANDBOX_PVC_TTL_DAYS` instead of deleting sessions by `APPS_BOX_PAUSED_RETENTION_DAYS`. The preview proxy strips `Set-Cookie` and `WWW-Authenticate` headers and serves previews with a sandboxing CSP. The API needs a ServiceAccount that can manage pods and PVCs in the sandbox namespace.
+
 ### LLM Observability (Langfuse)
 
 Mako can export traces of its AI calls to [Langfuse](https://langfuse.com) for
