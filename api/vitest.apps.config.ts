@@ -37,6 +37,8 @@ export default defineConfig({
       "src/apps/bindings.service.test.ts",
       // Refresh tiers (-- tier:, mako.json refreshTier) and mako_tier BQ job label.
       "src/apps/refresh-tier.test.ts",
+      // 15-minute critical binding freshness alarm (age > 75m + Slack webhook cooldown).
+      "src/apps/critical-freshness-alarm.test.ts",
       "src/apps/env.service.test.ts",
       "src/apps/cloud-repo.service.test.ts",
       // Concurrent restores of one repo: 0 errors, one valid mirror.
