@@ -327,9 +327,10 @@ export function evaluateCriticalBindingFreshness(
 
   // If the binding has a valid cron, check whether it actually missed its most
   // recent scheduled occurrence (prevCronRunAt) beyond the stagger/run grace
-  // window (20m). This prevents business-hours crons (e.g. `45 7-19 * * *`
-  // Europe/Zurich) from false-positiving overnight after their 19:45 run
-  // succeeded, while still alerting promptly when a scheduled run is missed.
+  // window (15m default, or baseMaxAgeMinutes - 60). This prevents
+  // business-hours crons (e.g. `45 7-19 * * *` Europe/Zurich) from
+  // false-positiving overnight after their 19:45 run succeeded, while still
+  // alerting promptly when a scheduled run is missed.
   let stale = ageMinutes > maxAgeMinutes;
   const trimmedCron = input.cron?.trim();
   if (stale && trimmedCron) {

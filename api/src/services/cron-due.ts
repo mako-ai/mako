@@ -39,7 +39,7 @@ export function nextCronRunAt(
     .toDate();
 }
 
-/** Most recent occurrence at or before `from`. Throws on an invalid cron/tz. */
+/** Most recent occurrence strictly before `from`. Throws on an invalid cron/tz. */
 export function prevCronRunAt(
   cron: string,
   options?: { timezone?: string | null; from?: Date },

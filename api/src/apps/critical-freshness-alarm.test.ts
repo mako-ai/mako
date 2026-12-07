@@ -690,7 +690,7 @@ describe("critical-freshness-alarm", () => {
       expect(result.stale[0]?.ageMinutes).toBe(1460);
     });
 
-    it("handles business-hours crons (45 7-19 * * * Europe/Zurich): 0 alert overnight, alerts by 08:00 on missed 07:45, and alerts when 07:45 starts and fails", async () => {
+    it("business-hours cron (45 7-19 * * * Europe/Zurich): raises 0 alerts overnight after 19:45 CET success", async () => {
       const scheduleEntry: ScheduledAppIndexEntry = {
         workspaceId: "ws-1",
         appId: "app-1",
@@ -705,8 +705,6 @@ describe("critical-freshness-alarm", () => {
         ],
       };
 
-      // Case 1: Overnight (2026-12-07T20:15:00Z = 21:15 CET) after 19:45 CET
-      // (18:46:30Z) ready run -> 0 alert.
       const overnight = await checkCriticalAppsFreshness({
         now: new Date("2026-12-07T20:15:00.000Z"),
         dryRun: true,
@@ -722,8 +720,23 @@ describe("critical-freshness-alarm", () => {
       });
       expect(overnight.checked).toBe(1);
       expect(overnight.stale).toHaveLength(0);
+    });
 
-      // Case 2: Missed 07:45 CET (06:45Z) run -> alerts by 08:00 CET (07:00Z).
+    it("business-hours cron (45 7-19 * * * Europe/Zurich): missed 07:45 CET run alerts by 08:00 CET", async () => {
+      const scheduleEntry: ScheduledAppIndexEntry = {
+        workspaceId: "ws-1",
+        appId: "app-1",
+        appSlug: "intl-sales-dashboard",
+        schedules: [
+          {
+            binding: "intl_offers_recent",
+            cron: "45 7-19 * * *",
+            timezone: "Europe/Zurich",
+            refreshTier: "critical",
+          },
+        ],
+      };
+
       const missedMorning = await checkCriticalAppsFreshness({
         now: new Date("2026-12-08T07:00:00.000Z"),
         dryRun: true,
@@ -740,9 +753,23 @@ describe("critical-freshness-alarm", () => {
       expect(missedMorning.checked).toBe(1);
       expect(missedMorning.stale).toHaveLength(1);
       expect(missedMorning.stale[0]?.binding).toBe("intl_offers_recent");
+    });
 
-      // Case 3: 07:45 CET (06:46Z) run started and failed -> alerts by 08:00 CET
-      // because lastFreshAt counts ready/skipped only.
+    it("business-hours cron (45 7-19 * * * Europe/Zurich): 07:45 CET run that started and failed alerts by 08:00 CET", async () => {
+      const scheduleEntry: ScheduledAppIndexEntry = {
+        workspaceId: "ws-1",
+        appId: "app-1",
+        appSlug: "intl-sales-dashboard",
+        schedules: [
+          {
+            binding: "intl_offers_recent",
+            cron: "45 7-19 * * *",
+            timezone: "Europe/Zurich",
+            refreshTier: "critical",
+          },
+        ],
+      };
+
       const failedMorning = await checkCriticalAppsFreshness({
         now: new Date("2026-12-08T07:00:00.000Z"),
         dryRun: true,
