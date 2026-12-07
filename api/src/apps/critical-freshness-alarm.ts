@@ -23,12 +23,20 @@ import {
   appsMetadataRepo,
   type AppIndexScheduleJson,
 } from "../repositories/apps-metadata";
-import { nextCronRunAt } from "../services/cron-due";
+import { nextCronRunAt, prevCronRunAt } from "../services/cron-due";
 
 const defaultLog = loggers.inngest("apps-critical-freshness-alarm");
 
 /** Default freshness SLA threshold (minutes) for `critical` tier bindings. */
 export const DEFAULT_CRITICAL_FRESHNESS_MAX_AGE_MINUTES = 75;
+
+/**
+ * Default stagger + execution grace window (minutes) after a scheduled cron
+ * occurrence before an overdue binding alerts. Covers 0-10m stagger plus
+ * workspace concurrency queueing and BQ runtime so normal morning ticks never
+ * false-alarm.
+ */
+export const DEFAULT_CRITICAL_FRESHNESS_GRACE_MINUTES = 35;
 
 /** Default per-binding webhook cooldown (minutes) to prevent alert spam. */
 export const DEFAULT_FRESHNESS_ALERT_COOLDOWN_MINUTES = 60;
@@ -63,6 +71,22 @@ export function getCriticalFreshnessMaxAgeMinutes(): number {
   const parsed = Number(raw);
   if (!Number.isFinite(parsed) || parsed <= 0) {
     return DEFAULT_CRITICAL_FRESHNESS_MAX_AGE_MINUTES;
+  }
+  return parsed;
+}
+
+/**
+ * Read `APPS_CRITICAL_FRESHNESS_GRACE_MINUTES` (non-negative finite number,
+ * default 35). Invalid values safely fall back to the default.
+ */
+export function getCriticalFreshnessGraceMinutes(): number {
+  const raw = process.env.APPS_CRITICAL_FRESHNESS_GRACE_MINUTES;
+  if (raw === undefined || raw.trim() === "") {
+    return DEFAULT_CRITICAL_FRESHNESS_GRACE_MINUTES;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return DEFAULT_CRITICAL_FRESHNESS_GRACE_MINUTES;
   }
   return parsed;
 }
@@ -106,6 +130,7 @@ export interface EvaluateCriticalBindingFreshnessInput {
   timezone?: string | null;
   now?: Date;
   maxAgeMinutes?: number;
+  graceMinutes?: number;
 }
 
 export interface CriticalBindingFreshnessEvaluation {
@@ -237,6 +262,7 @@ export function resolveBindingMaxAgeMinutes(
   cron?: string | null,
   timezone?: string | null,
   now: Date = new Date(),
+  graceMinutes: number = getCriticalFreshnessGraceMinutes(),
 ): number {
   const trimmed = cron?.trim();
   if (!trimmed) return baseMaxAgeMinutes;
@@ -246,10 +272,9 @@ export function resolveBindingMaxAgeMinutes(
     const cadenceMinutes = Math.round(
       (second.getTime() - first.getTime()) / 60_000,
     );
-    if (!Number.isFinite(cadenceMinutes) || cadenceMinutes <= 0) {
+    if (!Number.isFinite(cadenceMinutes) || cadenceMinutes <= 60) {
       return baseMaxAgeMinutes;
     }
-    const graceMinutes = Math.max(15, baseMaxAgeMinutes - 60);
     return Math.max(baseMaxAgeMinutes, cadenceMinutes + graceMinutes);
   } catch {
     return baseMaxAgeMinutes;
@@ -266,11 +291,18 @@ export function evaluateCriticalBindingFreshness(
     input.maxAgeMinutes > 0
       ? input.maxAgeMinutes
       : getCriticalFreshnessMaxAgeMinutes();
+  const graceMinutes =
+    input.graceMinutes !== undefined &&
+    Number.isFinite(input.graceMinutes) &&
+    input.graceMinutes >= 0
+      ? input.graceMinutes
+      : getCriticalFreshnessGraceMinutes();
   const maxAgeMinutes = resolveBindingMaxAgeMinutes(
     baseMaxAgeMinutes,
     input.cron,
     input.timezone,
     now,
+    graceMinutes,
   );
 
   const state = input.state;
@@ -324,7 +356,29 @@ export function evaluateCriticalBindingFreshness(
     0,
     (now.getTime() - lastFreshAt.getTime()) / 60_000,
   );
-  const stale = ageMinutes > maxAgeMinutes;
+
+  // If the binding has a valid cron, check whether it actually missed its most
+  // recent scheduled occurrence (prevCronRunAt) beyond the configured grace
+  // window (`APPS_CRITICAL_FRESHNESS_GRACE_MINUTES`, default 35m). This
+  // prevents business-hours crons (e.g. `45 7-19 * * *` Europe/Zurich) from
+  // false-positiving overnight after their 19:45 run succeeded, while still
+  // alerting promptly when a scheduled run is missed.
+  let stale = ageMinutes > maxAgeMinutes;
+  const trimmedCron = input.cron?.trim();
+  if (stale && trimmedCron) {
+    try {
+      const graceMs = graceMinutes * 60_000;
+      const prevScheduled = prevCronRunAt(trimmedCron, {
+        timezone: input.timezone,
+        from: new Date(now.getTime() - graceMs + 1),
+      });
+      if (lastFreshAt.getTime() >= prevScheduled.getTime()) {
+        stale = false;
+      }
+    } catch {
+      // Invalid cron: keep ageMinutes > maxAgeMinutes.
+    }
+  }
 
   return {
     workspaceId: input.workspaceId,
