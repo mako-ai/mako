@@ -22,15 +22,17 @@ function minutesAgo(minutes: number, from: Date = BASE_NOW): Date {
   return new Date(from.getTime() - minutes * 60_000);
 }
 
+type LogFn = (message: string, properties?: Record<string, unknown>) => void;
+
 function makeLogger(): FreshnessAlertLogger & {
-  error: ReturnType<typeof vi.fn>;
-  warn: ReturnType<typeof vi.fn>;
-  info: ReturnType<typeof vi.fn>;
+  error: ReturnType<typeof vi.fn<LogFn>>;
+  warn: ReturnType<typeof vi.fn<LogFn>>;
+  info: ReturnType<typeof vi.fn<LogFn>>;
 } {
   return {
-    error: vi.fn(),
-    warn: vi.fn(),
-    info: vi.fn(),
+    error: vi.fn<LogFn>(),
+    warn: vi.fn<LogFn>(),
+    info: vi.fn<LogFn>(),
   };
 }
 
