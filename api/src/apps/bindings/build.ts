@@ -50,12 +50,15 @@ import {
   AppBinding,
   BindingArtifactIdentity,
   bindingArtifactKey,
+  readAppRefreshTier,
   readMainBinding,
   BindingNotFoundError,
   legacyConnectionIds,
   parseBindingFrontMatter,
   readBindings,
   bindingFromSource,
+  resolveRefreshTier,
+  type RefreshTier,
 } from "./definition";
 
 const logger = loggers.api("apps");
@@ -147,12 +150,31 @@ export async function buildBindingParquet(
    * definition committed in between.
    */
   resolved?: { binding: AppBinding; connection: IDatabaseConnection },
+  options?: {
+    /** App-level default refresh tier from `mako.json`, if already known. */
+    appRefreshTier?: RefreshTier;
+    /** Read `mako.json` from main in git rather than the actor's view. */
+    manifestFromMain?: boolean;
+  },
 ): Promise<BuiltParquetFile & { binding: AppBinding }> {
   // The actor is the fallback trigger: an entry point that knows better
   // (viewer refresh, live binding, dev build) set mako_trigger already.
   return withDefaultQueryLabels(bindingActorLabels(actorId), async () => {
     const { binding, connection } =
       resolved ?? (await resolveBindingForBuild(project, name, actorId, at));
+    const manifestActorId =
+      options?.manifestFromMain ||
+      actorId === "scheduler" ||
+      actorId === "publish" ||
+      actorId === "api-key" ||
+      actorId === ""
+        ? undefined
+        : actorId;
+    const appRefreshTier =
+      binding.tier !== undefined
+        ? undefined
+        : (options?.appRefreshTier ??
+          (await readAppRefreshTier(project, manifestActorId, at)));
     // A dbt-linked binding (`-- dbt_project:` front matter) writes
     // `{{ dbt_schema }}` and expects the project's prod-like schema in its
     // place — exactly what v1 did for these same queries. Without this the
@@ -168,6 +190,7 @@ export async function buildBindingParquet(
       binding,
       connection,
       code,
+      { appRefreshTier },
     );
     return { ...built, binding };
   });
@@ -185,6 +208,7 @@ export async function buildResolvedBindingParquet(
   connection: IDatabaseConnection,
   /** binding.code with `{{ dbt_schema }}` already rendered. */
   code: string,
+  options?: { appRefreshTier?: RefreshTier },
 ): Promise<BuiltParquetFile> {
   // The CONNECTION decides how the query runs and how it is gated: a Mongo
   // connection runs a pipeline (validated by its driver, columns inferred at
@@ -202,6 +226,10 @@ export async function buildResolvedBindingParquet(
     mako_app_id: project._id.toString(),
     mako_binding: binding.name,
     mako_workspace: project.workspaceId?.toString(),
+    mako_tier: resolveRefreshTier({
+      bindingTier: binding.tier,
+      appRefreshTier: options?.appRefreshTier,
+    }),
   };
   const limits = parquetRowLimits();
   // Before any query runs: a bad `-- row_limit:` fails here, by name.
@@ -296,6 +324,8 @@ export interface MaterializeOptions {
    * Ignored with `at`.
    */
   from?: "view" | "main";
+  /** App-level default refresh tier from `mako.json`, if already known. */
+  appRefreshTier?: RefreshTier;
 }
 
 export interface MaterializeResult {
@@ -344,6 +374,10 @@ export async function materializeAppBinding(
         actorId,
         opts.at,
         resolved,
+        {
+          appRefreshTier: opts.appRefreshTier,
+          manifestFromMain: opts.from === "main" && !opts.at,
+        },
       );
     } catch (error) {
       // The actor's view (a sandbox that has not pulled, a branch behind
@@ -360,6 +394,10 @@ export async function materializeAppBinding(
         await resolveFromMain().catch(mainError => {
           throw mainError instanceof BindingNotFoundError ? error : mainError;
         }),
+        {
+          appRefreshTier: opts.appRefreshTier,
+          manifestFromMain: true,
+        },
       );
     }
   } catch (error) {

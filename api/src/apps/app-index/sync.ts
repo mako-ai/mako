@@ -89,6 +89,7 @@ export function rowToIndex(
       binding: s.binding,
       cron: s.cron,
       ...(s.timezone ? { timezone: s.timezone } : {}),
+      ...(s.refreshTier ? { refreshTier: s.refreshTier } : {}),
     })),
     tables: row.tables ?? [],
     bindingTables: (row.bindingTables ?? []).map(b => ({

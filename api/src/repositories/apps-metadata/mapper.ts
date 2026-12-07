@@ -447,7 +447,12 @@ export interface MongoAppIndexEntryLike {
   description?: string | null;
   hasManifestId?: boolean;
   duplicateOf?: string | null;
-  schedules?: Array<{ binding: string; cron: string; timezone?: string }>;
+  schedules?: Array<{
+    binding: string;
+    cron: string;
+    timezone?: string;
+    refreshTier?: "critical" | "standard" | "low";
+  }>;
   tables?: string[];
   bindingTables?: Array<{ binding: string; tables: string[] }>;
   bindings?: string[];
@@ -480,6 +485,7 @@ export function mongoAppIndexEntryToRecord(
       binding: s.binding,
       cron: s.cron,
       ...(s.timezone ? { timezone: s.timezone } : {}),
+      ...(s.refreshTier ? { refreshTier: s.refreshTier } : {}),
     })),
     ...(doc.tables !== undefined ? { tables: doc.tables } : {}),
     ...(doc.bindingTables !== undefined

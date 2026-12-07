@@ -2,7 +2,7 @@
  * Discovery — pure over a tree listing — and reading the app trees and
  * manifests at a commit.
  */
-import { parseBindingFrontMatter } from "../bindings.service";
+import { parseBindingFrontMatter, parseRefreshTier } from "../bindings.service";
 import { extractTables } from "../app-search";
 import { runGit } from "../git";
 import { readBlobsBatch } from "../repository.service";
@@ -236,10 +236,11 @@ export async function readAppsAt(
   const bindingTables = new Map<string, AppBindingTables[]>();
   for (const app of discovery.apps) {
     const manifest = blobs.get(`${app.path}/${APP_MANIFEST}`);
-    manifests.set(
-      app.path,
-      parseAppManifest(manifest ? manifest.toString("utf8") : null, app.slug),
+    const parsedManifest = parseAppManifest(
+      manifest ? manifest.toString("utf8") : null,
+      app.slug,
     );
+    manifests.set(app.path, parsedManifest);
     const list: AppSchedule[] = [];
     const reads = new Map<string, string>();
     const perBinding: AppBindingTables[] = [];
@@ -254,10 +255,13 @@ export async function readAppsAt(
       }
       const meta = parseBindingFrontMatter(sql);
       if (meta.schedule) {
+        const refreshTier =
+          parseRefreshTier(meta.tier) ?? parsedManifest.refreshTier;
         list.push({
           binding: name,
           cron: meta.schedule,
           ...(meta.timezone ? { timezone: meta.timezone } : {}),
+          ...(refreshTier ? { refreshTier } : {}),
         });
       }
     }

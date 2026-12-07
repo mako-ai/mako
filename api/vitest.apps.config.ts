@@ -35,6 +35,8 @@ export default defineConfig({
       "src/services/skills.service.test.ts",
       "src/notebooks/notebook-git.service.test.ts",
       "src/apps/bindings.service.test.ts",
+      // Refresh tiers (-- tier:, mako.json refreshTier) and mako_tier BQ job label.
+      "src/apps/refresh-tier.test.ts",
       "src/apps/env.service.test.ts",
       "src/apps/cloud-repo.service.test.ts",
       // Concurrent restores of one repo: 0 errors, one valid mirror.

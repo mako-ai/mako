@@ -5,6 +5,7 @@
 import { DEFAULT_BRANCH } from "../repository.service";
 import type { OwnerDirectory } from "../user-handles";
 import { parseAppRepoPath, type AppScope } from "../app-paths";
+import type { RefreshTier } from "../refresh-tier";
 
 export const MAIN = `refs/heads/${DEFAULT_BRANCH}`;
 // 2: rows carry `tables` (search), who first added the app and its
@@ -14,12 +15,14 @@ export const MAIN = `refs/heads/${DEFAULT_BRANCH}`;
 // 4: rows carry `bindingTables` (which binding reads which table), and
 // `tables` keeps `{{ dbt_schema }}.model` references the extraction dropped.
 // 5: rows carry the app's `icon` (its favicon, shown in the Apps explorer).
-export const INDEX_SCHEMA_VERSION = 5;
+// 6: schedule entries carry optional `refreshTier` (from binding front matter or mako.json).
+export const INDEX_SCHEMA_VERSION = 6;
 
 export interface AppSchedule {
   binding: string;
   cron: string;
   timezone?: string;
+  refreshTier?: RefreshTier;
 }
 
 /** One app as the index knows it — the shape every reader gets. */
