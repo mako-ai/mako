@@ -39,6 +39,19 @@ export function nextCronRunAt(
     .toDate();
 }
 
+/** Most recent occurrence at or before `from`. Throws on an invalid cron/tz. */
+export function prevCronRunAt(
+  cron: string,
+  options?: { timezone?: string | null; from?: Date },
+): Date {
+  return CronExpressionParser.parse(cron, {
+    currentDate: options?.from ?? new Date(),
+    tz: options?.timezone?.trim() || "UTC",
+  })
+    .prev()
+    .toDate();
+}
+
 export function isCronDue(input: CronDueInput): boolean {
   const cron = input.cron?.trim();
   if (!cron) return false;

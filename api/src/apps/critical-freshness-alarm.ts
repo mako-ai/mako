@@ -23,7 +23,7 @@ import {
   appsMetadataRepo,
   type AppIndexScheduleJson,
 } from "../repositories/apps-metadata";
-import { nextCronRunAt } from "../services/cron-due";
+import { nextCronRunAt, prevCronRunAt } from "../services/cron-due";
 
 const defaultLog = loggers.inngest("apps-critical-freshness-alarm");
 
@@ -324,7 +324,28 @@ export function evaluateCriticalBindingFreshness(
     0,
     (now.getTime() - lastFreshAt.getTime()) / 60_000,
   );
-  const stale = ageMinutes > maxAgeMinutes;
+
+  // If the binding has a valid cron, check whether it actually missed its most
+  // recent scheduled occurrence (prevCronRunAt) beyond the stagger/run grace
+  // window (20m). This prevents business-hours crons (e.g. `45 7-19 * * *`
+  // Europe/Zurich) from false-positiving overnight after their 19:45 run
+  // succeeded, while still alerting promptly when a scheduled run is missed.
+  let stale = ageMinutes > maxAgeMinutes;
+  const trimmedCron = input.cron?.trim();
+  if (stale && trimmedCron) {
+    try {
+      const graceMs = Math.max(15, baseMaxAgeMinutes - 60) * 60_000;
+      const prevScheduled = prevCronRunAt(trimmedCron, {
+        timezone: input.timezone,
+        from: new Date(now.getTime() - graceMs + 1),
+      });
+      if (lastFreshAt.getTime() >= prevScheduled.getTime()) {
+        stale = false;
+      }
+    } catch {
+      // Invalid cron: keep ageMinutes > maxAgeMinutes.
+    }
+  }
 
   return {
     workspaceId: input.workspaceId,
