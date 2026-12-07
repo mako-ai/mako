@@ -23,6 +23,7 @@ import {
   appsMetadataRepo,
   type AppIndexScheduleJson,
 } from "../repositories/apps-metadata";
+import { nextCronRunAt } from "../services/cron-due";
 
 const defaultLog = loggers.inngest("apps-critical-freshness-alarm");
 
@@ -101,6 +102,8 @@ export interface EvaluateCriticalBindingFreshnessInput {
   appSlug: string;
   binding: string;
   state: CriticalBindingStateInput | null;
+  cron?: string | null;
+  timezone?: string | null;
   now?: Date;
   maxAgeMinutes?: number;
 }
@@ -221,16 +224,54 @@ function deriveAppSlug(
  * 3. Fallback to `state.lastMaterializedAt` (preserved even if >20 consecutive
  *    errors have pushed the last `"ready"` run out of `history`).
  */
+/**
+ * Scale the freshness threshold to the binding's own cron cadence so daily or
+ * weekly bindings inside a `critical` app do not false-positive against the
+ * 75-minute hourly threshold:
+ * - Hourly / sub-hourly (`cadence <= 60m`): `baseMaxAgeMinutes` (default 75m).
+ * - Slower crons (e.g. daily `1440m`): `max(baseMaxAgeMinutes, cadence + grace)`.
+ * - Missing or invalid cron: falls back to `baseMaxAgeMinutes`.
+ */
+export function resolveBindingMaxAgeMinutes(
+  baseMaxAgeMinutes: number,
+  cron?: string | null,
+  timezone?: string | null,
+  now: Date = new Date(),
+): number {
+  const trimmed = cron?.trim();
+  if (!trimmed) return baseMaxAgeMinutes;
+  try {
+    const first = nextCronRunAt(trimmed, { timezone, from: now });
+    const second = nextCronRunAt(trimmed, { timezone, from: first });
+    const cadenceMinutes = Math.round(
+      (second.getTime() - first.getTime()) / 60_000,
+    );
+    if (!Number.isFinite(cadenceMinutes) || cadenceMinutes <= 0) {
+      return baseMaxAgeMinutes;
+    }
+    const graceMinutes = Math.max(15, baseMaxAgeMinutes - 60);
+    return Math.max(baseMaxAgeMinutes, cadenceMinutes + graceMinutes);
+  } catch {
+    return baseMaxAgeMinutes;
+  }
+}
+
 export function evaluateCriticalBindingFreshness(
   input: EvaluateCriticalBindingFreshnessInput,
 ): CriticalBindingFreshnessEvaluation {
   const now = input.now ?? new Date();
-  const maxAgeMinutes =
+  const baseMaxAgeMinutes =
     input.maxAgeMinutes !== undefined &&
     Number.isFinite(input.maxAgeMinutes) &&
     input.maxAgeMinutes > 0
       ? input.maxAgeMinutes
       : getCriticalFreshnessMaxAgeMinutes();
+  const maxAgeMinutes = resolveBindingMaxAgeMinutes(
+    baseMaxAgeMinutes,
+    input.cron,
+    input.timezone,
+    now,
+  );
 
   const state = input.state;
   const history = state?.history ?? [];
@@ -591,6 +632,8 @@ export async function checkCriticalAppsFreshness(
         appSlug,
         binding: schedule.binding,
         state,
+        cron: schedule.cron,
+        timezone: schedule.timezone,
         now,
         maxAgeMinutes: options.maxAgeMinutes,
       });

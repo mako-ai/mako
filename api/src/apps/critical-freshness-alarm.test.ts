@@ -11,6 +11,7 @@ import {
   getCriticalFreshnessMaxAgeMinutes,
   getFreshnessAlertCooldownMinutes,
   resetCriticalFreshnessAlertCooldowns,
+  resolveBindingMaxAgeMinutes,
   type CriticalBindingStateInput,
   type FreshnessAlertLogger,
   type ScheduledAppIndexEntry,
@@ -613,6 +614,80 @@ describe("critical-freshness-alarm", () => {
         "Failed to deliver critical freshness webhook alert",
         expect.objectContaining({ error: "ECONNREFUSED" }),
       );
+    });
+
+    it("scales threshold to daily/weekly cron cadence inside critical apps (0 false positives on daily morning runs)", async () => {
+      expect(
+        resolveBindingMaxAgeMinutes(75, "0 * * * *", "UTC", BASE_NOW),
+      ).toBe(75);
+      expect(
+        resolveBindingMaxAgeMinutes(75, "*/15 * * * *", "UTC", BASE_NOW),
+      ).toBe(75);
+      expect(
+        resolveBindingMaxAgeMinutes(75, "0 6 * * *", "UTC", BASE_NOW),
+      ).toBe(1455);
+      expect(
+        resolveBindingMaxAgeMinutes(75, "0 6 * * 1", "UTC", BASE_NOW),
+      ).toBe(10095);
+      expect(
+        resolveBindingMaxAgeMinutes(75, "not-a-cron", "UTC", BASE_NOW),
+      ).toBe(75);
+
+      const logger = makeLogger();
+      const result = await checkCriticalAppsFreshness({
+        now: BASE_NOW,
+        dryRun: true,
+        logger,
+        listSchedules: async () => [
+          {
+            workspaceId: "ws-1",
+            appId: "app-1",
+            appSlug: "intl-sales-dashboard",
+            schedules: [
+              {
+                binding: "intl_calls_2025_q1",
+                cron: "0 6 * * *",
+                refreshTier: "critical",
+              },
+              {
+                binding: "intl_calls_broken_daily",
+                cron: "0 6 * * *",
+                refreshTier: "critical",
+              },
+              {
+                binding: "intl_live_hourly",
+                cron: "0 * * * *",
+                refreshTier: "critical",
+              },
+            ],
+          },
+        ],
+        listPausedAppIds: async () => new Set(),
+        readBindingState: async (_projectId, binding) => {
+          if (binding === "intl_calls_2025_q1") {
+            return {
+              lastMaterializedAt: minutesAgo(576),
+              history: [{ at: minutesAgo(576), status: "ready" }],
+            };
+          }
+          if (binding === "intl_calls_broken_daily") {
+            return {
+              lastMaterializedAt: minutesAgo(1460),
+              history: [{ at: minutesAgo(1460), status: "ready" }],
+            };
+          }
+          return {
+            lastMaterializedAt: minutesAgo(40),
+            history: [{ at: minutesAgo(40), status: "ready" }],
+          };
+        },
+      });
+
+      expect(result.checked).toBe(3);
+      expect(result.stale).toHaveLength(1);
+      expect(result.stale[0]?.binding).toBe("intl_calls_broken_daily");
+      expect(result.stale[0]?.maxAgeMinutes).toBe(1455);
+      expect(result.stale[0]?.ageMinutes).toBe(1460);
     });
   });
 });
