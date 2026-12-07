@@ -634,10 +634,10 @@ describe("critical-freshness-alarm", () => {
       ).toBe(75);
       expect(
         resolveBindingMaxAgeMinutes(75, "0 6 * * *", "UTC", BASE_NOW),
-      ).toBe(1455);
+      ).toBe(1465);
       expect(
         resolveBindingMaxAgeMinutes(75, "0 6 * * 1", "UTC", BASE_NOW),
-      ).toBe(10095);
+      ).toBe(10105);
       expect(
         resolveBindingMaxAgeMinutes(75, "not-a-cron", "UTC", BASE_NOW),
       ).toBe(75);
@@ -681,8 +681,8 @@ describe("critical-freshness-alarm", () => {
           }
           if (binding === "intl_calls_broken_daily") {
             return {
-              lastMaterializedAt: minutesAgo(1460),
-              history: [{ at: minutesAgo(1460), status: "ready" }],
+              lastMaterializedAt: minutesAgo(1470),
+              history: [{ at: minutesAgo(1470), status: "ready" }],
             };
           }
           return {
@@ -695,8 +695,8 @@ describe("critical-freshness-alarm", () => {
       expect(result.checked).toBe(3);
       expect(result.stale).toHaveLength(1);
       expect(result.stale[0]?.binding).toBe("intl_calls_broken_daily");
-      expect(result.stale[0]?.maxAgeMinutes).toBe(1455);
-      expect(result.stale[0]?.ageMinutes).toBe(1460);
+      expect(result.stale[0]?.maxAgeMinutes).toBe(1465);
+      expect(result.stale[0]?.ageMinutes).toBe(1470);
     });
 
     it("business-hours cron (45 7-19 * * * Europe/Zurich): raises 0 alerts overnight after 19:45 CET success", async () => {
@@ -823,6 +823,44 @@ describe("critical-freshness-alarm", () => {
       expect(failedMorning.stale).toHaveLength(1);
       expect(failedMorning.stale[0]?.lastStatus).toBe("error");
       expect(failedMorning.stale[0]?.lastError).toBe("BigQuery timeout");
+    });
+
+    it("business-hours cron: check at the exact cron second (06:45:00.000Z = 07:45:00.000 CET) stays fresh under 25m grace and alerts at grace=0 despite strict prev()", async () => {
+      const state = {
+        lastMaterializedAt: new Date("2026-12-07T18:46:30.000Z"),
+        history: [
+          {
+            at: new Date("2026-12-07T18:46:30.000Z"),
+            status: "ready" as const,
+          },
+        ],
+      };
+
+      const withGrace = evaluateCriticalBindingFreshness({
+        workspaceId: "ws-1",
+        projectId: "app-1",
+        appSlug: "intl-sales-dashboard",
+        binding: "intl_offers_recent",
+        cron: "45 7-19 * * *",
+        timezone: "Europe/Zurich",
+        now: new Date("2026-12-08T06:45:00.000Z"),
+        state,
+      });
+      expect(withGrace.stale).toBe(false);
+
+      const zeroGrace = evaluateCriticalBindingFreshness({
+        workspaceId: "ws-1",
+        projectId: "app-1",
+        appSlug: "intl-sales-dashboard",
+        binding: "intl_offers_recent",
+        cron: "45 7-19 * * *",
+        timezone: "Europe/Zurich",
+        now: new Date("2026-12-08T06:45:00.000Z"),
+        graceMinutes: 0,
+        state,
+      });
+      expect(zeroGrace.stale).toBe(true);
+      expect(zeroGrace.reason).toBe("stale");
     });
 
     it("business-hours cron: check at the exact cron+grace second (08:10:00.000 CET = 07:45:00.000 + 25m) alerts despite strict prev()", async () => {

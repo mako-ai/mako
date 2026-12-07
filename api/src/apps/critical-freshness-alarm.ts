@@ -262,6 +262,7 @@ export function resolveBindingMaxAgeMinutes(
   cron?: string | null,
   timezone?: string | null,
   now: Date = new Date(),
+  graceMinutes: number = getCriticalFreshnessGraceMinutes(),
 ): number {
   const trimmed = cron?.trim();
   if (!trimmed) return baseMaxAgeMinutes;
@@ -271,10 +272,9 @@ export function resolveBindingMaxAgeMinutes(
     const cadenceMinutes = Math.round(
       (second.getTime() - first.getTime()) / 60_000,
     );
-    if (!Number.isFinite(cadenceMinutes) || cadenceMinutes <= 0) {
+    if (!Number.isFinite(cadenceMinutes) || cadenceMinutes <= 60) {
       return baseMaxAgeMinutes;
     }
-    const graceMinutes = Math.max(15, baseMaxAgeMinutes - 60);
     return Math.max(baseMaxAgeMinutes, cadenceMinutes + graceMinutes);
   } catch {
     return baseMaxAgeMinutes;
@@ -291,11 +291,18 @@ export function evaluateCriticalBindingFreshness(
     input.maxAgeMinutes > 0
       ? input.maxAgeMinutes
       : getCriticalFreshnessMaxAgeMinutes();
+  const graceMinutes =
+    input.graceMinutes !== undefined &&
+    Number.isFinite(input.graceMinutes) &&
+    input.graceMinutes >= 0
+      ? input.graceMinutes
+      : getCriticalFreshnessGraceMinutes();
   const maxAgeMinutes = resolveBindingMaxAgeMinutes(
     baseMaxAgeMinutes,
     input.cron,
     input.timezone,
     now,
+    graceMinutes,
   );
 
   const state = input.state;
@@ -360,12 +367,6 @@ export function evaluateCriticalBindingFreshness(
   const trimmedCron = input.cron?.trim();
   if (stale && trimmedCron) {
     try {
-      const graceMinutes =
-        input.graceMinutes !== undefined &&
-        Number.isFinite(input.graceMinutes) &&
-        input.graceMinutes >= 0
-          ? input.graceMinutes
-          : getCriticalFreshnessGraceMinutes();
       const graceMs = graceMinutes * 60_000;
       const prevScheduled = prevCronRunAt(trimmedCron, {
         timezone: input.timezone,
