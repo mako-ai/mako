@@ -49,6 +49,7 @@ import {
 } from "drizzle-orm/pg-core";
 import { users } from "./auth";
 import { workspaces } from "./workspaces";
+import type { RefreshTier } from "../../../apps/refresh-tier";
 
 export const APP_ACCESS_SCOPES = ["private", "workspace"] as const;
 export type AppAccessScope = (typeof APP_ACCESS_SCOPES)[number];
@@ -118,6 +119,7 @@ export interface AppIndexScheduleJson {
   binding: string;
   cron: string;
   timezone?: string;
+  refreshTier?: RefreshTier;
 }
 
 export interface AppIndexBindingTablesJson {

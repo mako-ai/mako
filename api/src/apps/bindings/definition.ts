@@ -7,6 +7,14 @@ import { createHash } from "node:crypto";
 import { type IAppProject } from "../../database/workspace-schema";
 import { globFiles, readFile } from "../worktree.service";
 import { freshenForServe } from "../cloud-repo.service";
+import { APP_MANIFEST, parseAppManifest } from "../app-paths";
+import {
+  parseRefreshTier,
+  resolveRefreshTier,
+  type RefreshTier,
+} from "../refresh-tier";
+
+export { parseRefreshTier, resolveRefreshTier, type RefreshTier };
 
 export interface AppBinding {
   name: string;
@@ -40,6 +48,12 @@ export interface AppBinding {
    * upstream `last_modified_time` no-op gate so every scheduled tick runs it.
    */
   alwaysRefresh?: boolean;
+  /**
+   * Optional refresh tier from `-- tier: critical | standard | low` front
+   * matter. Not part of BindingArtifactIdentity: changing tier must not
+   * invalidate cached Parquet artifacts.
+   */
+  tier?: RefreshTier;
   /** The whole file, front matter included. */
   sql: string;
   /** The executable part: the file with its leading comment block removed. */
@@ -284,11 +298,30 @@ export async function legacyConnectionIds(
 }
 
 /**
+ * Read the app-level default `refreshTier` from `mako.json`.
+ * Best-effort: returns undefined when the manifest is missing, unreadable,
+ * or has no valid `refreshTier` so bad metadata never breaks a build.
+ */
+export async function readAppRefreshTier(
+  project: IAppProject,
+  actorId: string | undefined,
+  at?: string,
+): Promise<RefreshTier | undefined> {
+  try {
+    const raw = await readFile(project, APP_MANIFEST, actorId, at);
+    return parseAppManifest(raw.contents, project.slug ?? "").refreshTier;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Parse a binding file's leading SQL-comment front matter:
  *
  *   -- connection: <workspace connection id>   (required)
  *   -- materialization: parquet                (default)
  *   -- schedule: 0 6 * * *                     (optional, cron)
+ *   -- tier: critical | standard | low         (optional, refresh tier)
  *   -- dbt_project: <id>                       (optional)
  *   -- row_limit: 3000000                      (optional, rows; also 3M)
  *
@@ -427,6 +460,7 @@ export function bindingFromSource(
   const meta = parseBindingFrontMatter(source);
   const connectionId = meta.connection ?? legacyConnectionId;
   if (!connectionId) return null;
+  const tier = parseRefreshTier(meta.tier);
   return {
     name,
     connectionId,
@@ -440,6 +474,7 @@ export function bindingFromSource(
     ...(meta.always_refresh?.toLowerCase() === "true"
       ? { alwaysRefresh: true }
       : {}),
+    ...(tier ? { tier } : {}),
     sql: source,
     code: stripBindingFrontMatter(source),
   };

@@ -41,6 +41,9 @@ export {
   sameBindingDefinition,
   readBindingMaterialization,
   parseBindingFrontMatter,
+  parseRefreshTier,
+  readAppRefreshTier,
+  resolveRefreshTier,
   stripBindingFrontMatter,
   readBindings,
   readBindingsTolerant,
@@ -50,6 +53,7 @@ export type {
   AppBinding,
   BindingArtifactIdentity,
   BindingsReadResult,
+  RefreshTier,
 } from "./bindings/definition";
 export {
   resolveDraftBinding,

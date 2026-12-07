@@ -17,6 +17,7 @@
 import { createHash } from "node:crypto";
 import { Types } from "mongoose";
 import { isHandle } from "./user-handles";
+import { parseRefreshTier, type RefreshTier } from "./refresh-tier";
 
 export const APPS_DIR = "apps";
 /** Workflows live next to apps: `workflows/<name>/workflow.ts`. */
@@ -182,6 +183,8 @@ export interface AppManifest {
   id?: string;
   title: string;
   description?: string;
+  /** Default refresh tier for this app's bindings (`refreshTier` or `refresh_tier`). */
+  refreshTier?: RefreshTier;
   /** Raw parse, for callers that need the rest (entry, bindings, …). */
   raw: Record<string, unknown>;
 }
@@ -214,7 +217,15 @@ export function parseAppManifest(
     typeof raw.id === "string" && isAppId(raw.id)
       ? raw.id.toLowerCase()
       : undefined;
-  return { id, title, description, raw };
+  const refreshTier =
+    parseRefreshTier(raw.refreshTier) ?? parseRefreshTier(raw.refresh_tier);
+  return {
+    id,
+    title,
+    description,
+    ...(refreshTier ? { refreshTier } : {}),
+    raw,
+  };
 }
 
 /**
