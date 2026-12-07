@@ -22,6 +22,7 @@ import {
   appsBindingSchedulerFunction,
 } from "./functions/apps-binding-refresh";
 import { appsLifecycleFunction } from "./functions/apps-lifecycle";
+import { appsCriticalFreshnessAlarmFunction } from "./functions/apps-critical-freshness-alarm";
 import {
   appsBoxIdleSweepFunction,
   appsBoxPausedReaperFunction,
@@ -132,6 +133,7 @@ export function getFunctions() {
         appsBindingSchedulerFunction,
         appsBindingJobSweeperFunction,
         appsLifecycleFunction,
+        appsCriticalFreshnessAlarmFunction,
         appsBoxIdleSweepFunction,
         appsBoxPausedReaperFunction,
         appsDeployReconcileFunction,
@@ -192,6 +194,7 @@ export {
   appsBindingJobSweeperFunction,
   appsBindingSchedulerFunction,
   appsLifecycleFunction,
+  appsCriticalFreshnessAlarmFunction,
   appsBoxIdleSweepFunction,
   appsBoxPausedReaperFunction,
   usageReportingFunction,
