@@ -28,12 +28,27 @@ The image bundles both the API and the pre-built React frontend. The API serves 
 
 The runtime stage runs as the unprivileged `node` user (uid 1000) with no compilers. pnpm comes from the `packageManager` pin, production dependencies are installed with a frozen lockfile in a separate stage, and code is root-owned. The only writable in-image path is `api/.data`, the default for the filesystem artifact store; mount a volume there (or use GCS) if you rely on it.
 
-CI (`deploy-app.yml`) builds once on the runner with `pnpm run build:ci`, then packages with `USE_PREBUILT=1` and BuildKit registry cache so apt/dbt/pnpm layers are reused across deploys.
+CI (`deploy-k8s-prod.yml`) builds once on the runner with `pnpm run build:ci`, then packages with `USE_PREBUILT=1` and BuildKit registry cache so apt/dbt/pnpm layers are reused across deploys.
 
 ### Docker Compose (Development)
 
+`docker-compose.yml` runs the whole local stack with no external cloud accounts. Copy `.env.local.example` to `.env` to point Mako at it.
+
+| Service             | Port / URL                | Notes                                      |
+| ------------------- | ------------------------- | ------------------------------------------ |
+| `postgres-platform` | `localhost:5433`          | PostgreSQL 18 + pgvector (user/pass/db `mako`) |
+| `mongo`             | `localhost:27017`         | MongoDB 7 as a single-node `rs0` replica set |
+| `valkey`            | `localhost:6379`          | Redis-compatible; set `REDIS_URL`          |
+| `inngest`           | http://localhost:8288     | Self-hosted Inngest UI/API                 |
+| `notebook-kernel`   | http://localhost:8888     | Jupyter Kernel Gateway for notebook cells  |
+
+Optional profiles:
+
+- `workflows`: Hatchet Lite (http://localhost:8086) plus the workflow worker. `docker compose --profile workflows up -d`
+- `app`: the containerized Mako API and web UI on http://localhost:8080, with no local Node or pnpm needed. `docker compose --profile app up -d`
+
 ```bash
-# Start the notebook kernel and local platform Postgres
+# Start local dependencies
 pnpm run docker:up
 
 # Stop
@@ -43,7 +58,15 @@ pnpm run docker:down
 pnpm run docker:clean
 ```
 
+## Self-Hosted Kubernetes
+
+`deploy/k8s/` holds manifests for running the full stack on any Kubernetes cluster with no proprietary cloud dependencies: CloudNativePG PostgreSQL with PgBouncer, Valkey, MongoDB (Percona operator), Hatchet, self-hosted Inngest and the Mako API (2 replicas, `/health` probe). Apply them in order (`00-namespace.yaml` through `06-mako-api.yaml`). See `deploy/k8s/README.md` for the step-by-step install.
+
+`deploy/k8s/previews/preview-template.yaml` is the template for ephemeral per-PR previews.
+
 ## Google Cloud Run
+
+> **Legacy path.** Production and PR previews now run on the self-hosted Kubernetes stack (`deploy-k8s-prod.yml` on push to `master`, `preview-k8s.yml` per PR). The Cloud Run GitHub workflow (`deploy-app.yml`) was removed in #1609, so `deploy.sh` below is the only remaining Cloud Run path and runs by hand.
 
 Mako includes a deploy script for Cloud Run:
 
@@ -122,7 +145,72 @@ Three guards keep one noisy caller from taking an instance down:
 
 ### BigQuery Cost Attribution
 
-Mako runs every BigQuery job as one service account, so `INFORMATION_SCHEMA.JOBS` cannot split cost by user. Each job therefore carries `mako_*` labels: `mako_source` (`app_binding`, `console`, `adhoc`, `export`, `scheduled_query`, `agent`, `notebook`, `workflow`, `cdc`, `flow`, `metadata`, `connection_test` or `other`) and `mako_workspace`, plus `mako_app`, `mako_binding`, `mako_trigger`, `mako_user`, `mako_console`, `mako_flow`, `mako_table`, `mako_chat` and `mako_tool` where they apply. Group `INFORMATION_SCHEMA.JOBS` by these labels to see what an app refresh, a CDC MERGE or an agent query costs. Values are lowercased, any other character becomes `_`, and they are cut at 63 characters (BigQuery's label rules). The local BigQuery emulator gets no labels.
+Mako runs every BigQuery job as one service account, so `INFORMATION_SCHEMA.JOBS` cannot split cost by user. Each job therefore carries `mako_*` labels: `mako_source` (`app_binding`, `console`, `adhoc`, `export`, `scheduled_query`, `agent`, `notebook`, `workflow`, `cdc`, `flow`, `metadata`, `connection_test` or `other`) and `mako_workspace`, plus `mako_app`, `mako_binding`, `mako_trigger`, `mako_user`, `mako_console`, `mako_flow`, `mako_table`, `mako_chat` and `mako_tool` where they apply. Group `INFORMATION_SCHEMA.JOBS` by these labels to see what an app refresh, a CDC MERGE or an agent query costs. Values are lowercased, any other character becomes `_`, and they are cut at 63 characters (BigQuery's label rules). Jobs also carry `mako_priority` (`interactive` or `batch`) and `mako_env` (from `MAKO_ENV`, else `NODE_ENV`, omitted when neither is set), and dbt runs use the `dbt` and `dbt_defer` sources. The local BigQuery emulator gets no labels.
+
+### BigQuery Job Priority & Reservations
+
+Interactive work (consoles, notebooks, the agent, MCP, ad-hoc queries, viewer/preview/manual/publish app refreshes, manual and agent dbt runs) runs at `INTERACTIVE` priority. Background work defaults to `BATCH`, so it yields to people's queries on shared reservations: sync and CDC writes, **scheduled** app binding refreshes, and scheduled or CI dbt runs. A `BATCH` job that stays queued in `PENDING` longer than `BQ_BATCH_PENDING_MAX_WAIT_MS` (default 10 minutes, max 6 hours) is cancelled and the query fails with a "BATCH query still queued" error.
+
+| Variable                         | Default       | Purpose                                                                                     |
+| -------------------------------- | ------------- | ------------------------------------------------------------------------------------------- |
+| `BQ_SYNC_WRITE_PRIORITY`         | `BATCH`       | Sync/CDC writes. Set `INTERACTIVE` to roll back.                                            |
+| `BQ_BINDING_SCHEDULED_PRIORITY`  | `BATCH`       | Scheduled app binding refreshes. Set `INTERACTIVE` to roll back.                            |
+| `BQ_DBT_SCHEDULED_PRIORITY`      | `BATCH`       | Scheduled and CI dbt runs. Set `INTERACTIVE` to roll back.                                  |
+| `BQ_DBT_PRIORITY`                | unset         | `BATCH` or `INTERACTIVE` overrides the priority of every dbt run.                           |
+| `BQ_BATCH_RESERVATION`           | unset         | Reservation for `BATCH` jobs (`projects/{project}/locations/{location}/reservations/{name}`, or `none` for on-demand). |
+| `BQ_INTERACTIVE_RESERVATION`     | unset         | Same, for `INTERACTIVE` jobs.                                                               |
+
+A BigQuery connection can override the reservation with the `batch_reservation`, `interactive_reservation` or `reservation` field. Precedence: the tier-specific connection field (`batch_reservation` or `interactive_reservation`), then the connection's `reservation`, then the env var.
+
+### Connector boxes on Kubernetes
+
+Workspace connectors (folder connectors that run in a sandbox) execute in a "box". By default boxes are E2B sandboxes (`CONNECTOR_BOX_PROVIDER` unset or `e2b`, delegating to `APPS_SANDBOX_PROVIDER`). Set `CONNECTOR_BOX_PROVIDER=k8s` to run them as in-cluster gVisor pods instead. The API creates the pods and talks to a small runner in each one directly over the cluster network, authenticating with a per-pod HMAC token derived from `CONNECTOR_BOX_AUTH_SECRET`.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `CONNECTOR_BOX_PROVIDER` | `e2b` | `k8s` turns on in-cluster pods |
+| `CONNECTOR_BOX_AUTH_SECRET` | none | **Required in k8s mode** (for example `openssl rand -hex 32`). Boxes cannot start without it |
+| `CONNECTOR_BOX_IMAGE` | none | Box image, built from `deploy/connectors/box` by `connector-box-image.yml` and published as `connector-box` |
+| `CONNECTOR_BOX_NAMESPACE` | `mako-connectors` | Namespace for box pods |
+| `CONNECTOR_BOX_RUNTIME_CLASS` | `gvisor` | Pod runtime class |
+| `CONNECTOR_BOX_NODE_SELECTOR` | `gvisor=true,node-role.mako.ai/baremetal=true` | `key=value,...` node selector |
+| `CONNECTOR_BOX_IMAGE_PULL_SECRET` | `gcp-gar-pull` | Image pull secret name (comma-separated list; empty or `none` for no secret) |
+| `CONNECTOR_BOX_PORT` | `8090` | Runner port inside the pod |
+| `CONNECTOR_BOX_READY_TIMEOUT_MS` | `60000` | How long to wait for a pod to become ready |
+| `CONNECTOR_BOX_MAX_AGE_SECONDS` | `21600` (6h) | Pod `activeDeadlineSeconds`; idle sync and build pods are recreated 30 minutes before it |
+| `CONNECTOR_BOX_CPU_REQUEST` / `CONNECTOR_BOX_CPU_LIMIT` | `250m` / `2` | Pod CPU |
+| `CONNECTOR_BOX_MEMORY_REQUEST` / `CONNECTOR_BOX_MEMORY_LIMIT` | `512Mi` / `2Gi` | Pod memory |
+| `CONNECTOR_BOX_EPHEMERAL_STORAGE_LIMIT` | `4Gi` | Scratch disk limit |
+| `CONNECTOR_BOX_EGRESS_BANDWIDTH` / `CONNECTOR_BOX_INGRESS_BANDWIDTH` | `50M` / `100M` | Pod bandwidth caps |
+
+The API authenticates to Kubernetes with its in-cluster ServiceAccount, so it needs permission to manage pods in the box namespace.
+
+### App sandboxes on Kubernetes
+
+App sandboxes (the per-person working copy, terminal and Vite dev server behind [Apps](/apps/)) run on E2B by default. Set `APPS_SANDBOX_PROVIDER=k8s` to run them as in-cluster gVisor pods instead. Each session gets a pod plus a persistent volume claim (OpenEBS ZFS) that holds `/workspace`. The API talks to a small runner in each pod directly over the cluster network, authenticating with a per-pod token derived from `APPS_SANDBOX_AUTH_SECRET`.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `APPS_SANDBOX_PROVIDER` | `e2b` | `k8s` turns on in-cluster pods (`local` is for development only) |
+| `APPS_SANDBOX_AUTH_SECRET` | none | **Required in k8s mode** (for example `openssl rand -hex 32`). Also signs preview URLs |
+| `APPS_SANDBOX_IMAGE` | none | **Required in k8s mode.** Built from `deploy/apps/sandbox` by `apps-sandbox-image.yml` |
+| `APPS_SANDBOX_NAMESPACE` | `mako-sandboxes` | Namespace for sandbox pods and PVCs |
+| `APPS_SANDBOX_RUNTIME_CLASS` | `gvisor` | Pod runtime class (empty or `none` for the cluster default) |
+| `APPS_SANDBOX_NODE_SELECTOR` | `gvisor=true,node-role.mako.ai/baremetal=true` | `key=value,...` node selector (empty or `none` for dev clusters) |
+| `APPS_SANDBOX_IMAGE_PULL_SECRET` | `gcp-gar-pull` | Image pull secret name (comma-separated list; empty or `none` for no secret) |
+| `APPS_SANDBOX_STORAGE_CLASS` | `openebs-zfs-pg` | Storage class for the workspace PVC |
+| `APPS_SANDBOX_PVC_SIZE` | `2Gi` | Workspace PVC size |
+| `APPS_SANDBOX_PVC_TTL_DAYS` | `14` | A PVC with no pod, unused for this long, is garbage-collected |
+| `APPS_SANDBOX_PORT` | `8090` | Runner port inside the pod |
+| `APPS_SANDBOX_READY_TIMEOUT_MS` | `60000` | How long to wait for a pod to become ready |
+| `APPS_SANDBOX_MAX_AGE_SECONDS` | `21600` (6h) | Pod `activeDeadlineSeconds` |
+| `APPS_SANDBOX_CPU_REQUEST` / `APPS_SANDBOX_CPU_LIMIT` | `250m` / `2` | Pod CPU |
+| `APPS_SANDBOX_MEMORY_REQUEST` / `APPS_SANDBOX_MEMORY_LIMIT` | `512Mi` / `2Gi` | Pod memory |
+| `APPS_SANDBOX_EPHEMERAL_STORAGE_LIMIT` | `4Gi` | Scratch disk limit |
+| `APPS_SANDBOX_EGRESS_BANDWIDTH` / `APPS_SANDBOX_INGRESS_BANDWIDTH` | `50M` / `100M` | Pod bandwidth caps |
+| `APPS_SANDBOX_PREVIEW_BASE_URL` | unset | Public base URL of the API (for example `https://app.mako.ai`). Browsers then reach the Vite preview through `<base>/api/apps-sandbox-preview/<signed-token>/` (HTTP and HMR WebSocket). Unset, previews use the pod's internal address, which only works inside the cluster |
+
+Pausing a sandbox deletes only the pod; the PVC stays, so `/workspace` survives the next resume. The idle sweep (`APPS_BOX_IDLE_SWEEP`, `APPS_BOX_IDLE_MINUTES`) works the same as on E2B. With `APPS_BOX_REAPER` set to `dryrun` or `on`, the hourly job garbage-collects old PVCs by `APPS_SANDBOX_PVC_TTL_DAYS` instead of deleting sessions by `APPS_BOX_PAUSED_RETENTION_DAYS`. The preview proxy strips `Set-Cookie` and `WWW-Authenticate` headers and serves previews with a sandboxing CSP. The API needs a ServiceAccount that can manage pods and PVCs in the sandbox namespace.
 
 ### LLM Observability (Langfuse)
 
@@ -146,6 +234,10 @@ Only Langfuse/GenAI/LLM spans are exported — unrelated HTTP and database spans
 are filtered out and never count toward billable units. A defensive redaction
 pass strips connection strings, bearer tokens, provider API keys, and card
 numbers before any trace leaves the process.
+
+### Distributed tracing (OTLP / Grafana Tempo)
+
+Tracing starts when either the Langfuse keys or `OTEL_EXPORTER_OTLP_ENDPOINT` is set. With the OTLP endpoint set, Mako also posts spans as OTLP/HTTP JSON to `<endpoint>/v1/traces`, for example to Grafana Tempo, alongside Langfuse (if configured). Optional: `SERVICE_NAME` (default `mako-api`) and `LANGFUSE_RELEASE` (release label on Langfuse traces). MCP tool calls are traced too.
 
 ### Artifact Storage
 
