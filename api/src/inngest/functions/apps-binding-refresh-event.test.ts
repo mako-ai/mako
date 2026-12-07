@@ -65,6 +65,7 @@ import {
 } from "../../apps/bindings.service";
 import { checkBindingFreshness } from "../../apps/binding-freshness";
 import { resolveBigQueryJobPriority } from "../../services/bigquery-job-priority";
+import { currentQueryLabels } from "../../services/bigquery-labels";
 import {
   AFTER_PUBLISH_MAX_ATTEMPTS,
   APPS_BINDING_MATERIALIZE_EVENT,
@@ -179,6 +180,25 @@ describe("runBindingMaterializeEvent", () => {
     await runBindingMaterializeEvent(afterPublish);
 
     expect(seenPriorities).toEqual(["BATCH", "INTERACTIVE"]);
+  });
+
+  it("labels trigger === 'open_refresh' with mako_trigger=open_refresh and bypasses the cron moot gate", async () => {
+    state.artifactReady = true;
+    state.bindingState = {
+      history: [{ at: new Date(), status: "ready" }],
+    };
+    let seenLabels: Record<string, string> = {};
+    vi.mocked(materializeAppBinding).mockImplementationOnce(async () => {
+      seenLabels = currentQueryLabels();
+      return { rowCount: 7 } as never;
+    });
+
+    await expect(
+      runBindingMaterializeEvent({ ...scheduled, trigger: "open_refresh" }),
+    ).resolves.toEqual({ ok: true, rowCount: 7 });
+
+    expect(seenLabels.mako_trigger).toBe("open_refresh");
+    expect(checkBindingFreshness).toHaveBeenCalledTimes(1);
   });
 
   it("skips a binding that is gone at that commit", async () => {

@@ -5,6 +5,7 @@
  */
 import { parseEntityId } from "../database/pg/id-codec";
 import { appsMetadataRepo } from "../repositories/apps-metadata";
+import { triggerLowTierOnOpenRefreshes } from "./low-tier-on-open";
 
 /**
  * Someone opened the app: resume its paused binding schedules and cancel a
@@ -17,6 +18,7 @@ export async function onAppOpened(
 ): Promise<void> {
   if (!parseEntityId(workspaceId)) return;
   await appsMetadataRepo.clearStaleAndPausedOnOpen(workspaceId, appId);
+  void triggerLowTierOnOpenRefreshes(workspaceId, appId);
 }
 
 /**
