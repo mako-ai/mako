@@ -46,16 +46,18 @@ import { isBindingArtifactReady } from "../../apps/deployment.service";
 import { PUBLISH_ACTOR } from "../../apps/worktree.service";
 import { isResourceExhaustedError } from "../../databases/retry";
 import { asScheduledBinding } from "../../services/bigquery-job-priority";
+import { withQueryLabels } from "../../services/bigquery-labels";
 
 import {
   APPS_BINDING_MATERIALIZE_CONCURRENCY,
+  APPS_BINDING_MATERIALIZE_EVENT,
   APPS_BINDING_MATERIALIZE_SINGLETON,
   APPS_BINDING_MATERIALIZE_THROTTLE,
 } from "./apps-binding-concurrency";
 
 const log = loggers.inngest();
 
-export const APPS_BINDING_MATERIALIZE_EVENT = "apps/binding.materialize";
+export { APPS_BINDING_MATERIALIZE_EVENT };
 
 /** Default spread window (10 minutes) for staggering scheduled binding ticks. */
 export const DEFAULT_BINDING_STAGGER_MS = 10 * 60 * 1000;
@@ -89,7 +91,7 @@ export function bindingStaggerOffsetMs(
   return digest.readUInt32BE(0) % spreadWindowMs;
 }
 
-interface MaterializeEventData {
+export interface MaterializeEventData {
   workspaceId: string;
   projectId: string;
   binding: string;
@@ -105,6 +107,8 @@ interface MaterializeEventData {
   release?: number;
   /** The one retry of a scheduled build the warehouse ran out of resources on. */
   resourceRetry?: boolean;
+  /** Why this background refresh was queued (`open_refresh` for `low` tier). */
+  trigger?: "schedule" | "open_refresh";
 }
 
 /**
@@ -133,6 +137,64 @@ export function isBindingDueAt(
     lastRunAt: lastAttempt ?? state?.lastMaterializedAt ?? null,
     now,
   });
+}
+
+/**
+ * Filter indexed app schedules to the bindings due on the 15-minute background
+ * cron tick. Bindings tagged `refreshTier === "low"` are skipped here — they
+ * refresh on app open via `triggerLowTierOnOpenRefreshes` instead.
+ */
+export async function findDueScheduledBindings(
+  scheduled: ReadonlyArray<{
+    workspaceId: string;
+    appId: string;
+    schedules: AppIndexScheduleJson[];
+  }>,
+  options?: {
+    now?: Date;
+    readBindingState?: typeof getBindingState;
+  },
+): Promise<MaterializeEventData[]> {
+  const readState = options?.readBindingState ?? getBindingState;
+  const out: MaterializeEventData[] = [];
+  for (const entry of scheduled) {
+    const projectId = entry.appId;
+    const workspaceId = entry.workspaceId.toString();
+    for (const schedule of entry.schedules) {
+      if (schedule.refreshTier === "low") {
+        continue;
+      }
+      const binding = {
+        schedule: schedule.cron,
+        timezone: schedule.timezone,
+      };
+      try {
+        if (
+          !isBindingDueAt(
+            binding,
+            await readState(projectId, schedule.binding, workspaceId),
+            options?.now,
+          )
+        ) {
+          continue;
+        }
+      } catch (error) {
+        log.warn("Invalid binding schedule", {
+          projectId,
+          binding: schedule.binding,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        continue;
+      }
+      out.push({
+        workspaceId,
+        projectId,
+        binding: schedule.binding,
+        key: `${projectId}:${schedule.binding}`,
+      });
+    }
+  }
+  return out;
 }
 
 export const appsBindingSchedulerFunction = inngest.createFunction(
@@ -191,43 +253,9 @@ export const appsBindingSchedulerFunction = inngest.createFunction(
       schedules: AppIndexScheduleJson[];
     }>;
 
-    const due = await step.run("find-due-bindings", async () => {
-      const out: MaterializeEventData[] = [];
-      for (const entry of scheduled) {
-        const projectId = entry.appId;
-        const workspaceId = entry.workspaceId.toString();
-        for (const schedule of entry.schedules) {
-          const binding = {
-            schedule: schedule.cron,
-            timezone: schedule.timezone,
-          };
-          try {
-            if (
-              !isBindingDueAt(
-                binding,
-                await getBindingState(projectId, schedule.binding, workspaceId),
-              )
-            ) {
-              continue;
-            }
-          } catch (error) {
-            log.warn("Invalid binding schedule", {
-              projectId,
-              binding: schedule.binding,
-              error: error instanceof Error ? error.message : String(error),
-            });
-            continue;
-          }
-          out.push({
-            workspaceId,
-            projectId,
-            binding: schedule.binding,
-            key: `${projectId}:${schedule.binding}`,
-          });
-        }
-      }
-      return out;
-    });
+    const due = await step.run("find-due-bindings", () =>
+      findDueScheduledBindings(scheduled),
+    );
 
     if (due.length > 0) {
       const now = Date.now();
@@ -361,6 +389,7 @@ async function queueResourceRetry(data: MaterializeEventData): Promise<void> {
         binding: data.binding,
         key: data.key,
         resourceRetry: true,
+        ...(data.trigger ? { trigger: data.trigger } : {}),
       } satisfies MaterializeEventData,
       ts: now + RESOURCE_RETRY_DELAY_MS,
     });
@@ -466,6 +495,7 @@ export async function runBindingMaterializeEvent(
       !afterPublish && !data.resourceRetry
         ? await getBindingState(projectId, name, data.workspaceId || undefined)
         : null;
+    const isOpenRefresh = data.trigger === "open_refresh";
     const moot = afterPublish
       ? await isBindingArtifactReady(binding, { projectId, sha: at ?? "main" })
       : data.resourceRetry
@@ -474,7 +504,9 @@ export async function runBindingMaterializeEvent(
             name,
             data.workspaceId || undefined,
           )
-        : await isScheduledBuildMoot(projectId, binding, bindingState);
+        : isOpenRefresh
+          ? false
+          : await isScheduledBuildMoot(projectId, binding, bindingState);
     if (moot) return { skipped: "not-due" };
     // Smart-refresh no-op gate for scheduled builds (never skips afterPublish
     // or resourceRetry): if every upstream BigQuery base table is unchanged
@@ -526,13 +558,18 @@ export async function runBindingMaterializeEvent(
     // Scheduled background refreshes run at BigQuery BATCH priority so they
     // yield to interactive queries and can use idle capacity. After-publish
     // refreshes stay INTERACTIVE because viewers are waiting on the new deploy.
-    const runMaterialize = () =>
-      materializeAppBinding(
-        project,
-        name,
-        afterPublish ? PUBLISH_ACTOR : "scheduler",
-        { at, binding },
-      );
+    const runMaterialize = () => {
+      const execute = () =>
+        materializeAppBinding(
+          project,
+          name,
+          afterPublish ? PUBLISH_ACTOR : "scheduler",
+          { at, binding },
+        );
+      return isOpenRefresh
+        ? withQueryLabels({ mako_trigger: "open_refresh" }, execute)
+        : execute();
+    };
     const result = afterPublish
       ? await runMaterialize()
       : await asScheduledBinding(runMaterialize);

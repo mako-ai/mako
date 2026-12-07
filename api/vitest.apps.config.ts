@@ -39,6 +39,8 @@ export default defineConfig({
       "src/apps/refresh-tier.test.ts",
       // 15-minute critical binding freshness alarm (age > 75m + Slack webhook cooldown).
       "src/apps/critical-freshness-alarm.test.ts",
+      // Low-tier on-open background refresh (60m cooldown + burst & recent-attempt guards).
+      "src/apps/low-tier-on-open.test.ts",
       "src/apps/env.service.test.ts",
       "src/apps/cloud-repo.service.test.ts",
       // Concurrent restores of one repo: 0 errors, one valid mirror.

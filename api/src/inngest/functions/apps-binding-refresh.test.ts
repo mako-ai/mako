@@ -1,7 +1,9 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AppBindingStateDoc } from "../../apps/bindings.service";
 import {
   DEFAULT_BINDING_STAGGER_MS,
   bindingStaggerOffsetMs,
+  findDueScheduledBindings,
   getBindingStaggerWindowMs,
   isBindingDueAt,
 } from "./apps-binding-refresh";
@@ -118,5 +120,64 @@ describe("bindingStaggerOffsetMs (deterministic jitter)", () => {
 
     process.env.APPS_BINDING_STAGGER_MS = "not-a-number";
     expect(getBindingStaggerWindowMs()).toBe(DEFAULT_BINDING_STAGGER_MS);
+  });
+});
+
+describe("findDueScheduledBindings (refreshTier filtering)", () => {
+  it("skips refreshTier === 'low' on the 15-min background cron while enqueuing critical, standard, and unset", async () => {
+    const readBindingState = vi.fn<
+      (
+        projectId: string,
+        binding: string,
+        workspaceId?: string,
+      ) => Promise<AppBindingStateDoc | null>
+    >(async () => null);
+
+    const due = await findDueScheduledBindings(
+      [
+        {
+          workspaceId: "ws-1",
+          appId: "app-1",
+          schedules: [
+            { binding: "crit", cron: "0 * * * *", refreshTier: "critical" },
+            { binding: "std", cron: "0 3 * * *", refreshTier: "standard" },
+            { binding: "unset", cron: "0 4 * * *" },
+            { binding: "low_only", cron: "*/15 * * * *", refreshTier: "low" },
+          ],
+        },
+      ],
+      {
+        now: at("2026-08-31T10:00:00Z"),
+        readBindingState,
+      },
+    );
+
+    expect(due).toEqual([
+      {
+        workspaceId: "ws-1",
+        projectId: "app-1",
+        binding: "crit",
+        key: "app-1:crit",
+      },
+      {
+        workspaceId: "ws-1",
+        projectId: "app-1",
+        binding: "std",
+        key: "app-1:std",
+      },
+      {
+        workspaceId: "ws-1",
+        projectId: "app-1",
+        binding: "unset",
+        key: "app-1:unset",
+      },
+    ]);
+    // Low-tier binding should not even read binding state during the cron scan.
+    expect(readBindingState).toHaveBeenCalledTimes(3);
+    expect(readBindingState).not.toHaveBeenCalledWith(
+      "app-1",
+      "low_only",
+      "ws-1",
+    );
   });
 });

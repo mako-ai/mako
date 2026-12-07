@@ -23,6 +23,8 @@
  */
 import type { ConcurrencyOption } from "inngest/types";
 
+export const APPS_BINDING_MATERIALIZE_EVENT = "apps/binding.materialize";
+
 export const APPS_BINDING_GLOBAL_CONCURRENCY: ConcurrencyOption = {
   scope: "env" as const,
   key: '"apps-binding-global"',
