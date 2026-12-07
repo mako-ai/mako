@@ -36,7 +36,7 @@ export const DEFAULT_CRITICAL_FRESHNESS_MAX_AGE_MINUTES = 75;
  * workspace concurrency queueing and BQ runtime so normal morning ticks never
  * false-alarm.
  */
-export const DEFAULT_CRITICAL_FRESHNESS_GRACE_MINUTES = 25;
+export const DEFAULT_CRITICAL_FRESHNESS_GRACE_MINUTES = 35;
 
 /** Default per-binding webhook cooldown (minutes) to prevent alert spam. */
 export const DEFAULT_FRESHNESS_ALERT_COOLDOWN_MINUTES = 60;
@@ -77,7 +77,7 @@ export function getCriticalFreshnessMaxAgeMinutes(): number {
 
 /**
  * Read `APPS_CRITICAL_FRESHNESS_GRACE_MINUTES` (non-negative finite number,
- * default 25). Invalid values safely fall back to the default.
+ * default 35). Invalid values safely fall back to the default.
  */
 export function getCriticalFreshnessGraceMinutes(): number {
   const raw = process.env.APPS_CRITICAL_FRESHNESS_GRACE_MINUTES;
@@ -359,7 +359,7 @@ export function evaluateCriticalBindingFreshness(
 
   // If the binding has a valid cron, check whether it actually missed its most
   // recent scheduled occurrence (prevCronRunAt) beyond the configured grace
-  // window (`APPS_CRITICAL_FRESHNESS_GRACE_MINUTES`, default 25m). This
+  // window (`APPS_CRITICAL_FRESHNESS_GRACE_MINUTES`, default 35m). This
   // prevents business-hours crons (e.g. `45 7-19 * * *` Europe/Zurich) from
   // false-positiving overnight after their 19:45 run succeeded, while still
   // alerting promptly when a scheduled run is missed.

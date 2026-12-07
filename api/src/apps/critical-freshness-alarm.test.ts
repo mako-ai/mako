@@ -634,10 +634,10 @@ describe("critical-freshness-alarm", () => {
       ).toBe(75);
       expect(
         resolveBindingMaxAgeMinutes(75, "0 6 * * *", "UTC", BASE_NOW),
-      ).toBe(1465);
+      ).toBe(1475);
       expect(
         resolveBindingMaxAgeMinutes(75, "0 6 * * 1", "UTC", BASE_NOW),
-      ).toBe(10105);
+      ).toBe(10115);
       expect(
         resolveBindingMaxAgeMinutes(75, "not-a-cron", "UTC", BASE_NOW),
       ).toBe(75);
@@ -681,8 +681,8 @@ describe("critical-freshness-alarm", () => {
           }
           if (binding === "intl_calls_broken_daily") {
             return {
-              lastMaterializedAt: minutesAgo(1470),
-              history: [{ at: minutesAgo(1470), status: "ready" }],
+              lastMaterializedAt: minutesAgo(1480),
+              history: [{ at: minutesAgo(1480), status: "ready" }],
             };
           }
           return {
@@ -695,8 +695,8 @@ describe("critical-freshness-alarm", () => {
       expect(result.checked).toBe(3);
       expect(result.stale).toHaveLength(1);
       expect(result.stale[0]?.binding).toBe("intl_calls_broken_daily");
-      expect(result.stale[0]?.maxAgeMinutes).toBe(1465);
-      expect(result.stale[0]?.ageMinutes).toBe(1470);
+      expect(result.stale[0]?.maxAgeMinutes).toBe(1475);
+      expect(result.stale[0]?.ageMinutes).toBe(1480);
     });
 
     it("business-hours cron (45 7-19 * * * Europe/Zurich): raises 0 alerts overnight after 19:45 CET success", async () => {
@@ -731,11 +731,11 @@ describe("critical-freshness-alarm", () => {
       expect(overnight.stale).toHaveLength(0);
     });
 
-    it("business-hours cron (45 7-19 * * * Europe/Zurich): missed 07:45 CET run stays quiet at 08:00 CET and alerts by 08:15 CET (25m grace)", async () => {
+    it("business-hours cron (45 7-19 * * * Europe/Zurich): missed 07:45 CET run stays quiet at 08:15 CET and alerts by 08:20+ CET (35m grace)", async () => {
       expect(getCriticalFreshnessGraceMinutes()).toBe(
         DEFAULT_CRITICAL_FRESHNESS_GRACE_MINUTES,
       );
-      expect(DEFAULT_CRITICAL_FRESHNESS_GRACE_MINUTES).toBe(25);
+      expect(DEFAULT_CRITICAL_FRESHNESS_GRACE_MINUTES).toBe(35);
 
       const scheduleEntry: ScheduledAppIndexEntry = {
         workspaceId: "ws-1",
@@ -761,9 +761,9 @@ describe("critical-freshness-alarm", () => {
         ],
       };
 
-      // At 08:00 CET (07:00Z, 15m after 07:45 CET): still within 25m grace -> 0 alert.
+      // At 08:15 CET (07:15Z, 30m after 07:45 CET): still within 35m grace -> 0 alert.
       const withinGrace = await checkCriticalAppsFreshness({
-        now: new Date("2026-12-08T07:00:00.000Z"),
+        now: new Date("2026-12-08T07:15:00.000Z"),
         dryRun: true,
         logger: makeLogger(),
         listSchedules: async () => [scheduleEntry],
@@ -772,9 +772,9 @@ describe("critical-freshness-alarm", () => {
       });
       expect(withinGrace.stale).toHaveLength(0);
 
-      // At 08:15 CET (07:15Z, 30m after 07:45 CET): past 25m grace -> alerts.
+      // At 08:20 CET (07:20Z, 35m after 07:45 CET) / 08:30 CET tick: past 35m grace -> alerts.
       const missedMorning = await checkCriticalAppsFreshness({
-        now: new Date("2026-12-08T07:15:00.000Z"),
+        now: new Date("2026-12-08T07:30:00.000Z"),
         dryRun: true,
         logger: makeLogger(),
         listSchedules: async () => [scheduleEntry],
@@ -786,7 +786,7 @@ describe("critical-freshness-alarm", () => {
       expect(missedMorning.stale[0]?.binding).toBe("intl_offers_recent");
     });
 
-    it("business-hours cron (45 7-19 * * * Europe/Zurich): 07:45 CET run that started and failed alerts by 08:15 CET", async () => {
+    it("business-hours cron (45 7-19 * * * Europe/Zurich): 07:45 CET run that started and failed alerts by 08:20+ CET", async () => {
       const scheduleEntry: ScheduledAppIndexEntry = {
         workspaceId: "ws-1",
         appId: "app-1",
@@ -802,7 +802,7 @@ describe("critical-freshness-alarm", () => {
       };
 
       const failedMorning = await checkCriticalAppsFreshness({
-        now: new Date("2026-12-08T07:15:00.000Z"),
+        now: new Date("2026-12-08T07:30:00.000Z"),
         dryRun: true,
         logger: makeLogger(),
         listSchedules: async () => [scheduleEntry],
@@ -825,7 +825,7 @@ describe("critical-freshness-alarm", () => {
       expect(failedMorning.stale[0]?.lastError).toBe("BigQuery timeout");
     });
 
-    it("business-hours cron: check at the exact cron second (06:45:00.000Z = 07:45:00.000 CET) stays fresh under 25m grace and alerts at grace=0 despite strict prev()", async () => {
+    it("business-hours cron: check at the exact cron second (06:45:00.000Z = 07:45:00.000 CET) stays fresh under 35m grace and alerts at grace=0 despite strict prev()", async () => {
       const state = {
         lastMaterializedAt: new Date("2026-12-07T18:46:30.000Z"),
         history: [
@@ -863,7 +863,7 @@ describe("critical-freshness-alarm", () => {
       expect(zeroGrace.reason).toBe("stale");
     });
 
-    it("business-hours cron: check at the exact cron+grace second (08:10:00.000 CET = 07:45:00.000 + 25m) alerts despite strict prev()", async () => {
+    it("business-hours cron: check at the exact cron+grace second (08:20:00.000 CET = 07:45:00.000 + 35m) alerts despite strict prev()", async () => {
       const evaluation = evaluateCriticalBindingFreshness({
         workspaceId: "ws-1",
         projectId: "app-1",
@@ -871,7 +871,7 @@ describe("critical-freshness-alarm", () => {
         binding: "intl_offers_recent",
         cron: "45 7-19 * * *",
         timezone: "Europe/Zurich",
-        now: new Date("2026-12-08T07:10:00.000Z"),
+        now: new Date("2026-12-08T07:20:00.000Z"),
         state: {
           lastMaterializedAt: new Date("2026-12-07T18:46:30.000Z"),
           history: [
