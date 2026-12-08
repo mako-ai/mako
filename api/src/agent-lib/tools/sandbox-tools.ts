@@ -47,6 +47,7 @@ import {
   loadOwnerDirectory,
 } from "../../apps/user-handles.service";
 import { boundRepoDirIfExists } from "../../apps/workspace-repo-required";
+import { guardPnpmExecCommand } from "../../apps/pnpm-exec-guard";
 import {
   BoxPushLockTimeoutError,
   boxCtx,
@@ -654,15 +655,19 @@ export function createSandboxTools({
               let ran: ExecOutcome | undefined;
               let thrown: unknown;
               try {
-                ran = await execInWorktree(handle, command, {
-                  cwd: safeCwd ?? undefined,
-                  timeoutMs:
-                    Math.min(
-                      timeoutSeconds ?? defaultTimeoutSeconds,
-                      maxTimeoutSeconds,
-                    ) * 1000,
-                  pushIfAhead: false,
-                });
+                ran = await execInWorktree(
+                  handle,
+                  guardPnpmExecCommand(command),
+                  {
+                    cwd: safeCwd ?? undefined,
+                    timeoutMs:
+                      Math.min(
+                        timeoutSeconds ?? defaultTimeoutSeconds,
+                        maxTimeoutSeconds,
+                      ) * 1000,
+                    pushIfAhead: false,
+                  },
+                );
               } catch (error) {
                 thrown = error;
               }

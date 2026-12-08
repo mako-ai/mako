@@ -14,7 +14,7 @@ import {
   ensureDevServer,
   isServingApp,
 } from "./dev-server.service";
-import { PNPM_STORE_MATCHES, installCommand } from "./package-manager";
+import { ensureDevDepsShell } from "./pnpm-exec-guard";
 import { mintPreviewGrant, type ViewerIdentity } from "./preview.service";
 import {
   boxIsRunning,
@@ -109,7 +109,7 @@ export async function startDevPreview(
     const logPath = devLogPath(handle);
     const install = await execInWorktree(
       handle,
-      `: > ${logPath}; printf '=== mako dev boot: cd ${handle.appRoot} && vite (Mako launcher: bindings + eyes + HMR host) ===\\n\\n' >> ${logPath}; set -o pipefail; ( ( [ -d node_modules ] && ${PNPM_STORE_MATCHES} ) || ${installCommand()} ) 2>&1 | tee -a ${logPath}`,
+      `: > ${logPath}; printf '=== mako dev boot: cd ${handle.appRoot} && vite (Mako launcher: bindings + eyes + HMR host) ===\\n\\n' >> ${logPath}; set -o pipefail; ${ensureDevDepsShell()} 2>&1 | tee -a ${logPath}`,
       { timeoutMs: 300_000 },
     );
     if (install.exitCode !== 0) {

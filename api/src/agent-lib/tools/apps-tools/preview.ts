@@ -5,7 +5,7 @@ import { tool, type ToolSet } from "ai";
 import { z } from "zod";
 import { buildBrowseModelOutput } from "../browse-model-output";
 import { catchUpLiveBox, appRootFor } from "../../../apps/worktree.service";
-import { ensureDevServer } from "../../../apps/dev-server.service";
+import { startDevPreview } from "../../../apps/sandbox-ops.service";
 import { getArtifactStore } from "../../../services/artifact-store.service";
 import { browseApp, eyesShotKey } from "../../../apps/eyes.service";
 import { publishRealtimeEvent } from "../../../services/realtime.service";
@@ -157,10 +157,15 @@ export function appPreviewTools(ctx: AppsToolContext): ToolSet {
           if (dev !== false) {
             // The same launch the workbench button runs — this call IS the
             // user's click, relayed through their agent (§13.9: starts are
-            // user-initiated; this is one).
-            const preview = await ensureDevServer(handle, {
+            // user-initiated; this is one). Goes through startDevPreview so
+            // missing node_modules and mismatched pnpm storeDirs heal before
+            // Vite launches.
+            const preview = await startDevPreview(handle, {
               restart: restart === true,
             });
+            if (!preview.ok) {
+              return { success: false, error: preview.error };
+            }
             url = preview.url;
             evicted = preview.evicted;
           }
