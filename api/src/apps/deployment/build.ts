@@ -78,23 +78,36 @@ const PUBLISH_DISK_PRUNE_PERCENT = 80;
  * Only the publish box: a user's box holds their running dev servers, and
  * deleting a sibling app's `node_modules` would break them.
  */
+/**
+ * Build the shell script that prunes other apps' build caches when the publish
+ * box disk usage is at or above `PUBLISH_DISK_PRUNE_PERCENT`.
+ *
+ * `-maxdepth 6` covers both `apps/<app>/{node_modules,dist,.vite}` (depth 3)
+ * and `users/<handle>/apps/<app>/{node_modules,dist,.vite}` (depth 5).
+ * Install stamps are removed before `rm -rf` so a timed-out prune can never
+ * leave a half-deleted `node_modules` that still looks fresh.
+ */
+export function publishBoxDiskPruneScript(): string {
+  return [
+    // Other apps = every node_modules/dist/.vite in the repo except this app's own.
+    `top="$(git rev-parse --show-toplevel)"; here="$(pwd -P)"`,
+    `used="$(df -P "$top" | awk 'NR==2 { gsub("%","",$5); print $5 }')"`,
+    `[ "\${used:-0}" -ge ${PUBLISH_DISK_PRUNE_PERCENT} ] || exit 0`,
+    `find "$top" -maxdepth 6 -path '*/node_modules/.mako-installed' ! -path "$here/*" ! -path "$top/.git/*" -delete 2>/dev/null`,
+    `find "$top" -maxdepth 6 -type d \\( -name node_modules -o -name dist -o -name .vite \\) -prune ! -path "$here/*" ! -path "$top/.git/*" -exec rm -rf {} + 2>/dev/null`,
+    `rm -rf "$HOME/.npm/_cacache" "$HOME/.cache" /tmp/mako-build-*.log 2>/dev/null`,
+    `echo pruned`,
+  ].join("\n");
+}
+
 async function prunePublishBoxIfFull(
   handle: WorktreeHandle,
   exec: Parameters<typeof buildApp>[1],
 ): Promise<void> {
   if (handle.doc.userId !== PUBLISH_ACTOR) return;
-  const script = [
-    // Other apps = every node_modules/dist in the repo except this app's own.
-    `top="$(git rev-parse --show-toplevel)"; here="$(pwd -P)"`,
-    `used="$(df -P "$top" | awk 'NR==2 { gsub("%","",$5); print $5 }')"`,
-    `[ "\${used:-0}" -ge ${PUBLISH_DISK_PRUNE_PERCENT} ] || exit 0`,
-    `find "$top" -maxdepth 4 -type d \\( -name node_modules -o -name dist \\) -prune ! -path "$here/*" ! -path "$top/.git/*" -exec rm -rf {} + 2>/dev/null`,
-    `rm -rf "$HOME/.npm/_cacache" "$HOME/.cache" /tmp/mako-build-*.log 2>/dev/null`,
-    `echo pruned`,
-  ].join("\n");
-  const result = await exec(handle, script, { timeoutMs: 60_000 }).catch(
-    () => undefined,
-  );
+  const result = await exec(handle, publishBoxDiskPruneScript(), {
+    timeoutMs: 60_000,
+  }).catch(() => undefined);
   if (result?.stdout.includes("pruned")) {
     logger.warn("Publish box disk nearly full; pruned other apps' builds", {
       workspaceId: handle.doc.workspaceId.toString(),
@@ -196,8 +209,18 @@ export type BuildExec = (
   options: { timeoutMs: number; env?: Record<string, string> },
 ) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
 
-/** Build artifact directories removed from an app folder in the publish box. */
+/** Build output directories removed after upload (keeps warm `node_modules`). */
+export const PUBLISH_BUILD_OUTPUT_TARGETS = ["dist", ".vite"] as const;
+
+/** All build artifact directories removed after a non-superseded failed build. */
 export const PUBLISH_PRUNE_TARGETS = ["node_modules", "dist", ".vite"] as const;
+
+/**
+ * Exit codes produced when a superseding deploy's `publishBoxPrepScript` kills
+ * an older build's processes (`SIGKILL` = 137, `SIGTERM` = 143). Never prune on
+ * these exits so the killed build cannot delete its successor's working files.
+ */
+const SUPERSEDED_EXIT_CODES = new Set([137, 143]);
 
 /**
  * Validate that `appDir` is a non-empty, safe, repo-relative path inside the
@@ -213,22 +236,61 @@ export function validatePublishAppDir(appDir: string): string {
 }
 
 /**
- * Build the POSIX shell command that removes `node_modules` (including
- * `node_modules/.vite`), `dist`, and `.vite` under a validated app directory
- * inside the publish sandbox repo root.
+ * Build the POSIX shell command that removes build artifacts under a validated
+ * app directory inside the publish sandbox repo root.
+ *
+ * - When `appId` is provided, aborts cleanly (`exit 0`) if any process in
+ *   `/proc` currently carries `MAKO_BUILD_APP=<appId>` — preventing a superseded
+ *   deploy from deleting files out from under a newer build of the same app.
+ * - When `includeNodeModules` is true, deletes `node_modules/.mako-installed`
+ *   BEFORE `rm -rf` so a timed-out prune can never leave a half-deleted tree
+ *   that `INSTALL_IS_FRESH` treats as valid.
  */
-export function publishPruneScript(appDir: string): string {
+export function publishPruneScript(
+  appDir: string,
+  options: { includeNodeModules?: boolean; appId?: string } = {},
+): string {
   const safeDir = validatePublishAppDir(appDir);
-  const targets = PUBLISH_PRUNE_TARGETS.map(
-    name => `"$top/"${sh(`${safeDir}/${name}`)}`,
-  ).join(" ");
-  return `top="$(git rev-parse --show-toplevel)" && [ -n "$top" ] && rm -rf -- ${targets}`;
+  const includeNodeModules = options.includeNodeModules ?? false;
+  const targets = (
+    includeNodeModules ? PUBLISH_PRUNE_TARGETS : PUBLISH_BUILD_OUTPUT_TARGETS
+  )
+    .map(name => `"$top/"${sh(`${safeDir}/${name}`)}`)
+    .join(" ");
+
+  const steps: string[] = [];
+  if (options.appId !== undefined) {
+    if (!/^[A-Za-z0-9-]+$/.test(options.appId)) {
+      throw new Error(
+        `Invalid publish appId: ${JSON.stringify(options.appId)}`,
+      );
+    }
+    steps.push(
+      `for p in /proc/[0-9]*; do grep -qzx '${PUBLISH_BUILD_APP_ENV}=${options.appId}' "$p/environ" 2>/dev/null && exit 0; done`,
+    );
+  }
+  const rmParts: string[] = [];
+  if (includeNodeModules) {
+    rmParts.push(
+      `rm -f -- "$top/"${sh(`${safeDir}/node_modules/.mako-installed`)}`,
+    );
+  }
+  rmParts.push(`rm -rf -- ${targets}`);
+  steps.push(
+    `top="$(git rev-parse --show-toplevel)" && [ -n "$top" ] && ${rmParts.join(" && ")}`,
+  );
+  return steps.join("; ");
 }
 
 /**
- * Remove build artifacts (`node_modules`, `dist`, `.vite`) for one app inside
- * the shared publish sandbox (`PUBLISH_ACTOR`) after its static bundle has
- * been uploaded (or after a failed build).
+ * Remove build artifacts for one app inside the shared publish sandbox
+ * (`PUBLISH_ACTOR`).
+ *
+ * By default removes only `dist` and `.vite` (keeping `node_modules` warm so
+ * normal publishes skip `npm install`, while `prunePublishBoxIfFull` bounds
+ * `node_modules` at 80% disk across both `apps/` and `users/<handle>/apps/`).
+ * Pass `{ includeNodeModules: true }` on non-superseded build failures to clear
+ * partial or broken installs.
  *
  * Strictly scoped to `PUBLISH_ACTOR`: a human developer's interactive sandbox
  * keeps its `node_modules` and running dev servers untouched. Best-effort:
@@ -238,11 +300,18 @@ export function publishPruneScript(appDir: string): string {
 export async function prunePublishAppArtifacts(
   handle: WorktreeHandle,
   exec: BuildExec = execInWorktree,
+  options: { includeNodeModules?: boolean } = {},
 ): Promise<boolean> {
   if (handle.doc.userId !== PUBLISH_ACTOR) return false;
+  const rawAppId = handle.project?._id?.toString();
+  const appId =
+    rawAppId && /^[A-Za-z0-9-]+$/.test(rawAppId) ? rawAppId : undefined;
   let script: string;
   try {
-    script = publishPruneScript(handle.appRoot);
+    script = publishPruneScript(handle.appRoot, {
+      includeNodeModules: options.includeNodeModules,
+      appId,
+    });
   } catch (error) {
     logger.warn("Skipping publish sandbox prune: unsafe app directory", {
       workspaceId: handle.doc.workspaceId?.toString(),
@@ -307,7 +376,11 @@ export async function buildApp(
       { timeoutMs: 300_000, env: tag },
     );
     if (install.exitCode !== 0) {
-      await prunePublishAppArtifacts(handle, exec);
+      if (!SUPERSEDED_EXIT_CODES.has(install.exitCode)) {
+        await prunePublishAppArtifacts(handle, exec, {
+          includeNodeModules: true,
+        });
+      }
       return {
         ok: false,
         output: `dependency install failed\n${(install.stdout + install.stderr).slice(-4000)}${timedOutNote(install.exitCode, "dependency install", 300)}`,
@@ -326,15 +399,17 @@ export async function buildApp(
       `set -o pipefail; npm run build -- --base=./ 2>&1 | tee -a ${log}`,
       { timeoutMs: 300_000, env: { ...env, ...tag } },
     );
-    if (build.exitCode !== 0) {
-      await prunePublishAppArtifacts(handle, exec);
+    if (build.exitCode !== 0 && !SUPERSEDED_EXIT_CODES.has(build.exitCode)) {
+      await prunePublishAppArtifacts(handle, exec, {
+        includeNodeModules: true,
+      });
     }
     return {
       ok: build.exitCode === 0,
       output: `${(build.stdout + build.stderr).slice(-6000)}${timedOutNote(build.exitCode, "build", 300)}`,
     };
   } catch (error) {
-    await prunePublishAppArtifacts(handle, exec);
+    await prunePublishAppArtifacts(handle, exec, { includeNodeModules: true });
     throw error;
   }
 }
