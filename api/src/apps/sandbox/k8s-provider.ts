@@ -1563,11 +1563,19 @@ export class K8sAppsSandboxProvider implements SandboxProvider {
     ]);
 
     const attachedPvcs = new Set<string>();
+    const terminalPodsByPvc = new Map<string, V1Pod[]>();
     for (const pod of podList.items ?? []) {
-      if (podIsTerminal(pod)) continue;
+      const terminal = podIsTerminal(pod);
       for (const vol of pod.spec?.volumes ?? []) {
         const claim = vol.persistentVolumeClaim?.claimName;
-        if (claim) attachedPvcs.add(claim);
+        if (!claim) continue;
+        if (terminal) {
+          const list = terminalPodsByPvc.get(claim) ?? [];
+          list.push(pod);
+          terminalPodsByPvc.set(claim, list);
+        } else {
+          attachedPvcs.add(claim);
+        }
       }
     }
 
@@ -1580,7 +1588,21 @@ export class K8sAppsSandboxProvider implements SandboxProvider {
 
     for (const pvc of pvcList.items ?? []) {
       const name = pvc.metadata?.name;
-      if (!name || pvc.metadata?.deletionTimestamp) continue;
+      if (!name) continue;
+      if (pvc.metadata?.deletionTimestamp) {
+        // Self-heal a PVC stuck in Terminating due to a lingering terminal pod.
+        if (!options?.dryRun && !attachedPvcs.has(name)) {
+          for (const pod of terminalPodsByPvc.get(name) ?? []) {
+            const podName = pod.metadata?.name;
+            if (podName) {
+              await this.deletePodOnly(podName, pod.metadata?.uid).catch(
+                () => undefined,
+              );
+            }
+          }
+        }
+        continue;
+      }
       result.scanned += 1;
 
       if (attachedPvcs.has(name)) {
@@ -1607,7 +1629,14 @@ export class K8sAppsSandboxProvider implements SandboxProvider {
       }
 
       // Re-check live pod attachments right before deleting so a concurrent
-      // resume cannot lose its PVC.
+      // resume cannot lose its PVC. Collect any terminal pod still referencing
+      // this PVC so we delete it first — otherwise kubernetes.io/pvc-protection
+      // leaves the PVC stuck in Terminating.
+      const terminalPodsToDelete = new Map<string, string | undefined>();
+      for (const pod of terminalPodsByPvc.get(name) ?? []) {
+        const podName = pod.metadata?.name;
+        if (podName) terminalPodsToDelete.set(podName, pod.metadata?.uid);
+      }
       const sessionKey = pvc.metadata?.annotations?.["mako.ai/session-key"];
       if (sessionKey) {
         const livePod = await this.readPod(sandboxPodName(sessionKey)).catch(
@@ -1617,11 +1646,17 @@ export class K8sAppsSandboxProvider implements SandboxProvider {
           result.kept.push(name);
           continue;
         }
+        if (livePod?.metadata?.name && podIsTerminal(livePod)) {
+          terminalPodsToDelete.set(livePod.metadata.name, livePod.metadata.uid);
+        }
       }
 
       try {
-        await this.deletePvc(name);
-        result.deleted.push(name);
+        for (const [podName, uid] of terminalPodsToDelete) {
+          await this.deletePodOnly(podName, uid);
+        }
+        const deleted = await this.deletePvc(name);
+        if (deleted) result.deleted.push(name);
       } catch (error) {
         result.errors.push({
           pvcName: name,

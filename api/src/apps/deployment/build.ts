@@ -78,19 +78,29 @@ const PUBLISH_DISK_PRUNE_PERCENT = 80;
  * Only the publish box: a user's box holds their running dev servers, and
  * deleting a sibling app's `node_modules` would break them.
  */
+/** Lock file coordinating exclusive 80% disk prunes and shared publish builds. */
+export const PUBLISH_BOX_LOCK_FILE = "/tmp/mako-publish-box.lock";
+
 /**
  * Build the shell script that prunes other apps' build caches when the publish
  * box disk usage is at or above `PUBLISH_DISK_PRUNE_PERCENT`.
  *
- * - Skips pruning when any `MAKO_BUILD_APP=*` process is alive in `/proc` so a
- *   concurrent build in the same publish box cannot lose its `node_modules`.
+ * - Acquires a non-blocking exclusive `flock` on `lockFile` so two builds
+ *   starting together cannot both prune and a prune never overlaps a running
+ *   build holding a shared `flock`.
+ * - Also skips pruning when any `MAKO_BUILD_APP=*` process is alive in `/proc`.
  * - `-maxdepth 7` covers `apps/<app>` (depth 3), `users/<handle>/apps/<app>`
  *   (depth 5), and 1-level nested groups (depth 6); `.mako-installed` uses
  *   `-maxdepth 8` so stamps are always deleted before `rm -rf`.
  */
-export function publishBoxDiskPruneScript(): string {
+export function publishBoxDiskPruneScript(
+  lockFile = PUBLISH_BOX_LOCK_FILE,
+): string {
   return [
-    // Never prune while another build is active in the shared publish box.
+    // Exclusive non-blocking lock: skip immediately if another prune or any
+    // shared-locked build is active in the publish box.
+    `if command -v flock >/dev/null 2>&1; then exec 9>${sh(lockFile)} && flock -x -n 9 || exit 0; fi`,
+    // Belt-and-suspenders: never prune while another tagged build is alive.
     `for p in /proc/[0-9]*; do grep -qz '^${PUBLISH_BUILD_APP_ENV}=' "$p/environ" 2>/dev/null && exit 0; done`,
     // Other apps = every node_modules/dist/.vite in the repo except this app's own.
     `top="$(git rev-parse --show-toplevel)"; here="$(pwd -P)"`,
@@ -360,6 +370,13 @@ export async function buildApp(
   // nothing secret can ever influence a published artifact.
   const env = await resolveAppEnv(handleProject(handle), "build");
   const tag = { [PUBLISH_BUILD_APP_ENV]: handleProject(handle)._id.toString() };
+  // Shared flock in the publish box so an 80% disk prune (exclusive flock -x -n)
+  // never runs concurrently with an install/build, while multiple builds still
+  // run in parallel with each other.
+  const sharedLock =
+    handle.doc.userId === PUBLISH_ACTOR
+      ? `if command -v flock >/dev/null 2>&1; then exec 9>${sh(PUBLISH_BOX_LOCK_FILE)} && flock -s 9; fi; `
+      : "";
   // Fresh log per build; `pipefail` so a failing step's exit code survives the
   // `tee`, and `2>&1 | tee` puts the whole stream both on the wire (for the
   // final payload) and in the file the client tails live.
@@ -377,7 +394,7 @@ export async function buildApp(
       // a "fresh" stamp over a half-written tree (no vite binary) and every
       // later publish skipped the install forever. Stamp-after-success plus
       // rm -rf on miss makes the tree either complete or absent.
-      `set -o pipefail; ( ${INSTALL_IS_FRESH} || (rm -rf node_modules && ${installCommand({ verbose: true })} && touch node_modules/.mako-installed) ) 2>&1 | tee -a ${log}`,
+      `${sharedLock}set -o pipefail; ( ${INSTALL_IS_FRESH} || (rm -rf node_modules && ${installCommand({ verbose: true })} && touch node_modules/.mako-installed) ) 2>&1 | tee -a ${log}`,
       { timeoutMs: 300_000, env: tag },
     );
     if (install.exitCode !== 0) {
@@ -396,12 +413,12 @@ export async function buildApp(
     // app's next dependency change. Never fails the build (see the command).
     await exec(
       handle,
-      `set -o pipefail; ( ${updateMakoPackagesCommand()} ) 2>&1 | tee -a ${log}`,
+      `${sharedLock}set -o pipefail; ( ${updateMakoPackagesCommand()} ) 2>&1 | tee -a ${log}`,
       { timeoutMs: 120_000, env: tag },
     ).catch(() => undefined);
     const build = await exec(
       handle,
-      `set -o pipefail; npm run build -- --base=./ 2>&1 | tee -a ${log}`,
+      `${sharedLock}set -o pipefail; npm run build -- --base=./ 2>&1 | tee -a ${log}`,
       { timeoutMs: 300_000, env: { ...env, ...tag } },
     );
     if (build.exitCode !== 0 && !SUPERSEDED_EXIT_CODES.has(build.exitCode)) {

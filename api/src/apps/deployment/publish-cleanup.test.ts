@@ -122,6 +122,7 @@ describe("publish sandbox artifact cleanup", () => {
   describe("publishBoxDiskPruneScript (-maxdepth 7/8 & live-build guard)", () => {
     it("prunes both apps/<app> (depth 3) and users/<handle>/apps/<app> (depth 5) while sparing current app and .git", async () => {
       const script = publishBoxDiskPruneScript();
+      expect(script).toContain("flock -x -n 9 || exit 0");
       expect(script).toContain(`^${PUBLISH_BUILD_APP_ENV}=`);
       expect(script).toContain("-maxdepth 8");
       expect(script).toContain("-maxdepth 7");
@@ -201,6 +202,62 @@ describe("publish sandbox artifact cleanup", () => {
         await fs.rm(repo, { recursive: true, force: true });
       }
     });
+
+    it.runIf(process.platform === "linux")(
+      "skips pruning via flock -x -n while a shared-locked build holds the lock file",
+      async () => {
+        const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "mako-flock-"));
+        const lockFile = path.join(tmp, "publish.lock");
+        const repo = path.join(tmp, "repo");
+        await fs.mkdir(path.join(repo, "apps/current"), { recursive: true });
+        await fs.mkdir(path.join(repo, "apps/other/node_modules"), {
+          recursive: true,
+        });
+        execFileSync("git", ["init", "-q"], { cwd: repo });
+
+        // Hold a shared lock (simulating a concurrent install/build).
+        const holder = spawn(
+          "bash",
+          [
+            "-c",
+            `exec 9>'${lockFile}' && flock -s 9 && echo locked && sleep 30`,
+          ],
+          { stdio: ["ignore", "pipe", "ignore"] },
+        );
+        try {
+          await new Promise<void>(resolve => {
+            holder.stdout.once("data", () => resolve());
+          });
+
+          const script = publishBoxDiskPruneScript(lockFile)
+            .split("\n")
+            .filter(l => !l.includes("df -P") && !l.includes("used:-0"))
+            .join("\n");
+
+          // While shared lock is held, prune must exit 0 and leave other app intact.
+          execFileSync("bash", ["-c", script], {
+            cwd: path.join(repo, "apps/current"),
+          });
+          expect(await exists(path.join(repo, "apps/other/node_modules"))).toBe(
+            true,
+          );
+
+          // Once shared lock is released, prune runs cleanly.
+          holder.kill("SIGKILL");
+          await new Promise(resolve => holder.once("exit", resolve));
+
+          execFileSync("bash", ["-c", script], {
+            cwd: path.join(repo, "apps/current"),
+          });
+          expect(await exists(path.join(repo, "apps/other/node_modules"))).toBe(
+            false,
+          );
+        } finally {
+          if (holder.exitCode === null) holder.kill("SIGKILL");
+          await fs.rm(tmp, { recursive: true, force: true });
+        }
+      },
+    );
   });
 
   describe("validatePublishAppDir & publishPruneScript", () => {
