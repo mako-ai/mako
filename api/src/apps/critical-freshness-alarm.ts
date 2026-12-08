@@ -119,8 +119,9 @@ function getSharedRedisClient(): Redis | null {
   const client = new Redis(url, {
     ...BASE_REDIS_OPTIONS,
     maxRetriesPerRequest: 1,
-    enableOfflineQueue: false,
+    enableOfflineQueue: true,
     connectTimeout: 2_000,
+    commandTimeout: 2_000,
   });
   client.on("error", (error: unknown) => {
     defaultLog.warn("Critical freshness alarm Valkey error", {
@@ -602,14 +603,20 @@ export function evaluateCriticalBindingFreshness(
     : "fresh";
   let prevScheduledStartAt: Date | null = null;
   const trimmedCron = input.cron?.trim();
-  if (stale && trimmedCron) {
+  if (trimmedCron) {
     try {
       const finishGraceMs = graceMinutes * 60_000;
       const prevScheduledFinish = prevCronRunAt(trimmedCron, {
         timezone: input.timezone,
         from: new Date(now.getTime() - finishGraceMs + 1),
       });
-      if (lastFreshAt.getTime() >= prevScheduledFinish.getTime()) {
+      if (
+        ageMinutes > maxAgeMinutes &&
+        lastFreshAt.getTime() < prevScheduledFinish.getTime()
+      ) {
+        stale = true;
+        reason = "stale";
+      } else {
         const startGraceMs = startGraceMinutes * 60_000;
         const prevScheduledStart = prevCronRunAt(trimmedCron, {
           timezone: input.timezone,
@@ -639,9 +646,6 @@ export function evaluateCriticalBindingFreshness(
           stale = false;
           reason = "fresh";
         }
-      } else {
-        stale = true;
-        reason = "stale";
       }
     } catch {
       // Invalid cron: keep ageMinutes > maxAgeMinutes.

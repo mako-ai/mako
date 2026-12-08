@@ -1289,5 +1289,105 @@ describe("critical-freshness-alarm", () => {
       expect(retryTick.webhookSuppressed).toBe(0);
       expect(okFetch).toHaveBeenCalledTimes(2);
     });
+
+    it("two-stage daytime slot (10:45Z after 09:50Z ready run, age 70m <= 75m): alerts at 11:00Z (+15m) for both dead scheduler and 10:46Z error", async () => {
+      const scheduleEntry: ScheduledAppIndexEntry = {
+        workspaceId: "ws-1",
+        appId: "app-1",
+        appSlug: "intl-sales-dashboard",
+        schedules: [
+          {
+            binding: "intl_offers_recent",
+            cron: "45 7-19 * * *",
+            timezone: "Europe/Zurich",
+            refreshTier: "critical",
+          },
+        ],
+      };
+
+      // Dead scheduler on 10:45Z slot (age = 70m <= 75m): alerts at 11:00Z (+15m) with reason=not_started.
+      const deadScheduler = await checkCriticalAppsFreshness({
+        now: new Date("2026-12-08T11:00:00.000Z"),
+        dryRun: true,
+        logger: makeLogger(),
+        listSchedules: async () => [scheduleEntry],
+        listPausedAppIds: async () => new Set(),
+        readBindingState: async () => ({
+          lastMaterializedAt: new Date("2026-12-08T09:50:00.000Z"),
+          history: [
+            { at: new Date("2026-12-08T09:50:00.000Z"), status: "ready" },
+          ],
+        }),
+        readBindingRunStartedAt: async () => ({
+          available: true,
+          startedAt: new Date("2026-12-08T09:46:00.000Z"),
+        }),
+      });
+      expect(deadScheduler.stale).toHaveLength(1);
+      expect(deadScheduler.stale[0]?.reason).toBe("not_started");
+
+      // Failed run at 10:46Z (age = 70m <= 75m): alerts at 11:00Z (+15m) with reason=stale and lastError.
+      const failedDaytime = await checkCriticalAppsFreshness({
+        now: new Date("2026-12-08T11:00:00.000Z"),
+        dryRun: true,
+        logger: makeLogger(),
+        listSchedules: async () => [scheduleEntry],
+        listPausedAppIds: async () => new Set(),
+        readBindingState: async () => ({
+          lastMaterializedAt: new Date("2026-12-08T09:50:00.000Z"),
+          history: [
+            {
+              at: new Date("2026-12-08T10:46:00.000Z"),
+              status: "error",
+              error: "BQ slot timeout",
+            },
+            { at: new Date("2026-12-08T09:50:00.000Z"), status: "ready" },
+          ],
+        }),
+        readBindingRunStartedAt: async () => ({
+          available: true,
+          startedAt: new Date("2026-12-08T10:45:30.000Z"),
+        }),
+      });
+      expect(failedDaytime.stale).toHaveLength(1);
+      expect(failedDaytime.stale[0]?.reason).toBe("stale");
+      expect(failedDaytime.stale[0]?.lastError).toBe("BQ slot timeout");
+    });
+
+    it("two-stage daily cron (0 6 * * *): alerts at 06:15Z (+15m) when 0 run started", async () => {
+      const res = await checkCriticalAppsFreshness({
+        now: new Date("2026-12-08T06:15:00.000Z"),
+        dryRun: true,
+        logger: makeLogger(),
+        listSchedules: async () => [
+          {
+            workspaceId: "ws-1",
+            appId: "app-1",
+            appSlug: "intl-sales-dashboard",
+            schedules: [
+              {
+                binding: "intl_calls_2025_q1",
+                cron: "0 6 * * *",
+                timezone: "UTC",
+                refreshTier: "critical",
+              },
+            ],
+          },
+        ],
+        listPausedAppIds: async () => new Set(),
+        readBindingState: async () => ({
+          lastMaterializedAt: new Date("2026-12-07T06:02:00.000Z"),
+          history: [
+            { at: new Date("2026-12-07T06:02:00.000Z"), status: "ready" },
+          ],
+        }),
+        readBindingRunStartedAt: async () => ({
+          available: true,
+          startedAt: new Date("2026-12-07T06:00:30.000Z"),
+        }),
+      });
+      expect(res.stale).toHaveLength(1);
+      expect(res.stale[0]?.reason).toBe("not_started");
+    });
   });
 });
