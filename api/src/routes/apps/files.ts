@@ -174,7 +174,10 @@ appsFileRoutes.openapi(
  */
 export function guardPnpmExecCommand(command: string): string {
   if (!/\bpnpm\b/.test(command)) return command;
-  return `( ${PNPM_STORE_MATCHES} || ${installCommand()} ) >/dev/null 2>&1\n${command}`;
+  return (
+    `( ${PNPM_STORE_MATCHES} || { ${installCommand()} >/dev/null || ` +
+    `{ _rc=$?; echo "mako: pnpm store heal failed (exit $_rc)" >&2; exit "$_rc"; }; } ) && {\n${command}\n}`
+  );
 }
 
 appsFileRoutes.openapi(

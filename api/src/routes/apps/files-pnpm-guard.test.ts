@@ -12,7 +12,8 @@ for (const cmd of [
   assert.equal(guardPnpmExecCommand(cmd), cmd);
 }
 
-// Commands invoking pnpm prepend the store-mismatch heal on a separate line.
+// Commands invoking pnpm prepend the store-mismatch heal and surface stderr +
+// exit code if the heal fails instead of swallowing errors.
 for (const cmd of [
   "pnpm add ms",
   "pnpm update '@makoai/*'",
@@ -22,10 +23,11 @@ for (const cmd of [
   const guarded = guardPnpmExecCommand(cmd);
   assert.ok(
     guarded.startsWith(
-      `( ${PNPM_STORE_MATCHES} || ${installCommand()} ) >/dev/null 2>&1\n`,
+      `( ${PNPM_STORE_MATCHES} || { ${installCommand()} >/dev/null || { _rc=$?; echo "mako: pnpm store heal failed (exit $_rc)" >&2; exit "$_rc"; }; } ) && {\n`,
     ),
   );
-  assert.ok(guarded.endsWith(`\n${cmd}`));
+  assert.ok(guarded.endsWith(`\n${cmd}\n}`));
+  assert.ok(!guarded.includes(") >/dev/null 2>&1"));
 }
 
 console.info("files-pnpm-guard: ok");
