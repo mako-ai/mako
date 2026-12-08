@@ -19,7 +19,7 @@ import {
   scopeOf,
 } from "../../apps/worktree.service";
 import { APPS_EXEC_MAX_TIMEOUT_MS } from "../../apps/config";
-import { PNPM_STORE_MATCHES, installCommand } from "../../apps/package-manager";
+import { guardPnpmExecCommand } from "../../apps/pnpm-exec-guard";
 import { publishState } from "../../apps/publish-state";
 import {
   AUTH_SECURITY,
@@ -165,20 +165,6 @@ appsFileRoutes.openapi(
 // ---------------------------------------------------------------------------
 // Shell execution
 // ---------------------------------------------------------------------------
-
-/**
- * Prepend a one-time pnpm store-mismatch heal before `app_bash` commands that
- * invoke `pnpm`. Keeps non-pnpm commands untouched (0 latency) and prevents
- * `ERR_PNPM_UNEXPECTED_STORE` / `ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY`
- * when a dev pod starts without a prior dev-server boot.
- */
-export function guardPnpmExecCommand(command: string): string {
-  if (!/\bpnpm\b/.test(command)) return command;
-  return (
-    `( ${PNPM_STORE_MATCHES} || { ${installCommand()} >/dev/null || ` +
-    `{ _rc=$?; echo "mako: pnpm store heal failed (exit $_rc)" >&2; exit "$_rc"; }; } ) && {\n${command}\n}`
-  );
-}
 
 appsFileRoutes.openapi(
   createRoute({
