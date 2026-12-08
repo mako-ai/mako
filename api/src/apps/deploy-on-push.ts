@@ -389,7 +389,7 @@ export async function deployOneApp(
   // consecutive pushes to one app, each deployment holding the content of
   // the push before it.
   const tCheckout = Date.now();
-  await checkoutInBox(handle, sha);
+  const checkoutTimings = await checkoutInBox(handle, sha);
   const checkoutMs = Date.now() - tCheckout;
   const build = await buildApp(handle, execInWorktree);
   if (!build.ok) {
@@ -422,6 +422,13 @@ export async function deployOneApp(
     app: appPath,
     sha,
     checkoutMs,
+    ensureBoxMs: checkoutTimings?.ensureBoxMs,
+    fetchMs: checkoutTimings?.fetchMs,
+    resetMs: checkoutTimings?.resetMs,
+    cleanMs: checkoutTimings?.cleanMs,
+    duMs: checkoutTimings?.duMs,
+    repoBytes: checkoutTimings?.repoBytes,
+    commitsFetched: checkoutTimings?.commitsFetched,
     installMs: build.timings?.installMs,
     updateMs: build.timings?.updateMs,
     buildMs: build.timings?.buildMs,
