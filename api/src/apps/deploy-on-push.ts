@@ -388,7 +388,9 @@ export async function deployOneApp(
   // while the UI reported the new commit as live. Observed on three
   // consecutive pushes to one app, each deployment holding the content of
   // the push before it.
+  const tCheckout = Date.now();
   await checkoutInBox(handle, sha);
+  const checkoutMs = Date.now() - tCheckout;
   const build = await buildApp(handle, execInWorktree);
   if (!build.ok) {
     await recordDeployFailure(project, sha, "build", build.output);
@@ -407,13 +409,24 @@ export async function deployOneApp(
     await prunePublishAppArtifacts(handle, execInWorktree);
     return overtaken();
   }
+  const tUpload = Date.now();
   const deployed = await deployBuild(project, sha, handle, {
     bindingsReady: true,
     refreshing,
     expected: afterBuild.expected,
   });
+  const uploadMs = Date.now() - tUpload;
   if (deployed?.repointed === false) return overtaken();
-  logger.info("Deployed app from main", { workspaceId, app: appPath, sha });
+  logger.info("Deployed app from main", {
+    workspaceId,
+    app: appPath,
+    sha,
+    checkoutMs,
+    installMs: build.timings?.installMs,
+    updateMs: build.timings?.updateMs,
+    buildMs: build.timings?.buildMs,
+    uploadMs,
+  });
   return { app: appRef, sha, outcome: "built" };
 }
 
