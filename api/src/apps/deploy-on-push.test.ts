@@ -114,6 +114,7 @@ vi.mock("./deployment.service", () => ({
     state.events.push("bindings");
     if (state.readinessError) throw state.readinessError;
   }),
+  prunePublishAppArtifacts: vi.fn(async () => true),
   recordDeployFailure: vi.fn(async (_p, _sha, stage: string) =>
     state.events.push(`record:${stage}`),
   ),

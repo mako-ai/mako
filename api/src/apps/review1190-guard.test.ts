@@ -65,6 +65,7 @@ vi.mock("./deployment.service", () => ({
   ensureDeploymentBindings: vi.fn(async () => {
     state.onBindings?.();
   }),
+  prunePublishAppArtifacts: vi.fn(async () => true),
   recordDeployFailure: vi.fn(),
   setPublishedSha: vi.fn(async () => undefined),
 }));

@@ -11,10 +11,13 @@ import { loggers } from "../../logging";
 import {
   PUBLISH_ACTOR,
   boxCtx,
+  execInWorktree,
   handleProject,
   type WorktreeHandle,
 } from "../worktree.service";
 import { readBoxDir } from "../box";
+import { sh } from "../box/shell";
+import { assertSafeRelPath } from "../git";
 import { resolveAppEnv } from "../env.service";
 import {
   INSTALL_IS_FRESH,
@@ -187,13 +190,92 @@ function timedOutNote(exitCode: number, what: string, seconds: number): string {
     : "";
 }
 
+export type BuildExec = (
+  handle: WorktreeHandle,
+  command: string,
+  options: { timeoutMs: number; env?: Record<string, string> },
+) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
+
+/** Build artifact directories removed from an app folder in the publish box. */
+export const PUBLISH_PRUNE_TARGETS = ["node_modules", "dist", ".vite"] as const;
+
+/**
+ * Validate that `appDir` is a non-empty, safe, repo-relative path inside the
+ * sandbox workspace (never `/workspace` itself, absolute paths, or `..`
+ * traversal).
+ */
+export function validatePublishAppDir(appDir: string): string {
+  const trimmed = appDir.trim();
+  if (!trimmed || trimmed !== appDir || /[\0\r\n]/.test(trimmed)) {
+    throw new Error(`Invalid publish appDir: ${JSON.stringify(appDir)}`);
+  }
+  return assertSafeRelPath(trimmed);
+}
+
+/**
+ * Build the POSIX shell command that removes `node_modules` (including
+ * `node_modules/.vite`), `dist`, and `.vite` under a validated app directory
+ * inside the publish sandbox repo root.
+ */
+export function publishPruneScript(appDir: string): string {
+  const safeDir = validatePublishAppDir(appDir);
+  const targets = PUBLISH_PRUNE_TARGETS.map(
+    name => `"$top/"${sh(`${safeDir}/${name}`)}`,
+  ).join(" ");
+  return `top="$(git rev-parse --show-toplevel)" && [ -n "$top" ] && rm -rf -- ${targets}`;
+}
+
+/**
+ * Remove build artifacts (`node_modules`, `dist`, `.vite`) for one app inside
+ * the shared publish sandbox (`PUBLISH_ACTOR`) after its static bundle has
+ * been uploaded (or after a failed build).
+ *
+ * Strictly scoped to `PUBLISH_ACTOR`: a human developer's interactive sandbox
+ * keeps its `node_modules` and running dev servers untouched. Best-effort:
+ * any validation refusal, non-zero exit, or exec error is logged as a warning
+ * and never fails a publish.
+ */
+export async function prunePublishAppArtifacts(
+  handle: WorktreeHandle,
+  exec: BuildExec = execInWorktree,
+): Promise<boolean> {
+  if (handle.doc.userId !== PUBLISH_ACTOR) return false;
+  let script: string;
+  try {
+    script = publishPruneScript(handle.appRoot);
+  } catch (error) {
+    logger.warn("Skipping publish sandbox prune: unsafe app directory", {
+      workspaceId: handle.doc.workspaceId?.toString(),
+      appRoot: handle.appRoot,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return false;
+  }
+  try {
+    const result = await exec(handle, script, { timeoutMs: 30_000 });
+    if (result.exitCode !== 0) {
+      logger.warn("Publish sandbox artifact prune exited non-zero", {
+        workspaceId: handle.doc.workspaceId?.toString(),
+        appRoot: handle.appRoot,
+        exitCode: result.exitCode,
+        stderr: result.stderr.slice(-500),
+      });
+      return false;
+    }
+    return true;
+  } catch (error) {
+    logger.warn("Publish sandbox artifact prune failed", {
+      workspaceId: handle.doc.workspaceId?.toString(),
+      appRoot: handle.appRoot,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return false;
+  }
+}
+
 export async function buildApp(
   handle: WorktreeHandle,
-  exec: (
-    handle: WorktreeHandle,
-    command: string,
-    options: { timeoutMs: number; env?: Record<string, string> },
-  ) => Promise<{ exitCode: number; stdout: string; stderr: string }>,
+  exec: BuildExec,
 ): Promise<{ ok: boolean; output: string }> {
   await prunePublishBoxIfFull(handle, exec);
   await ensurePublishBoxMemory(handle, exec);
@@ -210,42 +292,51 @@ export async function buildApp(
   await exec(handle, `: > ${log}`, { timeoutMs: 15_000 }).catch(
     () => undefined,
   );
-  const install = await exec(
-    handle,
-    // npm or pnpm, as the app's own lockfile says (package-manager.ts), in
-    // its verbose form — the client is watching this log live.
-    //
-    // Freshness via OUR stamp, written only after a SUCCESSFUL install: npm
-    // writes .package-lock.json early during reify, so a killed install left
-    // a "fresh" stamp over a half-written tree (no vite binary) and every
-    // later publish skipped the install forever. Stamp-after-success plus
-    // rm -rf on miss makes the tree either complete or absent.
-    `set -o pipefail; ( ${INSTALL_IS_FRESH} || (rm -rf node_modules && ${installCommand({ verbose: true })} && touch node_modules/.mako-installed) ) 2>&1 | tee -a ${log}`,
-    { timeoutMs: 300_000, env: tag },
-  );
-  if (install.exitCode !== 0) {
+  try {
+    const install = await exec(
+      handle,
+      // npm or pnpm, as the app's own lockfile says (package-manager.ts), in
+      // its verbose form — the client is watching this log live.
+      //
+      // Freshness via OUR stamp, written only after a SUCCESSFUL install: npm
+      // writes .package-lock.json early during reify, so a killed install left
+      // a "fresh" stamp over a half-written tree (no vite binary) and every
+      // later publish skipped the install forever. Stamp-after-success plus
+      // rm -rf on miss makes the tree either complete or absent.
+      `set -o pipefail; ( ${INSTALL_IS_FRESH} || (rm -rf node_modules && ${installCommand({ verbose: true })} && touch node_modules/.mako-installed) ) 2>&1 | tee -a ${log}`,
+      { timeoutMs: 300_000, env: tag },
+    );
+    if (install.exitCode !== 0) {
+      await prunePublishAppArtifacts(handle, exec);
+      return {
+        ok: false,
+        output: `dependency install failed\n${(install.stdout + install.stderr).slice(-4000)}${timedOutNote(install.exitCode, "dependency install", 300)}`,
+      };
+    }
+    // Newest @makoai/* inside the app's declared range, on every build — also
+    // when node_modules was fresh, or a published SDK fix would wait for the
+    // app's next dependency change. Never fails the build (see the command).
+    await exec(
+      handle,
+      `set -o pipefail; ( ${updateMakoPackagesCommand()} ) 2>&1 | tee -a ${log}`,
+      { timeoutMs: 120_000, env: tag },
+    ).catch(() => undefined);
+    const build = await exec(
+      handle,
+      `set -o pipefail; npm run build -- --base=./ 2>&1 | tee -a ${log}`,
+      { timeoutMs: 300_000, env: { ...env, ...tag } },
+    );
+    if (build.exitCode !== 0) {
+      await prunePublishAppArtifacts(handle, exec);
+    }
     return {
-      ok: false,
-      output: `dependency install failed\n${(install.stdout + install.stderr).slice(-4000)}${timedOutNote(install.exitCode, "dependency install", 300)}`,
+      ok: build.exitCode === 0,
+      output: `${(build.stdout + build.stderr).slice(-6000)}${timedOutNote(build.exitCode, "build", 300)}`,
     };
+  } catch (error) {
+    await prunePublishAppArtifacts(handle, exec);
+    throw error;
   }
-  // Newest @makoai/* inside the app's declared range, on every build — also
-  // when node_modules was fresh, or a published SDK fix would wait for the
-  // app's next dependency change. Never fails the build (see the command).
-  await exec(
-    handle,
-    `set -o pipefail; ( ${updateMakoPackagesCommand()} ) 2>&1 | tee -a ${log}`,
-    { timeoutMs: 120_000, env: tag },
-  ).catch(() => undefined);
-  const build = await exec(
-    handle,
-    `set -o pipefail; npm run build -- --base=./ 2>&1 | tee -a ${log}`,
-    { timeoutMs: 300_000, env: { ...env, ...tag } },
-  );
-  return {
-    ok: build.exitCode === 0,
-    output: `${(build.stdout + build.stderr).slice(-6000)}${timedOutNote(build.exitCode, "build", 300)}`,
-  };
 }
 
 /**
@@ -264,6 +355,8 @@ export async function deployBuild(
     refreshing?: string[];
     /** Repoint only if the live pointer is still this (see setPublishedSha). */
     expected?: string | null;
+    /** Sandbox exec implementation (defaults to `execInWorktree`). */
+    exec?: BuildExec;
   } = {},
 ): Promise<PublishResult> {
   // The build output lives in the sandbox — it is not in git, and the API
@@ -289,5 +382,8 @@ export async function deployBuild(
     return { ...result, repointed };
   } finally {
     await fs.rm(staging, { recursive: true, force: true });
+    // Prune build artifacts from the shared publish sandbox ONLY after the
+    // static bundle has been read & uploaded (and never for human sandboxes).
+    await prunePublishAppArtifacts(handle, options.exec ?? execInWorktree);
   }
 }
