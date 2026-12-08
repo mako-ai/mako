@@ -40,6 +40,7 @@ import {
   type AppBindingStateDoc,
 } from "../../apps/bindings.service";
 import { checkBindingFreshness } from "../../apps/binding-freshness";
+import { recordBindingRunStarted } from "../../apps/critical-freshness-alarm";
 import { isCronDue, nextCronRunAt } from "../../services/cron-due";
 import { pausedScheduleAppIds } from "../../apps/app-lifecycle.service";
 import { isBindingArtifactReady } from "../../apps/deployment.service";
@@ -484,6 +485,7 @@ export async function runBindingMaterializeEvent(
     return { skipped: "superseded" };
   }
   const startedAt = Date.now();
+  void recordBindingRunStarted(projectId, name);
   try {
     // This binding's file only: reading all of them costs ~100 ms per binding
     // in the app, per build.
