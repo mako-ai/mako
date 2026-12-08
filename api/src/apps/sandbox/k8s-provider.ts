@@ -29,6 +29,8 @@ import path from "node:path";
 import {
   CoreV1Api,
   KubeConfig,
+  PatchStrategy,
+  setHeaderOptions,
   type V1LocalObjectReference,
   type V1PersistentVolumeClaim,
   type V1Pod,
@@ -701,19 +703,26 @@ export class K8sAppsSandboxProvider implements SandboxProvider {
     const core = this.core();
     if (typeof core.patchNamespacedPersistentVolumeClaim !== "function") return;
     try {
-      await core.patchNamespacedPersistentVolumeClaim({
-        name: pvcName,
-        namespace: appsSandboxNamespace(),
-        body: {
-          metadata: {
-            annotations: {
-              [LAST_USED_ANNOTATION]: new Date(this.now()).toISOString(),
+      await core.patchNamespacedPersistentVolumeClaim(
+        {
+          name: pvcName,
+          namespace: appsSandboxNamespace(),
+          body: {
+            metadata: {
+              annotations: {
+                [LAST_USED_ANNOTATION]: new Date(this.now()).toISOString(),
+              },
             },
           },
         },
-      });
-    } catch {
+        setHeaderOptions("Content-Type", PatchStrategy.MergePatch),
+      );
+    } catch (error) {
       // Best effort: older RBAC or race with deletion must not break sandbox ops.
+      logger.warn("Failed to touch K8s Apps sandbox PVC last-used-at", {
+        pvcName,
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
   }
 
