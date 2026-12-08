@@ -105,3 +105,19 @@ export const INSTALL_IS_FRESH =
   `{ [ node_modules/.mako-installed -nt package.json ] && ` +
   `{ [ ! -f pnpm-lock.yaml ] || [ node_modules/.mako-installed -nt pnpm-lock.yaml ]; } && ` +
   `{ [ ! -f package-lock.json ] || [ node_modules/.mako-installed -nt package-lock.json ]; }; }`;
+
+/**
+ * Shell test that succeeds when an existing `node_modules` does NOT conflict
+ * with the active pnpm store path (`$npm_config_store_dir`).
+ *
+ * When a sandbox image changes the pnpm store path (e.g. from the ephemeral
+ * `/home/mako/.local/share/pnpm/store` to `/workspace/.pnpm-store`), pnpm 10
+ * exits 1 with `ERR_PNPM_UNEXPECTED_STORE` on `pnpm add`/`pnpm update` and
+ * `ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY` on a plain no-TTY `pnpm install`.
+ * Checking this on dev boot lets `installCommand()` (which passes
+ * `--config.confirmModulesPurge=false`) heal the folder once automatically.
+ * Handles unquoted, single-quoted, and double-quoted `storeDir` lines.
+ */
+export const PNPM_STORE_MATCHES =
+  `{ [ ! -f node_modules/.modules.yaml ] || [ -z "\${npm_config_store_dir:-}" ] || ` +
+  `grep -m1 'storeDir' node_modules/.modules.yaml | grep -Fq "\${npm_config_store_dir}"; }`;

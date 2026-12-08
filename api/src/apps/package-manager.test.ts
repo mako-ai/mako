@@ -11,6 +11,7 @@ import {
   DEPENDS_ON_MAKO_PACKAGES,
   INSTALL_IS_FRESH,
   IS_PNPM_APP,
+  PNPM_STORE_MATCHES,
   installCommand,
   updateMakoPackagesCommand,
 } from "./package-manager";
@@ -24,8 +25,13 @@ function appDir(files: Record<string, string>): string {
   return dir;
 }
 
-function succeeds(cwd: string, test: string): boolean {
-  return spawnSync("bash", ["-c", test], { cwd }).status === 0;
+function succeeds(cwd: string, test: string, env?: NodeJS.ProcessEnv): boolean {
+  return (
+    spawnSync("bash", ["-o", "pipefail", "-c", test], {
+      cwd,
+      env: env ?? process.env,
+    }).status === 0
+  );
 }
 
 function touch(dir: string, name: string, secondsAgo: number): void {
@@ -166,4 +172,50 @@ assert.doesNotMatch(
   "stay inside the declared range",
 );
 
-console.log("package-manager: ok");
+// Dev boot pnpm store guard: detects storeDir mismatches across all YAML
+// quoting styles and passes cleanly when aligned, non-pnpm, or env unset.
+{
+  const envWithStore = {
+    ...process.env,
+    npm_config_store_dir: "/workspace/.pnpm-store",
+  };
+  const envWithoutStore = { ...process.env };
+  delete envWithoutStore.npm_config_store_dir;
+
+  for (const yaml of [
+    "storeDir: /workspace/.pnpm-store/v10\n",
+    '"storeDir": "/workspace/.pnpm-store/v10"\n',
+    "storeDir: '/workspace/.pnpm-store/v10'\n",
+  ]) {
+    const dir = appDir({ "node_modules/.modules.yaml": yaml });
+    assert.equal(
+      succeeds(dir, PNPM_STORE_MATCHES, envWithStore),
+      true,
+      `matching storeDir must not trigger reinstall: ${yaml.trim()}`,
+    );
+  }
+
+  for (const yaml of [
+    "storeDir: /home/mako/.local/share/pnpm/store/v10\n",
+    '"storeDir": "/home/mako/.local/share/pnpm/store/v10"\n',
+    "storeDir: /home/mako/.cache/pnpm/store/v10\n",
+  ]) {
+    const dir = appDir({ "node_modules/.modules.yaml": yaml });
+    assert.equal(
+      succeeds(dir, PNPM_STORE_MATCHES, envWithStore),
+      false,
+      `mismatched storeDir must trigger reinstall: ${yaml.trim()}`,
+    );
+    assert.equal(
+      succeeds(dir, PNPM_STORE_MATCHES, envWithoutStore),
+      true,
+      "unset npm_config_store_dir stays a no-op",
+    );
+  }
+
+  // Non-pnpm app (no .modules.yaml): stays a no-op.
+  const npmDir = appDir({ "node_modules/.package-lock.json": "{}" });
+  assert.equal(succeeds(npmDir, PNPM_STORE_MATCHES, envWithStore), true);
+}
+
+console.info("package-manager: ok");
