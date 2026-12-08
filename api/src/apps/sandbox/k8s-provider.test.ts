@@ -118,6 +118,7 @@ function createMockCluster(opts?: { now?: () => number }): MockCluster {
         return {};
       },
     ),
+    patchNamespacedPersistentVolumeClaim: vi.fn(async () => ({})),
     listNamespacedPersistentVolumeClaim: vi.fn(async () => ({
       items: [...pvcs.values()],
     })),
@@ -619,5 +620,58 @@ describe("K8sAppsSandboxProvider", () => {
     ).rejects.toThrow(/not Ready/);
     expect(cluster.deletePodCalls).toBe(deletesBefore);
     expect(cluster.pods.has(sandboxPodName(activeKey))).toBe(true);
+  });
+
+  it("patches PVC mako.ai/last-used-at with Content-Type application/merge-patch+json", async () => {
+    const cluster = createMockCluster();
+    const fetchMock = vi.fn(async () => {
+      return new Response(
+        JSON.stringify({
+          exitCode: 0,
+          stdout: "ok\n",
+          stderr: "",
+          timedOut: false,
+          durationMs: 1,
+          truncated: false,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+    const provider = new K8sAppsSandboxProvider({
+      loadCoreApi: () => cluster.coreApi,
+      fetch: fetchMock as unknown as typeof fetch,
+      sleep: async () => undefined,
+    });
+    const ctx = { sessionKey: "65f1a2b3c4d5e6f7a8b9c0d1:publish" };
+    // First exec creates the PVC; pause + second exec hits touchPvcLastUsed.
+    await provider.exec(ctx, "echo ok");
+    await provider.pause(ctx.sessionKey);
+    await provider.exec(ctx, "echo ok");
+
+    const patchMock = vi.mocked(
+      cluster.coreApi.patchNamespacedPersistentVolumeClaim,
+    );
+    expect(patchMock).toHaveBeenCalled();
+    const lastCall = patchMock.mock.calls.at(-1);
+    expect(lastCall).toBeDefined();
+    const [params, options] = lastCall ?? [];
+    expect(params).toMatchObject({
+      name: sandboxPvcName(ctx.sessionKey),
+      body: {
+        metadata: {
+          annotations: {
+            "mako.ai/last-used-at": expect.any(String),
+          },
+        },
+      },
+    });
+    const mw = options?.middleware?.[0];
+    expect(mw).toBeDefined();
+    const setHeaderParam = vi.fn();
+    await mw?.pre({ setHeaderParam } as never);
+    expect(setHeaderParam).toHaveBeenCalledWith(
+      "Content-Type",
+      "application/merge-patch+json",
+    );
   });
 });
