@@ -369,7 +369,7 @@ export async function checkoutInBox(
       `t3=$(date +%s%3N)`,
       `commits=$(if [ -n "$prev_head" ]; then git -C ${root} rev-list --count "$prev_head..HEAD" 2>/dev/null || echo 0; else echo 0; fi)`,
       `repo_bytes=$(du -sb ${sh(`${boxRoot(ctx)}/.git`)} 2>/dev/null | cut -f1 || true)`,
-      `printf '${CHECKOUT_TIMINGS_PREFIX}%s %s %s %s %s\\n' $((t1-t0)) $((t2-t1)) $((t3-t2)) "\${repo_bytes:-0}" "\${commits:-0}"`,
+      `{ ( printf '${CHECKOUT_TIMINGS_PREFIX}%s %s %s %s %s\\n' $((t1-t0)) $((t2-t1)) $((t3-t2)) "\${repo_bytes:-0}" "\${commits:-0}" ) 2>/dev/null || true; }`,
     ].join(" && "),
     { timeoutMs: 180_000 },
   );
