@@ -356,10 +356,16 @@ export async function prunePublishAppArtifacts(
   }
 }
 
+export interface BuildTimings {
+  installMs: number;
+  updateMs: number;
+  buildMs: number;
+}
+
 export async function buildApp(
   handle: WorktreeHandle,
   exec: BuildExec,
-): Promise<{ ok: boolean; output: string }> {
+): Promise<{ ok: boolean; output: string; timings?: BuildTimings }> {
   // Reap dead attempts of this app and 15-min orphans first so a dead tagged
   // process cannot cause `prunePublishBoxIfFull` to skip pruning.
   await ensurePublishBoxMemory(handle, exec);
@@ -391,6 +397,7 @@ export async function buildApp(
     // Hashing package.json + lockfile before install survives both the
     // `@makoai/*` update step and `checkoutInBox`'s `git reset --hard` mtime
     // rewrite on the next publish.
+    const tInstall = Date.now();
     const install = await exec(
       handle,
       // npm or pnpm, as the app's own lockfile says (package-manager.ts), in
@@ -398,6 +405,7 @@ export async function buildApp(
       `${sharedLock}set -o pipefail; ${ensureInstalledCommand({ verbose: true })} 2>&1 | tee -a ${log}`,
       { timeoutMs: 300_000, env: tag },
     );
+    const installMs = Date.now() - tInstall;
     if (install.exitCode !== 0) {
       if (!SUPERSEDED_EXIT_CODES.has(install.exitCode)) {
         await prunePublishAppArtifacts(handle, exec, {
@@ -407,25 +415,30 @@ export async function buildApp(
       return {
         ok: false,
         output: `dependency install failed\n${(install.stdout + install.stderr).slice(-4000)}${timedOutNote(install.exitCode, "dependency install", 300)}`,
+        timings: { installMs, updateMs: 0, buildMs: 0 },
       };
     }
     // Newest @makoai/* inside the app's declared range, on every build — also
     // when node_modules was fresh, or a published SDK fix would wait for the
     // app's next dependency change. Never fails the build (see the command).
+    const tUpdate = Date.now();
     await exec(
       handle,
       `${sharedLock}set -o pipefail; ( ${updateMakoPackagesCommand()} ) 2>&1 | tee -a ${log}`,
       { timeoutMs: 120_000, env: tag },
     ).catch(() => undefined);
+    const updateMs = Date.now() - tUpdate;
     // Guard against an 80% disk prune landing in the gap between exec calls:
     // the pruner deletes `.mako-installed` first, so test stamp EXISTENCE (not
     // `INSTALL_IS_FRESH`, because `updateMakoPackagesCommand` above may have
     // mutated `package.json` or the lockfile in the working tree).
+    const tBuild = Date.now();
     const build = await exec(
       handle,
       `${sharedLock}set -o pipefail; ( ( [ -f node_modules/.mako-installed ] || (rm -rf node_modules && ${installCommand({ verbose: true })} && touch node_modules/.mako-installed) ) && npm run build -- --base=./ ) 2>&1 | tee -a ${log}`,
       { timeoutMs: 300_000, env: { ...env, ...tag } },
     );
+    const buildMs = Date.now() - tBuild;
     if (build.exitCode !== 0 && !SUPERSEDED_EXIT_CODES.has(build.exitCode)) {
       await prunePublishAppArtifacts(handle, exec, {
         includeNodeModules: true,
@@ -434,6 +447,7 @@ export async function buildApp(
     return {
       ok: build.exitCode === 0,
       output: `${(build.stdout + build.stderr).slice(-6000)}${timedOutNote(build.exitCode, "build", 300)}`,
+      timings: { installMs, updateMs, buildMs },
     };
   } catch (error) {
     await prunePublishAppArtifacts(handle, exec, { includeNodeModules: true });

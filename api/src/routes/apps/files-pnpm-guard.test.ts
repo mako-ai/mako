@@ -191,6 +191,47 @@ exit 0
         `expected exactly 1 serialized install, got ${installCalls.length}: ${concurrentCalls.join(", ")}`,
       );
       assert.ok(concurrentCalls.includes(`${appC}|add ms`));
+
+      // 6. Bounded flock -w timeout: a stuck lock holder times out cleanly with
+      // exit 1 and a clear stderr message instead of hanging for 120-300 s.
+      const appD = path.join(tmp, "apps", "d");
+      fs.mkdirSync(path.join(appD, "node_modules"), { recursive: true });
+      fs.writeFileSync(
+        path.join(appD, "node_modules/.modules.yaml"),
+        '  "storeDir": "/home/mako/.local/share/pnpm/store/v10",\n',
+      );
+      const lockId = spawnSync(
+        "bash",
+        ["-c", "pwd -P | cksum | awk '{print $1}'"],
+        { cwd: appD, encoding: "utf8" },
+      ).stdout.trim();
+      const lockPath = `/tmp/mako-pnpm-heal-${lockId}.lock`;
+      const holder = spawn(
+        "bash",
+        [
+          "-c",
+          `exec 8>'${lockPath}' && flock -x 8 && echo held && exec sleep 30`,
+        ],
+        { stdio: ["ignore", "pipe", "ignore"] },
+      );
+      try {
+        await new Promise<void>(resolve => {
+          holder.stdout.once("data", () => resolve());
+        });
+        const timedOut = spawnSync(
+          "bash",
+          ["-c", guardPnpmExecCommand("pnpm add ms", 1)],
+          { cwd: appD, env: baseEnv, encoding: "utf8" },
+        );
+        assert.equal(timedOut.status, 1);
+        assert.match(
+          timedOut.stderr,
+          /mako: timed out waiting 1s for pnpm heal lock/,
+        );
+      } finally {
+        if (holder.exitCode === null) holder.kill("SIGKILL");
+        fs.rmSync(lockPath, { force: true });
+      }
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

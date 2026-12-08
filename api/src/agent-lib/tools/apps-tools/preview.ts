@@ -164,7 +164,15 @@ export function appPreviewTools(ctx: AppsToolContext): ToolSet {
               restart: restart === true,
             });
             if (!preview.ok) {
-              return { success: false, error: preview.error };
+              const raw =
+                preview.status === 422
+                  ? (preview.stderr || preview.stdout).trim()
+                  : "";
+              const tail = raw ? raw.split(/\r?\n/).slice(-20).join("\n") : "";
+              return {
+                success: false,
+                error: tail ? `${preview.error}\n${tail}` : preview.error,
+              };
             }
             url = preview.url;
             evicted = preview.evicted;
