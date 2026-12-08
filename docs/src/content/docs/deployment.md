@@ -110,6 +110,11 @@ Set these in Cloud Run's environment configuration (`deploy.sh` generates the se
 | `APPS_ORIGIN_FRAME_ANCESTORS`  | Optional    | Space-separated extra origins allowed to frame app hosts besides `CLIENT_URL` |
 | `APPS_BOX_IDLE_MINUTES`        | Optional    | Minutes without real use before an app sandbox is paused (default `10`). `APPS_BOX_IDLE_SWEEP=off` turns the pause sweep off |
 | `APPS_BOX_REAPER`              | Optional    | Deletes a person's sandbox session whose boxes are all paused and unused for `APPS_BOX_PAUSED_RETENTION_DAYS` (default `14`): `off` (default), `dryrun` (logs the plan), or `on`. Unsaved work goes to a `mako-presave/...` branch first |
+| `APPS_LOW_TIER_ON_OPEN_COOLDOWN_MINUTES` | Optional | Minimum minutes between on-open background refreshes of a `low`-tier [app binding](/apps/#refresh-tiers) (default `60`) |
+| `APPS_CRITICAL_FRESHNESS_MAX_AGE_MINUTES` | Optional | Artifact age (default `75`) past which a `critical` binding counts as stale; raised to the binding's cron cadence plus the grace for slower crons |
+| `APPS_CRITICAL_FRESHNESS_GRACE_MINUTES` | Optional | Grace after a missed scheduled run before a `critical` binding alerts (default `35`) |
+| `APPS_FRESHNESS_ALERT_WEBHOOK_URL` | Optional | Webhook that receives the critical-binding stale alert (JSON POST); unset = log only |
+| `APPS_FRESHNESS_ALERT_COOLDOWN_MINUTES` | Optional | Minimum minutes between webhook alerts for the same binding (default `60`) |
 | `WORKFLOWS_AUTOSCALE`          | Optional    | `on` lets Mako set each workspace's workflow worker pod count (0–5) on GKE. Off by default. See [Workflows](/workflows/#settings) |
 
 ### API Protection
