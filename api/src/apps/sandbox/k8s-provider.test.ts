@@ -674,4 +674,128 @@ describe("K8sAppsSandboxProvider", () => {
       "application/merge-patch+json",
     );
   });
+
+  it("gcIdlePvcs deletes lingering terminal pods before deleting their expired PVCs", async () => {
+    let nowMs = Date.UTC(2026, 11, 1, 0, 0, 0);
+    const cluster = createMockCluster({ now: () => nowMs });
+    const events: string[] = [];
+    const origDeletePod = cluster.coreApi.deleteNamespacedPod.bind(
+      cluster.coreApi,
+    );
+    const origDeletePvc =
+      cluster.coreApi.deleteNamespacedPersistentVolumeClaim.bind(
+        cluster.coreApi,
+      );
+    cluster.coreApi.deleteNamespacedPod = vi.fn(async req => {
+      events.push(`deletePod:${req.name}`);
+      return origDeletePod(req);
+    });
+    cluster.coreApi.deleteNamespacedPersistentVolumeClaim = vi.fn(async req => {
+      events.push(`deletePvc:${req.name}`);
+      return origDeletePvc(req);
+    });
+
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            exitCode: 0,
+            stdout: "ok\n",
+            stderr: "",
+            timedOut: false,
+            durationMs: 1,
+            truncated: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    );
+    const provider = new K8sAppsSandboxProvider({
+      loadCoreApi: () => cluster.coreApi,
+      fetch: fetchMock as unknown as typeof fetch,
+      sleep: async () => undefined,
+      now: () => nowMs,
+    });
+
+    const failedKey = "65f1a2b3c4d5e6f7a8b9c0d1:publish";
+    const runningKey = "65f1a2b3c4d5e6f7a8b9c0d1:active";
+    await provider.exec({ sessionKey: failedKey }, "echo ok");
+    await provider.exec({ sessionKey: runningKey }, "echo ok");
+
+    // Simulate max-age exit leaving a Failed pod referencing the publish PVC.
+    const failedPodName = sandboxPodName(failedKey);
+    const failedPvcName = sandboxPvcName(failedKey);
+    const failedPod = cluster.pods.get(failedPodName);
+    expect(failedPod).toBeDefined();
+    if (failedPod?.status) {
+      failedPod.status.phase = "Failed";
+    }
+
+    // Advance 15 days past the 14-day TTL.
+    nowMs += 15 * 24 * 60 * 60 * 1000;
+
+    // dryRun must not delete either pod or PVC.
+    const dry = await provider.gcIdlePvcs({ ttlDays: 14, dryRun: true });
+    expect(dry.deleted).toEqual([failedPvcName]);
+    expect(events).toEqual([]);
+    expect(cluster.pods.has(failedPodName)).toBe(true);
+
+    // Real GC must delete the terminal pod BEFORE deleting the PVC, and spare
+    // the Running pod + PVC.
+    const res = await provider.gcIdlePvcs({ ttlDays: 14 });
+    expect(res.deleted).toEqual([failedPvcName]);
+    expect(res.kept).toEqual([sandboxPvcName(runningKey)]);
+    expect(res.errors).toEqual([]);
+    expect(events).toEqual([
+      `deletePod:${failedPodName}`,
+      `deletePvc:${failedPvcName}`,
+    ]);
+    expect(cluster.pods.has(failedPodName)).toBe(false);
+    expect(cluster.pvcs.has(failedPvcName)).toBe(false);
+    expect(cluster.pods.has(sandboxPodName(runningKey))).toBe(true);
+    expect(cluster.pvcs.has(sandboxPvcName(runningKey))).toBe(true);
+  });
+
+  it("gcIdlePvcs keeps the PVC when terminal pod delete returns 409/404 (concurrent resume race)", async () => {
+    let nowMs = Date.UTC(2026, 11, 1, 0, 0, 0);
+    const cluster = createMockCluster({ now: () => nowMs });
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            exitCode: 0,
+            stdout: "ok\n",
+            stderr: "",
+            timedOut: false,
+            durationMs: 1,
+            truncated: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    );
+    const provider = new K8sAppsSandboxProvider({
+      loadCoreApi: () => cluster.coreApi,
+      fetch: fetchMock as unknown as typeof fetch,
+      sleep: async () => undefined,
+      now: () => nowMs,
+    });
+
+    const key = "65f1a2b3c4d5e6f7a8b9c0d1:race";
+    await provider.exec({ sessionKey: key }, "echo ok");
+    const podName = sandboxPodName(key);
+    const pvcName = sandboxPvcName(key);
+    const pod = cluster.pods.get(podName);
+    if (pod?.status) pod.status.phase = "Failed";
+
+    // Simulate a concurrent resume replacing the pod UID right before deletePodOnly.
+    cluster.coreApi.deleteNamespacedPod = vi.fn(async () => {
+      throw Object.assign(new Error("Conflict"), { code: 409 });
+    });
+
+    nowMs += 15 * 24 * 60 * 60 * 1000;
+    const res = await provider.gcIdlePvcs({ ttlDays: 14 });
+    expect(res.deleted).toEqual([]);
+    expect(res.kept).toEqual([pvcName]);
+    expect(res.errors).toEqual([]);
+    expect(cluster.pvcs.has(pvcName)).toBe(true);
+  });
 });
