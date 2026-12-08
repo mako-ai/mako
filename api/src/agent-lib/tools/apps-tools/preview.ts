@@ -168,7 +168,13 @@ export function appPreviewTools(ctx: AppsToolContext): ToolSet {
                 preview.status === 422
                   ? (preview.stderr || preview.stdout).trim()
                   : "";
-              const tail = raw ? raw.split(/\r?\n/).slice(-20).join("\n") : "";
+              const tail = raw
+                ? raw
+                    .split(/\r?\n/)
+                    .slice(-20)
+                    .join("\n")
+                    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^@\s/]+@/gi, "$1***@")
+                : "";
               return {
                 success: false,
                 error: tail ? `${preview.error}\n${tail}` : preview.error,
