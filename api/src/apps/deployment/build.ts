@@ -481,9 +481,18 @@ export async function deployBuild(
   // repository cannot provide.
   await markDeployStage(project, sha, "publishing");
   const staging = await fs.mkdtemp(path.join(os.tmpdir(), "mako-dist-"));
+  const timings = {
+    copyOutMs: 0,
+    storeUploadMs: 0,
+    pruneMs: 0,
+  };
   try {
+    const tCopyOut = Date.now();
     await readBoxDir(boxCtx(handle), `${handle.appRoot}/dist`, staging);
+    timings.copyOutMs = Date.now() - tCopyOut;
+    const tStoreUpload = Date.now();
     const result = await uploadDeployment(project, sha, staging);
+    timings.storeUploadMs = Date.now() - tStoreUpload;
     // Safe by default for every present and future caller. Existing release
     // paths can prepare bindings earlier to return a more specific error and
     // pass the proof here; a new caller that forgets still cannot publish a
@@ -495,11 +504,13 @@ export async function deployBuild(
       expected: options.expected,
       refreshing,
     });
-    return { ...result, repointed };
+    return { ...result, repointed, timings };
   } finally {
     await fs.rm(staging, { recursive: true, force: true });
     // Prune build artifacts from the shared publish sandbox ONLY after the
     // static bundle has been read & uploaded (and never for human sandboxes).
+    const tPrune = Date.now();
     await prunePublishAppArtifacts(handle, options.exec ?? execInWorktree);
+    timings.pruneMs = Date.now() - tPrune;
   }
 }
