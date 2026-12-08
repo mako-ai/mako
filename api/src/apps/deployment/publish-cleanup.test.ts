@@ -119,10 +119,12 @@ describe("publish sandbox artifact cleanup", () => {
     vi.clearAllMocks();
   });
 
-  describe("publishBoxDiskPruneScript (-maxdepth 6)", () => {
+  describe("publishBoxDiskPruneScript (-maxdepth 7/8 & live-build guard)", () => {
     it("prunes both apps/<app> (depth 3) and users/<handle>/apps/<app> (depth 5) while sparing current app and .git", async () => {
       const script = publishBoxDiskPruneScript();
-      expect(script).toContain("-maxdepth 6");
+      expect(script).toContain(`^${PUBLISH_BUILD_APP_ENV}=`);
+      expect(script).toContain("-maxdepth 8");
+      expect(script).toContain("-maxdepth 7");
       expect(script).toContain("-name .vite");
       expect(script.indexOf(".mako-installed")).toBeLessThan(
         script.indexOf("-exec rm -rf"),

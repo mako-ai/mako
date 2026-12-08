@@ -82,19 +82,22 @@ const PUBLISH_DISK_PRUNE_PERCENT = 80;
  * Build the shell script that prunes other apps' build caches when the publish
  * box disk usage is at or above `PUBLISH_DISK_PRUNE_PERCENT`.
  *
- * `-maxdepth 6` covers both `apps/<app>/{node_modules,dist,.vite}` (depth 3)
- * and `users/<handle>/apps/<app>/{node_modules,dist,.vite}` (depth 5).
- * Install stamps are removed before `rm -rf` so a timed-out prune can never
- * leave a half-deleted `node_modules` that still looks fresh.
+ * - Skips pruning when any `MAKO_BUILD_APP=*` process is alive in `/proc` so a
+ *   concurrent build in the same publish box cannot lose its `node_modules`.
+ * - `-maxdepth 7` covers `apps/<app>` (depth 3), `users/<handle>/apps/<app>`
+ *   (depth 5), and 1-level nested groups (depth 6); `.mako-installed` uses
+ *   `-maxdepth 8` so stamps are always deleted before `rm -rf`.
  */
 export function publishBoxDiskPruneScript(): string {
   return [
+    // Never prune while another build is active in the shared publish box.
+    `for p in /proc/[0-9]*; do grep -qz '^${PUBLISH_BUILD_APP_ENV}=' "$p/environ" 2>/dev/null && exit 0; done`,
     // Other apps = every node_modules/dist/.vite in the repo except this app's own.
     `top="$(git rev-parse --show-toplevel)"; here="$(pwd -P)"`,
     `used="$(df -P "$top" | awk 'NR==2 { gsub("%","",$5); print $5 }')"`,
     `[ "\${used:-0}" -ge ${PUBLISH_DISK_PRUNE_PERCENT} ] || exit 0`,
-    `find "$top" -maxdepth 6 -path '*/node_modules/.mako-installed' ! -path "$here/*" ! -path "$top/.git/*" -delete 2>/dev/null`,
-    `find "$top" -maxdepth 6 -type d \\( -name node_modules -o -name dist -o -name .vite \\) -prune ! -path "$here/*" ! -path "$top/.git/*" -exec rm -rf {} + 2>/dev/null`,
+    `find "$top" -maxdepth 8 -type f -name .mako-installed ! -path "$here/*" ! -path "$top/.git/*" -delete 2>/dev/null`,
+    `find "$top" -maxdepth 7 -type d \\( -name node_modules -o -name dist -o -name .vite \\) -prune ! -path "$here/*" ! -path "$top/.git/*" -exec rm -rf {} + 2>/dev/null`,
     `rm -rf "$HOME/.npm/_cacache" "$HOME/.cache" /tmp/mako-build-*.log 2>/dev/null`,
     `echo pruned`,
   ].join("\n");
