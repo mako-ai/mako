@@ -298,6 +298,44 @@ export async function mergeBranchToMain(
   return { merged: true, commitOid, fastForward: false };
 }
 
+export interface CheckoutTimings {
+  ensureBoxMs: number;
+  fetchMs: number;
+  resetMs: number;
+  cleanMs: number;
+  repoBytes: number;
+  commitsFetched: number;
+}
+
+const CHECKOUT_TIMINGS_PREFIX = "__MAKO_CHECKOUT_TIMINGS__ ";
+
+export function parseCheckoutTimings(
+  stdout: string,
+  ensureBoxMs: number,
+): CheckoutTimings | undefined {
+  const line = stdout
+    .split(/\r?\n/)
+    .find(l => l.startsWith(CHECKOUT_TIMINGS_PREFIX));
+  if (!line) return undefined;
+  const parts = line
+    .slice(CHECKOUT_TIMINGS_PREFIX.length)
+    .trim()
+    .split(/\s+/)
+    .map(Number);
+  if (parts.length < 5 || parts.some(n => !Number.isFinite(n) || n < 0)) {
+    return undefined;
+  }
+  const [fetchMs, resetMs, cleanMs, repoBytes, commitsFetched] = parts;
+  return {
+    ensureBoxMs,
+    fetchMs,
+    resetMs,
+    cleanMs,
+    repoBytes,
+    commitsFetched,
+  };
+}
+
 /**
  * Point the actor's sandbox at a specific commit.
  *
@@ -308,18 +346,30 @@ export async function mergeBranchToMain(
 export async function checkoutInBox(
   handle: WorktreeHandle,
   commitOid: string,
-): Promise<void> {
+): Promise<CheckoutTimings | undefined> {
+  const tEnsure = Date.now();
   const ctx = await ensureBox(handle);
+  const ensureBoxMs = Date.now() - tEnsure;
+  const root = sh(boxRoot(ctx));
+  const oid = sh(commitOid);
   const reset = await getSandboxProvider().exec(
     ctx,
     [
+      `prev_head=$(git -C ${root} rev-parse HEAD 2>/dev/null || true)`,
+      `t0=$(date +%s%3N)`,
       // Fetch the COMMIT, by sha. A publish candidate is reachable from no
       // branch (that is the point — main has not moved yet), so "fetch the
       // branches" cannot bring it; the endpoint allows want-by-sha
       // (uploadpack.allowAnySHA1InWant) for exactly this call.
-      `git -C ${sh(boxRoot(ctx))} fetch -q origin ${sh(commitOid)}`,
-      `git -C ${sh(boxRoot(ctx))} reset -q --hard ${sh(commitOid)}`,
-      `git -C ${sh(boxRoot(ctx))} clean -qfd`,
+      `git -C ${root} fetch -q origin ${oid}`,
+      `t1=$(date +%s%3N)`,
+      `git -C ${root} reset -q --hard ${oid}`,
+      `t2=$(date +%s%3N)`,
+      `git -C ${root} clean -qfd`,
+      `t3=$(date +%s%3N)`,
+      `commits=$(if [ -n "$prev_head" ]; then git -C ${root} rev-list --count "$prev_head..HEAD" 2>/dev/null || echo 0; else echo 0; fi)`,
+      `repo_bytes=$(du -sb ${sh(`${boxRoot(ctx)}/.git`)} 2>/dev/null | cut -f1 || true)`,
+      `printf '${CHECKOUT_TIMINGS_PREFIX}%s %s %s %s %s\\n' $((t1-t0)) $((t2-t1)) $((t3-t2)) "\${repo_bytes:-0}" "\${commits:-0}"`,
     ].join(" && "),
     { timeoutMs: 180_000 },
   );
@@ -328,6 +378,7 @@ export async function checkoutInBox(
       `Could not check out ${commitOid.slice(0, 8)} in the sandbox: ${reset.stderr.slice(-300)}`,
     );
   }
+  return parseCheckoutTimings(reset.stdout, ensureBoxMs);
 }
 
 /**

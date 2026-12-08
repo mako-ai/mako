@@ -173,6 +173,7 @@ export default defineConfig({
       // The publish box memory gate: no build starts into a starved box.
       "src/apps/deployment/build-memory.test.ts",
       "src/apps/deployment/store.test.ts",
+      "src/apps/worktree/checkout-timings.test.ts",
       // Post-upload & failed-build artifact cleanup in the shared publish box.
       "src/apps/deployment/publish-cleanup.test.ts",
       "src/apps/deploy-progress.test.ts",
