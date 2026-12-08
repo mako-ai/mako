@@ -426,6 +426,11 @@ export async function deployOneApp(
     updateMs: build.timings?.updateMs,
     buildMs: build.timings?.buildMs,
     uploadMs,
+    copyOutMs: deployed?.timings?.copyOutMs,
+    storeUploadMs: deployed?.timings?.storeUploadMs,
+    pruneMs: deployed?.timings?.pruneMs,
+    fileCount: deployed?.fileCount,
+    totalBytes: deployed?.totalBytes,
   });
   return { app: appRef, sha, outcome: "built" };
 }

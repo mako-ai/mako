@@ -387,6 +387,7 @@ class GcsArtifactStore implements ArtifactStore {
     metadata?: Record<string, string>,
   ): Promise<void> {
     const startedAt = Date.now();
+    const { size: bytes } = await fsPromises.stat(localPath);
     await this.storage.bucket(this.bucketName).upload(localPath, {
       destination: ensureSafeKey(key),
       metadata: {
@@ -395,10 +396,9 @@ class GcsArtifactStore implements ArtifactStore {
       },
       resumable: false,
     });
-    const [metadataResult] = await this.file(key).getMetadata();
     logger.info("Stored artifact in GCS", {
       key,
-      bytes: Number(metadataResult.size || 0),
+      bytes,
       durationMs: Date.now() - startedAt,
       storeType: this.type,
     });

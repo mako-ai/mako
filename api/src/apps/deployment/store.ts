@@ -122,13 +122,59 @@ async function walkFiles(dir: string, prefix = ""): Promise<string[]> {
   return out;
 }
 
+export const DEPLOYMENT_UPLOAD_CONCURRENCY = 16;
+
+/**
+ * Run `worker` over `items` with at most `concurrency` promises in flight.
+ * Stops pulling new items on the first failure, waits for in-flight workers
+ * to settle (avoiding unhandled rejections), and rethrows the first error.
+ */
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  let nextIndex = 0;
+  let firstError: unknown;
+  let failed = false;
+
+  const runner = async () => {
+    while (!failed) {
+      const idx = nextIndex++;
+      if (idx >= items.length) return;
+      try {
+        await worker(items[idx]);
+      } catch (error) {
+        if (!failed) {
+          failed = true;
+          firstError = error;
+        }
+        return;
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: limit }, runner));
+  if (failed) throw firstError;
+}
+
+export interface DeployUploadTimings {
+  copyOutMs: number;
+  storeUploadMs: number;
+  pruneMs: number;
+}
+
 export interface PublishResult {
   /** False when a conditional repoint lost: the live pointer had moved. */
   repointed?: boolean;
   sha: string;
   fileCount: number;
+  totalBytes?: number;
   /** True when this sha was already deployed and the upload was skipped. */
   reused: boolean;
+  timings?: DeployUploadTimings;
 }
 
 /**
@@ -141,17 +187,24 @@ export async function uploadDeployment(
   project: IAppProject,
   sha: string,
   distDir: string,
+  options?: {
+    store?: ArtifactStore;
+    concurrency?: number;
+  },
 ): Promise<PublishResult> {
   const projectId = project._id.toString();
-  const store = getArtifactStore();
+  const store = options?.store ?? getArtifactStore();
 
   // index.html is the marker: if it is already there, this sha is deployed.
-  if (await deploymentExists(projectId, sha)) {
+  const alreadyPresent = options?.store
+    ? await options.store.exists(deploymentKey(projectId, sha, "index.html"))
+    : await deploymentExists(projectId, sha);
+  if (alreadyPresent) {
     logger.info("Apps deployment already present; reusing", {
       projectId,
       sha,
     });
-    return { sha, fileCount: 0, reused: true };
+    return { sha, fileCount: 0, totalBytes: 0, reused: true };
   }
 
   const files = await walkFiles(distDir);
@@ -161,22 +214,38 @@ export async function uploadDeployment(
     );
   }
 
-  for (const rel of files) {
-    await store.put(
-      path.join(distDir, rel),
-      deploymentKey(projectId, sha, rel),
-      {
-        contentType: contentTypeFor(rel),
-        projectId,
-        sha,
-      },
-    );
-  }
+  const putOne = async (rel: string): Promise<number> => {
+    const localPath = path.join(distDir, rel);
+    const stat = await fs.stat(localPath);
+    await store.put(localPath, deploymentKey(projectId, sha, rel), {
+      contentType: contentTypeFor(rel),
+      projectId,
+      sha,
+    });
+    return stat.size;
+  };
+
+  let totalBytes = 0;
+  const assets = files.filter(rel => rel !== "index.html");
+  await runWithConcurrency(
+    assets,
+    options?.concurrency ?? DEPLOYMENT_UPLOAD_CONCURRENCY,
+    async rel => {
+      const size = await putOne(rel);
+      totalBytes += size;
+    },
+  );
+  // Upload index.html strictly LAST: deploymentExists() uses it as the marker
+  // that this sha is deployed, so a failed asset put never leaves a partial
+  // deployment that a retry would falsely reuse.
+  const indexSize = await putOne("index.html");
+  totalBytes += indexSize;
 
   logger.info("Apps deployment uploaded", {
     projectId,
     sha,
     fileCount: files.length,
+    totalBytes,
   });
-  return { sha, fileCount: files.length, reused: false };
+  return { sha, fileCount: files.length, totalBytes, reused: false };
 }
