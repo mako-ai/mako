@@ -556,6 +556,9 @@ describe("publish sandbox artifact cleanup", () => {
       const res = await buildApp(handleFor(PUBLISH_ACTOR, "apps/sales"), exec);
       expect(res.ok).toBe(true);
       expect(commands).not.toContain(FULL_PRUNE);
+      const buildCmd = commands.find(c => c.includes("npm run build"));
+      expect(buildCmd).toContain("flock -s 9");
+      expect(buildCmd).toContain("node_modules/.mako-installed");
     });
 
     it("prunes node_modules, dist, and .vite in PUBLISH_ACTOR when dependency install fails", async () => {

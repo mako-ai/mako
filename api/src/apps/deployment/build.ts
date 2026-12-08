@@ -384,17 +384,17 @@ export async function buildApp(
     () => undefined,
   );
   try {
+    // Freshness via OUR stamp, written only after a SUCCESSFUL install: npm
+    // writes .package-lock.json early during reify, so a killed install left
+    // a "fresh" stamp over a half-written tree (no vite binary) and every
+    // later publish skipped the install forever. Stamp-after-success plus
+    // rm -rf on miss makes the tree either complete or absent.
+    const ensureInstalled = `( ${INSTALL_IS_FRESH} || (rm -rf node_modules && ${installCommand({ verbose: true })} && touch node_modules/.mako-installed) )`;
     const install = await exec(
       handle,
       // npm or pnpm, as the app's own lockfile says (package-manager.ts), in
       // its verbose form — the client is watching this log live.
-      //
-      // Freshness via OUR stamp, written only after a SUCCESSFUL install: npm
-      // writes .package-lock.json early during reify, so a killed install left
-      // a "fresh" stamp over a half-written tree (no vite binary) and every
-      // later publish skipped the install forever. Stamp-after-success plus
-      // rm -rf on miss makes the tree either complete or absent.
-      `${sharedLock}set -o pipefail; ( ${INSTALL_IS_FRESH} || (rm -rf node_modules && ${installCommand({ verbose: true })} && touch node_modules/.mako-installed) ) 2>&1 | tee -a ${log}`,
+      `${sharedLock}set -o pipefail; ${ensureInstalled} 2>&1 | tee -a ${log}`,
       { timeoutMs: 300_000, env: tag },
     );
     if (install.exitCode !== 0) {
@@ -416,9 +416,12 @@ export async function buildApp(
       `${sharedLock}set -o pipefail; ( ${updateMakoPackagesCommand()} ) 2>&1 | tee -a ${log}`,
       { timeoutMs: 120_000, env: tag },
     ).catch(() => undefined);
+    // Repeat the freshness check under the shared flock before `vite build` so
+    // an 80% disk prune landing in the gap between exec calls cleanly reinstalls
+    // instead of failing the publish.
     const build = await exec(
       handle,
-      `${sharedLock}set -o pipefail; npm run build -- --base=./ 2>&1 | tee -a ${log}`,
+      `${sharedLock}set -o pipefail; ( ${ensureInstalled} && npm run build -- --base=./ ) 2>&1 | tee -a ${log}`,
       { timeoutMs: 300_000, env: { ...env, ...tag } },
     );
     if (build.exitCode !== 0 && !SUPERSEDED_EXIT_CODES.has(build.exitCode)) {
