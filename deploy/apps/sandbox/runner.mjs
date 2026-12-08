@@ -56,7 +56,11 @@ const BASE_CHILD_ENV = Object.freeze({
   HOME: "/home/mako",
   XDG_CACHE_HOME: "/home/mako/.cache",
   NPM_CONFIG_CACHE: "/home/mako/.cache/npm",
-  PNPM_STORE_DIR: "/home/mako/.cache/pnpm/store",
+  // pnpm 10 reads `npm_config_store_dir` (not `PNPM_STORE_DIR`). Keeping the
+  // store on `/workspace` (the same OpenEBS ZFS PVC mount as the apps) lets
+  // pnpm hard-link packages instead of copying 150+ MB per app, and persists
+  // the store across pod restarts. Ignored by `/etc/git/ignore`.
+  npm_config_store_dir: "/workspace/.pnpm-store",
   TMPDIR: "/tmp",
   LANG: "C.UTF-8",
   LC_ALL: "C.UTF-8",

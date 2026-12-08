@@ -560,6 +560,11 @@ describe("publish sandbox artifact cleanup", () => {
       expect(buildCmd).toContain("flock -s 9");
       expect(buildCmd).toContain("[ -f node_modules/.mako-installed ]");
       expect(buildCmd).not.toContain("-nt package-lock.json");
+      const updateCmd = commands.find(c => c.includes("@makoai/"));
+      expect(updateCmd).toContain("touch node_modules/.mako-installed");
+      const pruneScript = publishBoxDiskPruneScript();
+      expect(pruneScript).toContain('! -path "$top/.pnpm-store/*"');
+      expect(pruneScript).toContain("pnpm store prune");
     });
 
     it("prunes node_modules, dist, and .vite in PUBLISH_ACTOR when dependency install fails", async () => {
