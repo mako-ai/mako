@@ -10,8 +10,10 @@ import path from "node:path";
 import {
   DEPENDS_ON_MAKO_PACKAGES,
   INSTALL_IS_FRESH,
+  INSTALL_MANIFEST_HASH_CMD,
   IS_PNPM_APP,
   PNPM_STORE_MATCHES,
+  ensureInstalledCommand,
   installCommand,
   updateMakoPackagesCommand,
 } from "./package-manager";
@@ -103,22 +105,66 @@ assert.match(
 );
 assert.doesNotMatch(installCommand(), /append-only|loglevel/);
 
-// Freshness: the stamp must be newer than package.json AND the lockfile.
+// Freshness: content SHA-256 stamp over package.json + lockfiles.
+// Survives mtime rewrites (e.g. `git reset --hard` after `pnpm update`),
+// reinstalls on any content or lockfile change, and rejects legacy 0-byte stamps.
 {
   const dir = appDir({
     "package.json": pkg(),
-    "pnpm-lock.yaml": "",
-    "node_modules/.mako-installed": "",
+    "pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
   });
-  touch(dir, "package.json", 60);
-  touch(dir, "pnpm-lock.yaml", 60);
-  assert.equal(succeeds(dir, INSTALL_IS_FRESH), true);
-  touch(dir, "pnpm-lock.yaml", 0);
-  touch(dir, "node_modules/.mako-installed", 30);
+  const hash = spawnSync("bash", ["-c", INSTALL_MANIFEST_HASH_CMD], {
+    cwd: dir,
+    encoding: "utf8",
+  });
+  assert.equal(hash.status, 0);
+  assert.match(hash.stdout, /^[a-f0-9]{64}$/);
+
+  fs.mkdirSync(path.join(dir, "node_modules"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "node_modules/.mako-installed"), "");
   assert.equal(
     succeeds(dir, INSTALL_IS_FRESH),
     false,
-    "a lockfile-only change reinstalls",
+    "a legacy 0-byte stamp must reinstall once to write the content hash",
+  );
+
+  fs.writeFileSync(path.join(dir, "node_modules/.mako-installed"), hash.stdout);
+  assert.equal(succeeds(dir, INSTALL_IS_FRESH), true);
+
+  // Simulate `git reset --hard` rewriting package.json + pnpm-lock.yaml with a
+  // newer mtime than the stamp (same content): must stay FRESH!
+  touch(dir, "node_modules/.mako-installed", 120);
+  touch(dir, "package.json", 0);
+  touch(dir, "pnpm-lock.yaml", 0);
+  assert.equal(
+    succeeds(dir, INSTALL_IS_FRESH),
+    true,
+    "a newer mtime with unchanged content must remain fresh",
+  );
+
+  // A real lockfile content change must invalidate the stamp.
+  fs.writeFileSync(
+    path.join(dir, "pnpm-lock.yaml"),
+    "lockfileVersion: '9.0'\n# changed\n",
+  );
+  assert.equal(
+    succeeds(dir, INSTALL_IS_FRESH),
+    false,
+    "a lockfile-only content change reinstalls",
+  );
+
+  // Switching lockfiles (e.g. adding package-lock.json or removing pnpm-lock.yaml)
+  // must also invalidate the stamp.
+  fs.writeFileSync(
+    path.join(dir, "pnpm-lock.yaml"),
+    "lockfileVersion: '9.0'\n",
+  );
+  assert.equal(succeeds(dir, INSTALL_IS_FRESH), true);
+  fs.writeFileSync(path.join(dir, "package-lock.json"), "{}");
+  assert.equal(
+    succeeds(dir, INSTALL_IS_FRESH),
+    false,
+    "adding another lockfile invalidates the stamp",
   );
 }
 {
@@ -129,6 +175,10 @@ assert.doesNotMatch(installCommand(), /append-only|loglevel/);
     "no stamp, no fresh install",
   );
 }
+assert.match(
+  ensureInstalledCommand({ verbose: true }),
+  /_mako_h="\$\(.*\)" && rm -rf node_modules && .* && printf '%s' "\$_mako_h" > node_modules\/\.mako-installed/,
+);
 
 // Floating @makoai/* inside the declared range: only apps that depend on one.
 assert.equal(
