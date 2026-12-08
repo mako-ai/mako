@@ -1652,8 +1652,19 @@ export class K8sAppsSandboxProvider implements SandboxProvider {
       }
 
       try {
+        let podDeleteRace = false;
         for (const [podName, uid] of terminalPodsToDelete) {
-          await this.deletePodOnly(podName, uid);
+          const deletedPod = await this.deletePodOnly(podName, uid);
+          if (!deletedPod) {
+            // 404/409/412: pod disappeared or its UID changed (concurrent
+            // resume replaced it). Keep the PVC for this run.
+            podDeleteRace = true;
+            break;
+          }
+        }
+        if (podDeleteRace) {
+          result.kept.push(name);
+          continue;
         }
         const deleted = await this.deletePvc(name);
         if (deleted) result.deleted.push(name);

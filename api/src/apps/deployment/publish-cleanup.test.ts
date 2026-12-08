@@ -220,7 +220,7 @@ describe("publish sandbox artifact cleanup", () => {
           "bash",
           [
             "-c",
-            `exec 9>'${lockFile}' && flock -s 9 && echo locked && sleep 30`,
+            `exec 9>'${lockFile}' && flock -s 9 && echo locked && exec sleep 30`,
           ],
           { stdio: ["ignore", "pipe", "ignore"] },
         );
