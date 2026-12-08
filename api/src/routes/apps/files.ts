@@ -19,6 +19,7 @@ import {
   scopeOf,
 } from "../../apps/worktree.service";
 import { APPS_EXEC_MAX_TIMEOUT_MS } from "../../apps/config";
+import { guardPnpmExecCommand } from "../../apps/pnpm-exec-guard";
 import { publishState } from "../../apps/publish-state";
 import {
   AUTH_SECURITY,
@@ -202,7 +203,11 @@ appsFileRoutes.openapi(
       const userId = actorOf(loaded);
       const { command, cwd, timeoutMs } = c.req.valid("json");
       const handle = await ensureWorktree(loaded.project, userId);
-      const result = await execInWorktree(handle, command, { cwd, timeoutMs });
+      const result = await execInWorktree(
+        handle,
+        guardPnpmExecCommand(command),
+        { cwd, timeoutMs },
+      );
       return c.json({ success: true as const, result }, 200);
     } catch (error) {
       return handleError(c, error);

@@ -28,6 +28,7 @@ import {
   writeFile,
   writeWorktreeScratchFile,
 } from "../../../apps/worktree.service";
+import { guardPnpmExecCommand } from "../../../apps/pnpm-exec-guard";
 import {
   type AppsToolContext,
   logger,
@@ -79,10 +80,14 @@ export function appFileTools(ctx: AppsToolContext): ToolSet {
         try {
           const handle = await ensureActorWorktree(loaded.project);
           markTouched(loaded.project);
-          const result = await execInWorktree(handle, command, {
-            cwd,
-            timeoutMs: timeoutSeconds ? timeoutSeconds * 1000 : undefined,
-          });
+          const result = await execInWorktree(
+            handle,
+            guardPnpmExecCommand(command),
+            {
+              cwd,
+              timeoutMs: timeoutSeconds ? timeoutSeconds * 1000 : undefined,
+            },
+          );
           const stdout = capText(result.stdout, {
             maxChars: BASH_STDOUT_MAX_CHARS,
             headChars: BASH_STDOUT_HEAD_CHARS,
