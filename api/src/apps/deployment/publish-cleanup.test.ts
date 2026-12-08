@@ -560,8 +560,13 @@ describe("publish sandbox artifact cleanup", () => {
       expect(buildCmd).toContain("flock -s 9");
       expect(buildCmd).toContain("[ -f node_modules/.mako-installed ]");
       expect(buildCmd).not.toContain("-nt package-lock.json");
-      const updateCmd = commands.find(c => c.includes("@makoai/"));
-      expect(updateCmd).toContain("touch node_modules/.mako-installed");
+      const installCmd = commands.find(
+        c =>
+          c.includes("createHash") &&
+          c.includes("node_modules/.mako-installed"),
+      );
+      expect(installCmd).toBeDefined();
+      expect(installCmd).toContain("flock -s 9");
       const pruneScript = publishBoxDiskPruneScript();
       expect(pruneScript).toContain('! -path "$top/.pnpm-store/*"');
       expect(pruneScript).toContain("pnpm store prune");

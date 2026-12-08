@@ -20,7 +20,7 @@ import { sh } from "../box/shell";
 import { assertSafeRelPath } from "../git";
 import { resolveAppEnv } from "../env.service";
 import {
-  INSTALL_IS_FRESH,
+  ensureInstalledCommand,
   installCommand,
   updateMakoPackagesCommand,
 } from "../package-manager";
@@ -385,17 +385,17 @@ export async function buildApp(
     () => undefined,
   );
   try {
-    // Freshness via OUR stamp, written only after a SUCCESSFUL install: npm
-    // writes .package-lock.json early during reify, so a killed install left
-    // a "fresh" stamp over a half-written tree (no vite binary) and every
-    // later publish skipped the install forever. Stamp-after-success plus
-    // rm -rf on miss makes the tree either complete or absent.
-    const ensureInstalled = `( ${INSTALL_IS_FRESH} || (rm -rf node_modules && ${installCommand({ verbose: true })} && touch node_modules/.mako-installed) )`;
+    // Freshness via OUR content-hashed stamp, written only after a SUCCESSFUL
+    // install: npm writes .package-lock.json early during reify, so a killed
+    // install left a "fresh" stamp over a half-written tree (no vite binary).
+    // Hashing package.json + lockfile before install survives both the
+    // `@makoai/*` update step and `checkoutInBox`'s `git reset --hard` mtime
+    // rewrite on the next publish.
     const install = await exec(
       handle,
       // npm or pnpm, as the app's own lockfile says (package-manager.ts), in
       // its verbose form — the client is watching this log live.
-      `${sharedLock}set -o pipefail; ${ensureInstalled} 2>&1 | tee -a ${log}`,
+      `${sharedLock}set -o pipefail; ${ensureInstalledCommand({ verbose: true })} 2>&1 | tee -a ${log}`,
       { timeoutMs: 300_000, env: tag },
     );
     if (install.exitCode !== 0) {
@@ -412,18 +412,15 @@ export async function buildApp(
     // Newest @makoai/* inside the app's declared range, on every build — also
     // when node_modules was fresh, or a published SDK fix would wait for the
     // app's next dependency change. Never fails the build (see the command).
-    // Re-touch `.mako-installed` afterward so a lockfile/package.json rewrite
-    // from `pnpm update` doesn't leave them newer than the stamp and force a
-    // cold reinstall on the next publish.
     await exec(
       handle,
-      `${sharedLock}set -o pipefail; ( ${updateMakoPackagesCommand()} && { [ ! -f node_modules/.mako-installed ] || touch node_modules/.mako-installed; } ) 2>&1 | tee -a ${log}`,
+      `${sharedLock}set -o pipefail; ( ${updateMakoPackagesCommand()} ) 2>&1 | tee -a ${log}`,
       { timeoutMs: 120_000, env: tag },
     ).catch(() => undefined);
     // Guard against an 80% disk prune landing in the gap between exec calls:
     // the pruner deletes `.mako-installed` first, so test stamp EXISTENCE (not
-    // `INSTALL_IS_FRESH`, because `updateMakoPackagesCommand` above can rewrite
-    // `package-lock.json` mtime even with 0 version changes).
+    // `INSTALL_IS_FRESH`, because `updateMakoPackagesCommand` above may have
+    // mutated `package.json` or the lockfile in the working tree).
     const build = await exec(
       handle,
       `${sharedLock}set -o pipefail; ( ( [ -f node_modules/.mako-installed ] || (rm -rf node_modules && ${installCommand({ verbose: true })} && touch node_modules/.mako-installed) ) && npm run build -- --base=./ ) 2>&1 | tee -a ${log}`,

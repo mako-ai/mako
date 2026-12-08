@@ -96,15 +96,40 @@ export function updateMakoPackagesCommand(): string {
 }
 
 /**
+ * Deterministic SHA-256 over `package.json`, `pnpm-lock.yaml`, and
+ * `package-lock.json` (encoding both file presence and exact content).
+ *
+ * Uses `node` (always present in the sandbox) so it is identical on Linux and
+ * macOS without relying on `sha256sum` vs `shasum`.
+ */
+export const INSTALL_MANIFEST_HASH_CMD = `node -e 'const fs=require("fs"),c=require("crypto"),h=c.createHash("sha256");for(const f of ["package.json","pnpm-lock.yaml","package-lock.json"]){h.update(f+"\\0");if(fs.existsSync(f))h.update(fs.readFileSync(f));h.update("\\0");}process.stdout.write(h.digest("hex"))'`;
+
+/**
  * Shell test that succeeds when `node_modules` is still current: our stamp
- * (written only after a successful install) is newer than package.json AND
- * than whichever lockfile the app commits — a lockfile-only change (a
- * dependency bump, an npm → pnpm switch) must reinstall too.
+ * (written only after a successful install) holds the SHA-256 of the committed
+ * `package.json` + lockfile.
+ *
+ * Content-hashed rather than mtime-based (`-nt`): `updateMakoPackagesCommand`
+ * floats `@makoai/*` in the box and `checkoutInBox` (`git reset --hard`) later
+ * restores the committed files with a fresh mtime — mtime checks missed warm
+ * caches on every repeat publish, while content hashes survive both and still
+ * reinstall on any dependency or lockfile change (or legacy 0-byte stamp).
  */
 export const INSTALL_IS_FRESH =
-  `{ [ node_modules/.mako-installed -nt package.json ] && ` +
-  `{ [ ! -f pnpm-lock.yaml ] || [ node_modules/.mako-installed -nt pnpm-lock.yaml ]; } && ` +
-  `{ [ ! -f package-lock.json ] || [ node_modules/.mako-installed -nt package-lock.json ]; }; }`;
+  `{ [ -s node_modules/.mako-installed ] && ` +
+  `[ "$(cat node_modules/.mako-installed)" = "$(${INSTALL_MANIFEST_HASH_CMD})" ]; }`;
+
+/**
+ * Install dependencies only when `INSTALL_IS_FRESH` fails, capturing the
+ * manifest hash BEFORE running the package manager so lockfile mutations
+ * during `--no-frozen-lockfile` or subsequent `@makoai/*` updates do not
+ * invalidate the committed-state stamp on the next publish.
+ */
+export function ensureInstalledCommand(
+  options: { verbose?: boolean } = {},
+): string {
+  return `( ${INSTALL_IS_FRESH} || ( _mako_h="$(${INSTALL_MANIFEST_HASH_CMD})" && rm -rf node_modules && ${installCommand(options)} && printf '%s' "$_mako_h" > node_modules/.mako-installed ) )`;
+}
 
 /**
  * Shell test that succeeds when an existing `node_modules` does NOT conflict
