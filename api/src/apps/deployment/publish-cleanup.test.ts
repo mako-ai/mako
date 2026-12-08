@@ -474,6 +474,11 @@ describe("publish sandbox artifact cleanup", () => {
         fileCount: 3,
         reused: false,
         repointed: true,
+        timings: {
+          copyOutMs: expect.any(Number),
+          storeUploadMs: expect.any(Number),
+          pruneMs: expect.any(Number),
+        },
       });
       const expectedPrune = publishPruneScript("apps/sales", { appId: "app1" });
       expect(mocks.events).toEqual([
