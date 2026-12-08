@@ -349,8 +349,10 @@ export async function buildApp(
   handle: WorktreeHandle,
   exec: BuildExec,
 ): Promise<{ ok: boolean; output: string }> {
-  await prunePublishBoxIfFull(handle, exec);
+  // Reap dead attempts of this app and 15-min orphans first so a dead tagged
+  // process cannot cause `prunePublishBoxIfFull` to skip pruning.
   await ensurePublishBoxMemory(handle, exec);
+  await prunePublishBoxIfFull(handle, exec);
   const log = buildLogPath(handle);
   // The app's NON-SECRET env vars (env.service): `vite build` inlines the
   // `VITE_*` ones into the bundle — which is the point, that class of key is
