@@ -13,6 +13,7 @@ import {
   deployBuild,
   deploymentExists,
   ensureDeploymentBindings,
+  prunePublishAppArtifacts,
   recordDeployFailure,
   setPublishedSha,
 } from "./deployment.service";
@@ -210,7 +211,10 @@ export async function publishApp(
     sha,
     "Data binding preparation failed — main was updated but nothing was deployed; the live app still serves the last successful deployment.",
   );
-  if ("ok" in prepared) return prepared;
+  if ("ok" in prepared) {
+    await prunePublishAppArtifacts(handle, execInWorktree);
+    return prepared;
+  }
 
   const result = await deployBuild(project, sha, handle, {
     bindingsReady: true,

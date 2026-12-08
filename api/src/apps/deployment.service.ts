@@ -53,4 +53,9 @@ export {
 export type { DeploymentBindingReadiness } from "./deployment/bindings";
 export { readDeploymentAsset, serveDeploymentFile } from "./deployment/serve";
 export type { DeploymentAsset } from "./deployment/serve";
-export { buildLogPath, buildApp, deployBuild } from "./deployment/build";
+export {
+  buildLogPath,
+  buildApp,
+  deployBuild,
+  prunePublishAppArtifacts,
+} from "./deployment/build";

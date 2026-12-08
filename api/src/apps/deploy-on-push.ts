@@ -35,6 +35,7 @@ import {
   deployBuild,
   deploymentExists,
   ensureDeploymentBindings,
+  prunePublishAppArtifacts,
   recordDeployFailure,
   setPublishedSha,
 } from "./deployment.service";
@@ -402,7 +403,10 @@ export async function deployOneApp(
     sha,
     liveAtStart,
   );
-  if (!afterBuild) return overtaken();
+  if (!afterBuild) {
+    await prunePublishAppArtifacts(handle, execInWorktree);
+    return overtaken();
+  }
   const deployed = await deployBuild(project, sha, handle, {
     bindingsReady: true,
     refreshing,

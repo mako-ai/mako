@@ -64,6 +64,7 @@ vi.mock("./deployment.service", () => ({
   deployBuild: vi.fn(async () => ({ repointed: true })),
   deploymentExists: vi.fn(async () => true),
   ensureDeploymentBindings: vi.fn(async () => ({ refreshing: [] })),
+  prunePublishAppArtifacts: vi.fn(async () => true),
   recordDeployFailure: vi.fn(),
   setPublishedSha: vi.fn(async () => true),
 }));

@@ -114,6 +114,7 @@ vi.mock("./deployment.service", () => ({
     state.events.push("bindings");
     if (state.readinessError) throw state.readinessError;
   }),
+  prunePublishAppArtifacts: vi.fn(async () => true),
   recordDeployFailure: vi.fn(async (_p, _sha, stage: string) =>
     state.events.push(`record:${stage}`),
   ),
@@ -129,9 +130,11 @@ vi.mock("./deploy-progress", () => ({
 
 import { deployOneApp, deployTargetForPush } from "./deploy-on-push";
 import {
+  buildApp,
   clearPublishedSha,
   deployBuild,
   ensureDeploymentBindings,
+  prunePublishAppArtifacts,
   recordDeployFailure,
   setPublishedSha,
 } from "./deployment.service";
@@ -247,6 +250,25 @@ describe("a deploy that kept running after a newer commit went live", () => {
 
     expect(setPublishedSha).not.toHaveBeenCalled();
     expect(deployBuild).not.toHaveBeenCalled();
+    expect(state.events).toContain("clear-progress");
+  });
+
+  it("prunes build outputs when overtaken after building", async () => {
+    const newer = "2".repeat(40);
+    state.deploymentExists = false;
+    state.ancestry.add(`${sha}>${newer}`);
+    vi.mocked(buildApp).mockImplementationOnce(async () => {
+      state.events.push("build");
+      state.project.publishedSha = newer;
+      return { ok: true, output: "" };
+    });
+
+    await expect(
+      deployOneApp(workspaceId, "sales", sha),
+    ).resolves.toMatchObject({ outcome: "superseded" });
+
+    expect(deployBuild).not.toHaveBeenCalled();
+    expect(prunePublishAppArtifacts).toHaveBeenCalledTimes(1);
     expect(state.events).toContain("clear-progress");
   });
 });
