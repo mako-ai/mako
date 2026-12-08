@@ -26,8 +26,13 @@ RUN apt-get update && \
     test "$(pnpm --version)" = "${PNPM_VERSION}"
 
 # System-wide git defaults so `git commit` works cleanly even when rootfs is
-# read-only and `/home/mako/.cache` is an ephemeral emptyDir.
-RUN git config --system user.name "Mako Agent" && \
+# read-only and `/home/mako/.cache` is an ephemeral emptyDir. Ignore the
+# same-mount `.pnpm-store/` directory so git status / `git clean -fd` never
+# touch the shared hard-linked pnpm store on `/workspace`.
+RUN mkdir -p /etc/git && \
+    printf '.pnpm-store/\n' > /etc/git/ignore && \
+    git config --system core.excludesfile /etc/git/ignore && \
+    git config --system user.name "Mako Agent" && \
     git config --system user.email "agent@mako.ai" && \
     git config --system credential.helper "" && \
     git config --system advice.detachedHead false && \

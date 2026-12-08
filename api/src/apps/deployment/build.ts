@@ -106,8 +106,9 @@ export function publishBoxDiskPruneScript(
     `top="$(git rev-parse --show-toplevel)"; here="$(pwd -P)"`,
     `used="$(df -P "$top" | awk 'NR==2 { gsub("%","",$5); print $5 }')"`,
     `[ "\${used:-0}" -ge ${PUBLISH_DISK_PRUNE_PERCENT} ] || exit 0`,
-    `find "$top" -maxdepth 8 -type f -name .mako-installed ! -path "$here/*" ! -path "$top/.git/*" -delete 2>/dev/null`,
-    `find "$top" -maxdepth 7 -type d \\( -name node_modules -o -name dist -o -name .vite \\) -prune ! -path "$here/*" ! -path "$top/.git/*" -exec rm -rf {} + 2>/dev/null`,
+    `find "$top" -maxdepth 8 -type f -name .mako-installed ! -path "$here/*" ! -path "$top/.git/*" ! -path "$top/.pnpm-store/*" -delete 2>/dev/null`,
+    `find "$top" -maxdepth 7 -type d \\( -name node_modules -o -name dist -o -name .vite \\) -prune ! -path "$here/*" ! -path "$top/.git/*" ! -path "$top/.pnpm-store/*" -exec rm -rf {} + 2>/dev/null`,
+    `if command -v pnpm >/dev/null 2>&1; then pnpm store prune 2>/dev/null || true; fi`,
     `rm -rf "$HOME/.npm/_cacache" "$HOME/.cache" /tmp/mako-build-*.log 2>/dev/null`,
     `echo pruned`,
   ].join("\n");
@@ -411,9 +412,12 @@ export async function buildApp(
     // Newest @makoai/* inside the app's declared range, on every build — also
     // when node_modules was fresh, or a published SDK fix would wait for the
     // app's next dependency change. Never fails the build (see the command).
+    // Re-touch `.mako-installed` afterward so a lockfile/package.json rewrite
+    // from `pnpm update` doesn't leave them newer than the stamp and force a
+    // cold reinstall on the next publish.
     await exec(
       handle,
-      `${sharedLock}set -o pipefail; ( ${updateMakoPackagesCommand()} ) 2>&1 | tee -a ${log}`,
+      `${sharedLock}set -o pipefail; ( ${updateMakoPackagesCommand()} && { [ ! -f node_modules/.mako-installed ] || touch node_modules/.mako-installed; } ) 2>&1 | tee -a ${log}`,
       { timeoutMs: 120_000, env: tag },
     ).catch(() => undefined);
     // Guard against an 80% disk prune landing in the gap between exec calls:
