@@ -426,6 +426,7 @@ export async function deployOneApp(
     fetchMs: checkoutTimings?.fetchMs,
     resetMs: checkoutTimings?.resetMs,
     cleanMs: checkoutTimings?.cleanMs,
+    duMs: checkoutTimings?.duMs,
     repoBytes: checkoutTimings?.repoBytes,
     commitsFetched: checkoutTimings?.commitsFetched,
     installMs: build.timings?.installMs,
