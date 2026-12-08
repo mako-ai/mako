@@ -11,7 +11,9 @@
  * Reuses existing Mako metadata (`app_index`, `app_projects`, `app_lifecycle`,
  * `app_binding_state`) — zero new tables, zero database migrations.
  */
+import { Redis } from "ioredis";
 import { loggers } from "../logging";
+import { BASE_REDIS_OPTIONS } from "../utils/redis";
 import { loadAppsIndex } from "./app-index.service";
 import { pausedScheduleAppIds } from "./app-lifecycle.service";
 import {
@@ -31,10 +33,17 @@ const defaultLog = loggers.inngest("apps-critical-freshness-alarm");
 export const DEFAULT_CRITICAL_FRESHNESS_MAX_AGE_MINUTES = 75;
 
 /**
+ * Default start-grace window (minutes) after a scheduled cron occurrence before
+ * Stage 1 (`not_started`) alerts when Valkey start tracking shows 0 due
+ * bindings of an app have started.
+ */
+export const DEFAULT_CRITICAL_FRESHNESS_START_GRACE_MINUTES = 15;
+
+/**
  * Default stagger + execution grace window (minutes) after a scheduled cron
- * occurrence before an overdue binding alerts. Covers 0-10m stagger plus
- * workspace concurrency queueing and BQ runtime so normal morning ticks never
- * false-alarm.
+ * occurrence before Stage 2 (`stale`) alerts on an unfinished binding. Covers
+ * 0-10m stagger plus workspace concurrency queueing and BQ runtime so normal
+ * morning ticks never false-alarm.
  */
 export const DEFAULT_CRITICAL_FRESHNESS_GRACE_MINUTES = 35;
 
@@ -44,15 +53,187 @@ export const DEFAULT_FRESHNESS_ALERT_COOLDOWN_MINUTES = 60;
 /** Webhook delivery timeout (ms). */
 const WEBHOOK_TIMEOUT_MS = 5_000;
 
+/** Valkey key prefix for shared cross-replica webhook cooldowns. */
+const FRESHNESS_COOLDOWN_KEY_PREFIX = "mako:freshness:cooldown:";
+
+/** Valkey key prefix for best-effort binding run-start timestamps. */
+const BINDING_STARTED_KEY_PREFIX = "mako:binding:started:";
+
+/** TTL (seconds) for binding run-start timestamps in Valkey (2 hours). */
+const BINDING_STARTED_TTL_SECONDS = 7_200;
+
 /**
- * In-process per-binding webhook cooldown state:
- * `${projectId}:${binding}` -> last webhook delivery timestamp (ms).
- * Cleared when a binding returns to a fresh state.
+ * Shared cooldown store for freshness webhook alerts.
+ * Default implementation uses Valkey (`SET ... EX <ttl> NX` + `DEL`) with
+ * graceful fallback to an in-process Map when `REDIS_URL` is unset or Valkey
+ * errors.
  */
-const lastWebhookAlertAtByKey = new Map<string, number>();
+export interface FreshnessAlertCooldownStore {
+  tryAcquire(key: string, ttlMs: number, now: Date): Promise<boolean>;
+  release(key: string): Promise<void>;
+}
+
+export interface BindingRunStartedReadResult {
+  available: boolean;
+  startedAt: Date | null;
+}
+
+function createMemoryCooldownStore(): FreshnessAlertCooldownStore & {
+  clear: () => void;
+} {
+  const expiresAtByKey = new Map<string, number>();
+  return {
+    async tryAcquire(key: string, ttlMs: number, now: Date): Promise<boolean> {
+      if (ttlMs <= 0) return true;
+      const nowMs = now.getTime();
+      const expiresAt = expiresAtByKey.get(key);
+      if (expiresAt !== undefined && nowMs < expiresAt) {
+        return false;
+      }
+      expiresAtByKey.set(key, nowMs + ttlMs);
+      return true;
+    },
+    async release(key: string): Promise<void> {
+      expiresAtByKey.delete(key);
+    },
+    clear(): void {
+      expiresAtByKey.clear();
+    },
+  };
+}
+
+const fallbackMemoryCooldownStore = createMemoryCooldownStore();
+
+let sharedRedisClient: Redis | null = null;
+let sharedRedisUrl: string | null = null;
+
+function getSharedRedisClient(): Redis | null {
+  const url = process.env.REDIS_URL?.trim();
+  if (!url) return null;
+  if (sharedRedisClient && sharedRedisUrl === url) {
+    return sharedRedisClient;
+  }
+  if (sharedRedisClient) {
+    sharedRedisClient.disconnect();
+  }
+  const client = new Redis(url, {
+    ...BASE_REDIS_OPTIONS,
+    maxRetriesPerRequest: 1,
+    enableOfflineQueue: true,
+    connectTimeout: 2_000,
+    commandTimeout: 2_000,
+  });
+  client.on("error", (error: unknown) => {
+    defaultLog.warn("Critical freshness alarm Valkey error", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  });
+  sharedRedisClient = client;
+  sharedRedisUrl = url;
+  return client;
+}
+
+const defaultCooldownStore: FreshnessAlertCooldownStore = {
+  async tryAcquire(key: string, ttlMs: number, now: Date): Promise<boolean> {
+    if (ttlMs <= 0) return true;
+    const redis = getSharedRedisClient();
+    if (!redis) {
+      return fallbackMemoryCooldownStore.tryAcquire(key, ttlMs, now);
+    }
+    const ttlSeconds = Math.max(1, Math.ceil(ttlMs / 1_000));
+    try {
+      const result = await redis.set(
+        `${FRESHNESS_COOLDOWN_KEY_PREFIX}${key}`,
+        "1",
+        "EX",
+        ttlSeconds,
+        "NX",
+      );
+      return result === "OK";
+    } catch (error) {
+      defaultLog.warn(
+        "Failed to acquire freshness alert cooldown in Valkey; falling back to in-memory store",
+        {
+          key,
+          error: error instanceof Error ? error.message : String(error),
+        },
+      );
+      return fallbackMemoryCooldownStore.tryAcquire(key, ttlMs, now);
+    }
+  },
+  async release(key: string): Promise<void> {
+    await fallbackMemoryCooldownStore.release(key);
+    const redis = getSharedRedisClient();
+    if (!redis) return;
+    try {
+      await redis.del(`${FRESHNESS_COOLDOWN_KEY_PREFIX}${key}`);
+    } catch (error) {
+      defaultLog.warn("Failed to release freshness alert cooldown in Valkey", {
+        key,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  },
+};
 
 export function resetCriticalFreshnessAlertCooldowns(): void {
-  lastWebhookAlertAtByKey.clear();
+  fallbackMemoryCooldownStore.clear();
+}
+
+/**
+ * Best-effort, non-blocking write of a binding's run start timestamp to Valkey
+ * (`mako:binding:started:${projectId}:${binding}`, TTL 7200s). Swallows and
+ * logs any error so binding materialization is never blocked or slowed.
+ */
+export async function recordBindingRunStarted(
+  projectId: string,
+  binding: string,
+  startedAt: Date = new Date(),
+): Promise<void> {
+  const redis = getSharedRedisClient();
+  if (!redis) return;
+  try {
+    await redis.set(
+      `${BINDING_STARTED_KEY_PREFIX}${projectId}:${binding}`,
+      startedAt.toISOString(),
+      "EX",
+      BINDING_STARTED_TTL_SECONDS,
+    );
+  } catch (error) {
+    defaultLog.warn("Failed to record binding run start in Valkey", {
+      projectId,
+      binding,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+/**
+ * Read a binding's last recorded run start timestamp from Valkey.
+ * Returns `{ available: false, startedAt: null }` when Valkey is unset or
+ * unreachable so Stage 1 (`not_started`) degrades gracefully to Stage 2.
+ */
+export async function readBindingRunStartedAt(
+  projectId: string,
+  binding: string,
+): Promise<BindingRunStartedReadResult> {
+  const redis = getSharedRedisClient();
+  if (!redis) {
+    return { available: false, startedAt: null };
+  }
+  try {
+    const raw = await redis.get(
+      `${BINDING_STARTED_KEY_PREFIX}${projectId}:${binding}`,
+    );
+    return { available: true, startedAt: toValidDate(raw) };
+  } catch (error) {
+    defaultLog.warn("Failed to read binding run start from Valkey", {
+      projectId,
+      binding,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return { available: false, startedAt: null };
+  }
 }
 
 export function bindingAlertKey(projectId: string, binding: string): string {
@@ -71,6 +252,22 @@ export function getCriticalFreshnessMaxAgeMinutes(): number {
   const parsed = Number(raw);
   if (!Number.isFinite(parsed) || parsed <= 0) {
     return DEFAULT_CRITICAL_FRESHNESS_MAX_AGE_MINUTES;
+  }
+  return parsed;
+}
+
+/**
+ * Read `APPS_CRITICAL_FRESHNESS_START_GRACE_MINUTES` (non-negative finite
+ * number, default 15). Invalid values safely fall back to the default.
+ */
+export function getCriticalFreshnessStartGraceMinutes(): number {
+  const raw = process.env.APPS_CRITICAL_FRESHNESS_START_GRACE_MINUTES;
+  if (raw === undefined || raw.trim() === "") {
+    return DEFAULT_CRITICAL_FRESHNESS_START_GRACE_MINUTES;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return DEFAULT_CRITICAL_FRESHNESS_START_GRACE_MINUTES;
   }
   return parsed;
 }
@@ -131,6 +328,9 @@ export interface EvaluateCriticalBindingFreshnessInput {
   now?: Date;
   maxAgeMinutes?: number;
   graceMinutes?: number;
+  startGraceMinutes?: number;
+  lastStartedAt?: Date | null;
+  startTrackingAvailable?: boolean;
 }
 
 export interface CriticalBindingFreshnessEvaluation {
@@ -139,12 +339,14 @@ export interface CriticalBindingFreshnessEvaluation {
   appSlug: string;
   binding: string;
   stale: boolean;
-  reason: "fresh" | "stale" | "never_materialized";
+  reason: "fresh" | "stale" | "not_started" | "never_materialized";
   ageMinutes: number | null;
   lastFreshAt: Date | null;
   lastStatus: AppBindingRun["status"] | null;
   lastError: string | null;
   maxAgeMinutes: number;
+  prevScheduledStartAt?: Date | null;
+  effectiveStartedAt?: Date | null;
 }
 
 export interface StaleCriticalBindingAlert {
@@ -152,7 +354,7 @@ export interface StaleCriticalBindingAlert {
   projectId: string;
   appSlug: string;
   binding: string;
-  reason: "stale" | "never_materialized";
+  reason: "stale" | "not_started" | "never_materialized";
   ageMinutes: number | null;
   lastFreshAt: Date | null;
   lastStatus: AppBindingRun["status"] | null;
@@ -171,6 +373,7 @@ export interface DeliverCriticalFreshnessAlertsOptions {
   dryRun?: boolean;
   webhookUrl?: string | null;
   cooldownMinutes?: number;
+  cooldownStore?: FreshnessAlertCooldownStore;
   freshKeys?: Iterable<string>;
   fetchImpl?: typeof fetch;
   logger?: FreshnessAlertLogger;
@@ -188,8 +391,11 @@ export interface CheckCriticalAppsFreshnessOptions {
   now?: Date;
   dryRun?: boolean;
   maxAgeMinutes?: number;
+  graceMinutes?: number;
+  startGraceMinutes?: number;
   webhookUrl?: string | null;
   cooldownMinutes?: number;
+  cooldownStore?: FreshnessAlertCooldownStore;
   fetchImpl?: typeof fetch;
   logger?: FreshnessAlertLogger;
   listSchedules?: () => Promise<ScheduledAppIndexEntry[]>;
@@ -199,6 +405,10 @@ export interface CheckCriticalAppsFreshnessOptions {
     binding: string,
     workspaceId?: string,
   ) => Promise<CriticalBindingStateInput | null>;
+  readBindingRunStartedAt?: (
+    projectId: string,
+    binding: string,
+  ) => Promise<BindingRunStartedReadResult>;
 }
 
 export interface CheckCriticalAppsFreshnessResult {
@@ -297,6 +507,12 @@ export function evaluateCriticalBindingFreshness(
     input.graceMinutes >= 0
       ? input.graceMinutes
       : getCriticalFreshnessGraceMinutes();
+  const startGraceMinutes =
+    input.startGraceMinutes !== undefined &&
+    Number.isFinite(input.startGraceMinutes) &&
+    input.startGraceMinutes >= 0
+      ? input.startGraceMinutes
+      : getCriticalFreshnessStartGraceMinutes();
   const maxAgeMinutes = resolveBindingMaxAgeMinutes(
     baseMaxAgeMinutes,
     input.cron,
@@ -308,6 +524,17 @@ export function evaluateCriticalBindingFreshness(
   const state = input.state;
   const history = state?.history ?? [];
   const latestRun = history[0] ?? null;
+  const latestRunAt =
+    toValidDate(latestRun?.at) ?? toValidDate(state?.lastRunAt);
+  const lastStartedAt = toValidDate(input.lastStartedAt);
+  let effectiveStartedAt: Date | null = lastStartedAt;
+  if (
+    latestRunAt &&
+    (!effectiveStartedAt ||
+      latestRunAt.getTime() > effectiveStartedAt.getTime())
+  ) {
+    effectiveStartedAt = latestRunAt;
+  }
 
   let lastFreshAt: Date | null = null;
   for (const run of history) {
@@ -349,6 +576,8 @@ export function evaluateCriticalBindingFreshness(
       lastStatus,
       lastError,
       maxAgeMinutes,
+      prevScheduledStartAt: null,
+      effectiveStartedAt,
     };
   }
 
@@ -357,23 +586,66 @@ export function evaluateCriticalBindingFreshness(
     (now.getTime() - lastFreshAt.getTime()) / 60_000,
   );
 
-  // If the binding has a valid cron, check whether it actually missed its most
-  // recent scheduled occurrence (prevCronRunAt) beyond the configured grace
-  // window (`APPS_CRITICAL_FRESHNESS_GRACE_MINUTES`, default 35m). This
-  // prevents business-hours crons (e.g. `45 7-19 * * *` Europe/Zurich) from
-  // false-positiving overnight after their 19:45 run succeeded, while still
-  // alerting promptly when a scheduled run is missed.
+  // Two-stage cron-aware freshness evaluation:
+  // - Stage 2 (finish deadline, default +35m): if `lastFreshAt < prevScheduledFinish`,
+  //   the binding missed its finish deadline -> STALE (`reason: "stale"`).
+  // - Stage 1 (start deadline, default +15m): if `lastFreshAt >= prevScheduledFinish`
+  //   and a newer scheduled occurrence passed `+15m` (`prevScheduledStart > lastFreshAt`):
+  //   - Case A: `latestRun.status === "error"` at/after `prevScheduledStart` ->
+  //     STALE (`reason: "stale"`, immediate failure alert).
+  //   - Case B: `startTrackingAvailable === true` and `effectiveStartedAt < prevScheduledStart` ->
+  //     STALE (`reason: "not_started"`, dead scheduler / stuck queue).
+  //   - Otherwise: FRESH (run started and within 35m finish grace, or Valkey
+  //     start tracking unavailable).
   let stale = ageMinutes > maxAgeMinutes;
+  let reason: CriticalBindingFreshnessEvaluation["reason"] = stale
+    ? "stale"
+    : "fresh";
+  let prevScheduledStartAt: Date | null = null;
   const trimmedCron = input.cron?.trim();
-  if (stale && trimmedCron) {
+  if (trimmedCron) {
     try {
-      const graceMs = graceMinutes * 60_000;
-      const prevScheduled = prevCronRunAt(trimmedCron, {
+      const finishGraceMs = graceMinutes * 60_000;
+      const prevScheduledFinish = prevCronRunAt(trimmedCron, {
         timezone: input.timezone,
-        from: new Date(now.getTime() - graceMs + 1),
+        from: new Date(now.getTime() - finishGraceMs + 1),
       });
-      if (lastFreshAt.getTime() >= prevScheduled.getTime()) {
-        stale = false;
+      if (
+        ageMinutes > maxAgeMinutes &&
+        lastFreshAt.getTime() < prevScheduledFinish.getTime()
+      ) {
+        stale = true;
+        reason = "stale";
+      } else {
+        const startGraceMs = startGraceMinutes * 60_000;
+        const prevScheduledStart = prevCronRunAt(trimmedCron, {
+          timezone: input.timezone,
+          from: new Date(now.getTime() - startGraceMs + 1),
+        });
+        if (prevScheduledStart.getTime() > lastFreshAt.getTime()) {
+          prevScheduledStartAt = prevScheduledStart;
+          if (
+            latestRun?.status === "error" &&
+            latestRunAt &&
+            latestRunAt.getTime() >= prevScheduledStart.getTime()
+          ) {
+            stale = true;
+            reason = "stale";
+          } else if (
+            input.startTrackingAvailable === true &&
+            (!effectiveStartedAt ||
+              effectiveStartedAt.getTime() < prevScheduledStart.getTime())
+          ) {
+            stale = true;
+            reason = "not_started";
+          } else {
+            stale = false;
+            reason = "fresh";
+          }
+        } else {
+          stale = false;
+          reason = "fresh";
+        }
       }
     } catch {
       // Invalid cron: keep ageMinutes > maxAgeMinutes.
@@ -386,12 +658,14 @@ export function evaluateCriticalBindingFreshness(
     appSlug: input.appSlug,
     binding: input.binding,
     stale,
-    reason: stale ? "stale" : "fresh",
+    reason,
     ageMinutes,
     lastFreshAt,
     lastStatus,
     lastError,
     maxAgeMinutes,
+    prevScheduledStartAt,
+    effectiveStartedAt,
   };
 }
 
@@ -419,7 +693,7 @@ export function formatCriticalFreshnessAlertText(
     stale.length === 1 ? "binding" : "bindings"
   } stale (threshold > ${threshold}m):`;
   const lines = stale.map(item => {
-    const details: string[] = [];
+    const details: string[] = [`reason: ${item.reason}`];
     if (item.lastStatus) details.push(`status: ${item.lastStatus}`);
     if (item.lastError) {
       details.push(`last error: ${truncateError(item.lastError)}`);
@@ -443,13 +717,13 @@ export async function deliverCriticalFreshnessAlerts(
   options: DeliverCriticalFreshnessAlertsOptions = {},
 ): Promise<DeliverCriticalFreshnessAlertsResult> {
   const now = options.now ?? new Date();
-  const nowMs = now.getTime();
   const dryRun = options.dryRun === true;
   const log = options.logger ?? defaultLog;
+  const cooldownStore = options.cooldownStore ?? defaultCooldownStore;
 
   if (!dryRun && options.freshKeys) {
     for (const key of options.freshKeys) {
-      lastWebhookAlertAtByKey.delete(key);
+      await cooldownStore.release(key);
     }
   }
 
@@ -505,16 +779,18 @@ export async function deliverCriticalFreshnessAlerts(
   const cooldownMs = cooldownMinutes * 60_000;
 
   const toNotify: StaleCriticalBindingAlert[] = [];
+  const acquiredKeys: string[] = [];
   let webhookSuppressed = 0;
 
   for (const item of stale) {
     const key = bindingAlertKey(item.projectId, item.binding);
-    const lastSentAt = lastWebhookAlertAtByKey.get(key);
-    if (lastSentAt !== undefined && nowMs - lastSentAt < cooldownMs) {
+    const acquired = await cooldownStore.tryAcquire(key, cooldownMs, now);
+    if (!acquired) {
       webhookSuppressed += 1;
       continue;
     }
     toNotify.push(item);
+    acquiredKeys.push(key);
   }
 
   if (toNotify.length === 0) {
@@ -545,6 +821,9 @@ export async function deliverCriticalFreshnessAlerts(
         status: response.status,
         bindings: toNotify.length,
       });
+      for (const key of acquiredKeys) {
+        await cooldownStore.release(key);
+      }
       return {
         logged: stale.length,
         webhookSent: 0,
@@ -552,13 +831,6 @@ export async function deliverCriticalFreshnessAlerts(
         webhookError: errorMessage,
         alertPayload: payload,
       };
-    }
-
-    for (const item of toNotify) {
-      lastWebhookAlertAtByKey.set(
-        bindingAlertKey(item.projectId, item.binding),
-        nowMs,
-      );
     }
 
     return {
@@ -574,6 +846,9 @@ export async function deliverCriticalFreshnessAlerts(
       error: errorMessage,
       bindings: toNotify.length,
     });
+    for (const key of acquiredKeys) {
+      await cooldownStore.release(key);
+    }
     return {
       logged: stale.length,
       webhookSent: 0,
@@ -651,6 +926,15 @@ export async function checkCriticalAppsFreshness(
     options.listSchedules ?? (() => defaultListScheduledApps(log));
   const listPausedAppIds = options.listPausedAppIds ?? pausedScheduleAppIds;
   const readBindingState = options.readBindingState ?? getBindingState;
+  const readRunStartedAt =
+    options.readBindingRunStartedAt ?? readBindingRunStartedAt;
+  const startGraceMinutes =
+    options.startGraceMinutes !== undefined &&
+    Number.isFinite(options.startGraceMinutes) &&
+    options.startGraceMinutes >= 0
+      ? options.startGraceMinutes
+      : getCriticalFreshnessStartGraceMinutes();
+  const startGraceMs = startGraceMinutes * 60_000;
 
   const [entries, paused] = await Promise.all([
     listSchedules(),
@@ -673,13 +957,23 @@ export async function checkCriticalAppsFreshness(
     const workspaceId = entry.workspaceId.toString();
     const appSlug = deriveAppSlug(entry);
 
+    // Evaluate all critical bindings of this app first so Stage 1 (`not_started`)
+    // can be applied per-app (grouped by `prevScheduledStart`): if at least 1
+    // due binding of the app started for that scheduled slot, suppress Stage 1
+    // `not_started` for the rest of the app's bindings (they are staggered /
+    // queued behind workspace concurrency and will be caught by Stage 2 at +35m).
+    const appStartedSlotMs = new Set<number>();
+    const evaluations: Array<{
+      binding: string;
+      evaluation: CriticalBindingFreshnessEvaluation;
+    }> = [];
+
     for (const schedule of criticalSchedules) {
       checked += 1;
-      const state = await readBindingState(
-        projectId,
-        schedule.binding,
-        workspaceId,
-      );
+      const [state, started] = await Promise.all([
+        readBindingState(projectId, schedule.binding, workspaceId),
+        readRunStartedAt(projectId, schedule.binding),
+      ]);
       const evaluation = evaluateCriticalBindingFreshness({
         workspaceId,
         projectId,
@@ -690,17 +984,57 @@ export async function checkCriticalAppsFreshness(
         timezone: schedule.timezone,
         now,
         maxAgeMinutes: options.maxAgeMinutes,
+        graceMinutes: options.graceMinutes,
+        startGraceMinutes,
+        lastStartedAt: started.startedAt,
+        startTrackingAvailable: started.available,
       });
 
+      const trimmedCron = schedule.cron?.trim();
+      if (trimmedCron) {
+        try {
+          const slotMs =
+            evaluation.prevScheduledStartAt?.getTime() ??
+            prevCronRunAt(trimmedCron, {
+              timezone: schedule.timezone,
+              from: new Date(now.getTime() - startGraceMs + 1),
+            }).getTime();
+          const startedAtMs = evaluation.effectiveStartedAt?.getTime();
+          const freshAtMs = evaluation.lastFreshAt?.getTime();
+          if (
+            (startedAtMs !== undefined && startedAtMs >= slotMs) ||
+            (freshAtMs !== undefined && freshAtMs >= slotMs)
+          ) {
+            appStartedSlotMs.add(slotMs);
+          }
+        } catch {
+          // Invalid cron: no Stage 1 slot to track.
+        }
+      }
+
+      evaluations.push({ binding: schedule.binding, evaluation });
+    }
+
+    for (const { binding, evaluation } of evaluations) {
       if (evaluation.stale) {
+        if (
+          evaluation.reason === "not_started" &&
+          evaluation.prevScheduledStartAt &&
+          appStartedSlotMs.has(evaluation.prevScheduledStartAt.getTime())
+        ) {
+          // At least one due binding of this app started for this slot;
+          // suppress Stage 1 `not_started` and wait for Stage 2 (+35m).
+          continue;
+        }
         stale.push({
           workspaceId: evaluation.workspaceId,
           projectId: evaluation.projectId,
           appSlug: evaluation.appSlug,
           binding: evaluation.binding,
           reason:
-            evaluation.reason === "never_materialized"
-              ? "never_materialized"
+            evaluation.reason === "never_materialized" ||
+            evaluation.reason === "not_started"
+              ? evaluation.reason
               : "stale",
           ageMinutes: evaluation.ageMinutes,
           lastFreshAt: evaluation.lastFreshAt,
@@ -709,7 +1043,7 @@ export async function checkCriticalAppsFreshness(
           maxAgeMinutes: evaluation.maxAgeMinutes,
         });
       } else {
-        freshKeys.push(bindingAlertKey(projectId, schedule.binding));
+        freshKeys.push(bindingAlertKey(projectId, binding));
       }
     }
   }
@@ -719,6 +1053,7 @@ export async function checkCriticalAppsFreshness(
     dryRun: options.dryRun,
     webhookUrl: options.webhookUrl,
     cooldownMinutes: options.cooldownMinutes,
+    cooldownStore: options.cooldownStore,
     freshKeys,
     fetchImpl: options.fetchImpl,
     logger: log,

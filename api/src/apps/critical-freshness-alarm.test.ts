@@ -7,14 +7,17 @@ import {
   checkCriticalAppsFreshness,
   DEFAULT_CRITICAL_FRESHNESS_GRACE_MINUTES,
   DEFAULT_CRITICAL_FRESHNESS_MAX_AGE_MINUTES,
+  DEFAULT_CRITICAL_FRESHNESS_START_GRACE_MINUTES,
   DEFAULT_FRESHNESS_ALERT_COOLDOWN_MINUTES,
   evaluateCriticalBindingFreshness,
   getCriticalFreshnessGraceMinutes,
   getCriticalFreshnessMaxAgeMinutes,
+  getCriticalFreshnessStartGraceMinutes,
   getFreshnessAlertCooldownMinutes,
   resetCriticalFreshnessAlertCooldowns,
   resolveBindingMaxAgeMinutes,
   type CriticalBindingStateInput,
+  type FreshnessAlertCooldownStore,
   type FreshnessAlertLogger,
   type ScheduledAppIndexEntry,
 } from "./critical-freshness-alarm";
@@ -42,6 +45,8 @@ function makeLogger(): FreshnessAlertLogger & {
 describe("critical-freshness-alarm", () => {
   const originalMaxAge = process.env.APPS_CRITICAL_FRESHNESS_MAX_AGE_MINUTES;
   const originalGrace = process.env.APPS_CRITICAL_FRESHNESS_GRACE_MINUTES;
+  const originalStartGrace =
+    process.env.APPS_CRITICAL_FRESHNESS_START_GRACE_MINUTES;
   const originalCooldown = process.env.APPS_FRESHNESS_ALERT_COOLDOWN_MINUTES;
   const originalWebhook = process.env.APPS_FRESHNESS_ALERT_WEBHOOK_URL;
 
@@ -49,6 +54,7 @@ describe("critical-freshness-alarm", () => {
     resetCriticalFreshnessAlertCooldowns();
     delete process.env.APPS_CRITICAL_FRESHNESS_MAX_AGE_MINUTES;
     delete process.env.APPS_CRITICAL_FRESHNESS_GRACE_MINUTES;
+    delete process.env.APPS_CRITICAL_FRESHNESS_START_GRACE_MINUTES;
     delete process.env.APPS_FRESHNESS_ALERT_COOLDOWN_MINUTES;
     delete process.env.APPS_FRESHNESS_ALERT_WEBHOOK_URL;
   });
@@ -64,6 +70,12 @@ describe("critical-freshness-alarm", () => {
       delete process.env.APPS_CRITICAL_FRESHNESS_GRACE_MINUTES;
     } else {
       process.env.APPS_CRITICAL_FRESHNESS_GRACE_MINUTES = originalGrace;
+    }
+    if (originalStartGrace === undefined) {
+      delete process.env.APPS_CRITICAL_FRESHNESS_START_GRACE_MINUTES;
+    } else {
+      process.env.APPS_CRITICAL_FRESHNESS_START_GRACE_MINUTES =
+        originalStartGrace;
     }
     if (originalCooldown === undefined) {
       delete process.env.APPS_FRESHNESS_ALERT_COOLDOWN_MINUTES;
@@ -106,6 +118,24 @@ describe("critical-freshness-alarm", () => {
       for (const invalid of ["-5", "nope", "Infinity"]) {
         process.env.APPS_FRESHNESS_ALERT_COOLDOWN_MINUTES = invalid;
         expect(getFreshnessAlertCooldownMinutes()).toBe(60);
+      }
+    });
+
+    it("defaults startGraceMinutes to 15 and ignores invalid values", () => {
+      expect(getCriticalFreshnessStartGraceMinutes()).toBe(
+        DEFAULT_CRITICAL_FRESHNESS_START_GRACE_MINUTES,
+      );
+      expect(DEFAULT_CRITICAL_FRESHNESS_START_GRACE_MINUTES).toBe(15);
+
+      process.env.APPS_CRITICAL_FRESHNESS_START_GRACE_MINUTES = "20";
+      expect(getCriticalFreshnessStartGraceMinutes()).toBe(20);
+
+      process.env.APPS_CRITICAL_FRESHNESS_START_GRACE_MINUTES = "0";
+      expect(getCriticalFreshnessStartGraceMinutes()).toBe(0);
+
+      for (const invalid of ["-1", "bad", "NaN", "Infinity", ""]) {
+        process.env.APPS_CRITICAL_FRESHNESS_START_GRACE_MINUTES = invalid;
+        expect(getCriticalFreshnessStartGraceMinutes()).toBe(15);
       }
     });
   });
@@ -881,6 +911,483 @@ describe("critical-freshness-alarm", () => {
       });
       expect(evaluation.stale).toBe(true);
       expect(evaluation.reason).toBe("stale");
+    });
+
+    it("Stage 1 (not_started at +15m): missed 07:45 CET run with Valkey start tracking alerts at 08:00 CET with reason not_started", () => {
+      const evaluation = evaluateCriticalBindingFreshness({
+        workspaceId: "ws-1",
+        projectId: "app-1",
+        appSlug: "intl-sales-dashboard",
+        binding: "intl_offers_recent",
+        cron: "45 7-19 * * *",
+        timezone: "Europe/Zurich",
+        now: new Date("2026-12-08T07:00:00.000Z"),
+        startTrackingAvailable: true,
+        lastStartedAt: null,
+        state: {
+          lastMaterializedAt: new Date("2026-12-07T18:46:30.000Z"),
+          history: [
+            { at: new Date("2026-12-07T18:46:30.000Z"), status: "ready" },
+          ],
+        },
+      });
+      expect(evaluation.stale).toBe(true);
+      expect(evaluation.reason).toBe("not_started");
+    });
+
+    it("Stage 1 suppressed when run started: 07:45 CET started at 07:55 CET stays quiet at 08:00 and 08:15 CET, then alerts at 08:30 CET", () => {
+      const state: CriticalBindingStateInput = {
+        lastMaterializedAt: new Date("2026-12-07T18:46:30.000Z"),
+        history: [
+          { at: new Date("2026-12-07T18:46:30.000Z"), status: "ready" },
+        ],
+      };
+      const baseInput = {
+        workspaceId: "ws-1",
+        projectId: "app-1",
+        appSlug: "intl-sales-dashboard",
+        binding: "intl_offers_recent",
+        cron: "45 7-19 * * *",
+        timezone: "Europe/Zurich",
+        startTrackingAvailable: true,
+        lastStartedAt: new Date("2026-12-08T06:55:00.000Z"),
+        state,
+      };
+
+      const at0800 = evaluateCriticalBindingFreshness({
+        ...baseInput,
+        now: new Date("2026-12-08T07:00:00.000Z"),
+      });
+      expect(at0800.stale).toBe(false);
+      expect(at0800.reason).toBe("fresh");
+
+      const at0815 = evaluateCriticalBindingFreshness({
+        ...baseInput,
+        now: new Date("2026-12-08T07:15:00.000Z"),
+      });
+      expect(at0815.stale).toBe(false);
+      expect(at0815.reason).toBe("fresh");
+
+      const at0830 = evaluateCriticalBindingFreshness({
+        ...baseInput,
+        now: new Date("2026-12-08T07:30:00.000Z"),
+      });
+      expect(at0830.stale).toBe(true);
+      expect(at0830.reason).toBe("stale");
+    });
+
+    it("Stage 1 graceful degradation when Valkey unavailable: stays quiet at 08:00 and 08:15 CET, alerts at 08:30 CET (+35m)", () => {
+      const state: CriticalBindingStateInput = {
+        lastMaterializedAt: new Date("2026-12-07T18:46:30.000Z"),
+        history: [
+          { at: new Date("2026-12-07T18:46:30.000Z"), status: "ready" },
+        ],
+      };
+      const baseInput = {
+        workspaceId: "ws-1",
+        projectId: "app-1",
+        appSlug: "intl-sales-dashboard",
+        binding: "intl_offers_recent",
+        cron: "45 7-19 * * *",
+        timezone: "Europe/Zurich",
+        startTrackingAvailable: false,
+        lastStartedAt: null,
+        state,
+      };
+
+      expect(
+        evaluateCriticalBindingFreshness({
+          ...baseInput,
+          now: new Date("2026-12-08T07:00:00.000Z"),
+        }).stale,
+      ).toBe(false);
+
+      expect(
+        evaluateCriticalBindingFreshness({
+          ...baseInput,
+          now: new Date("2026-12-08T07:15:00.000Z"),
+        }).stale,
+      ).toBe(false);
+
+      const at0830 = evaluateCriticalBindingFreshness({
+        ...baseInput,
+        now: new Date("2026-12-08T07:30:00.000Z"),
+      });
+      expect(at0830.stale).toBe(true);
+      expect(at0830.reason).toBe("stale");
+    });
+
+    it("failed run after 07:45 CET (status: error at 06:46Z) alerts promptly at 08:00 CET (+15m) with reason stale and lastError", () => {
+      const evaluation = evaluateCriticalBindingFreshness({
+        workspaceId: "ws-1",
+        projectId: "app-1",
+        appSlug: "intl-sales-dashboard",
+        binding: "intl_offers_recent",
+        cron: "45 7-19 * * *",
+        timezone: "Europe/Zurich",
+        now: new Date("2026-12-08T07:00:00.000Z"),
+        startTrackingAvailable: true,
+        lastStartedAt: new Date("2026-12-08T06:45:30.000Z"),
+        state: {
+          lastMaterializedAt: new Date("2026-12-07T18:46:30.000Z"),
+          history: [
+            {
+              at: new Date("2026-12-08T06:46:00.000Z"),
+              status: "error",
+              error: "BigQuery timeout",
+            },
+            { at: new Date("2026-12-07T18:46:30.000Z"), status: "ready" },
+          ],
+        },
+      });
+      expect(evaluation.stale).toBe(true);
+      expect(evaluation.reason).toBe("stale");
+      expect(evaluation.lastError).toBe("BigQuery timeout");
+    });
+
+    it("per-app Stage 1 (0 of 2 due bindings started at +15m): fires Stage 1 not_started and includes reason in alert payload", async () => {
+      const scheduleEntry: ScheduledAppIndexEntry = {
+        workspaceId: "ws-1",
+        appId: "app-1",
+        appSlug: "intl-sales-dashboard",
+        schedules: [
+          {
+            binding: "offers_a",
+            cron: "45 7-19 * * *",
+            timezone: "Europe/Zurich",
+            refreshTier: "critical",
+          },
+          {
+            binding: "offers_b",
+            cron: "45 7-19 * * *",
+            timezone: "Europe/Zurich",
+            refreshTier: "critical",
+          },
+        ],
+      };
+      const yesterdayState: CriticalBindingStateInput = {
+        lastMaterializedAt: new Date("2026-12-07T18:46:30.000Z"),
+        history: [
+          { at: new Date("2026-12-07T18:46:30.000Z"), status: "ready" },
+        ],
+      };
+
+      const result = await checkCriticalAppsFreshness({
+        now: new Date("2026-12-08T07:00:00.000Z"),
+        dryRun: true,
+        logger: makeLogger(),
+        listSchedules: async () => [scheduleEntry],
+        listPausedAppIds: async () => new Set(),
+        readBindingState: async () => yesterdayState,
+        readBindingRunStartedAt: async () => ({
+          available: true,
+          startedAt: null,
+        }),
+      });
+
+      expect(result.checked).toBe(2);
+      expect(result.stale).toHaveLength(2);
+      expect(result.stale.map(s => s.reason)).toEqual([
+        "not_started",
+        "not_started",
+      ]);
+      expect(result.alertPayload?.text).toContain("reason: not_started");
+    });
+
+    it("per-app Stage 1 (1 of 2 due bindings started at +2m): suppresses Stage 1 at +15m, then Stage 2 fires on the unfinished 2nd binding at +35m", async () => {
+      const scheduleEntry: ScheduledAppIndexEntry = {
+        workspaceId: "ws-1",
+        appId: "app-1",
+        appSlug: "intl-sales-dashboard",
+        schedules: [
+          {
+            binding: "offers_a",
+            cron: "45 7-19 * * *",
+            timezone: "Europe/Zurich",
+            refreshTier: "critical",
+          },
+          {
+            binding: "offers_b",
+            cron: "45 7-19 * * *",
+            timezone: "Europe/Zurich",
+            refreshTier: "critical",
+          },
+        ],
+      };
+      const yesterdayState: CriticalBindingStateInput = {
+        lastMaterializedAt: new Date("2026-12-07T18:46:30.000Z"),
+        history: [
+          { at: new Date("2026-12-07T18:46:30.000Z"), status: "ready" },
+        ],
+      };
+      const readRunStartedAt = async (_projectId: string, binding: string) => ({
+        available: true,
+        startedAt:
+          binding === "offers_a" ? new Date("2026-12-08T06:47:00.000Z") : null,
+      });
+
+      // At 08:00 CET (+15m): offers_a started at +2m, offers_b still queued -> 0 Stage 1 alerts.
+      const atPlus15 = await checkCriticalAppsFreshness({
+        now: new Date("2026-12-08T07:00:00.000Z"),
+        dryRun: true,
+        logger: makeLogger(),
+        listSchedules: async () => [scheduleEntry],
+        listPausedAppIds: async () => new Set(),
+        readBindingState: async () => yesterdayState,
+        readBindingRunStartedAt: readRunStartedAt,
+      });
+      expect(atPlus15.checked).toBe(2);
+      expect(atPlus15.stale).toHaveLength(0);
+
+      // At 08:30 CET (+45m, past +35m finish grace): offers_a finished, offers_b never finished -> Stage 2 fires on offers_b.
+      const atPlus45 = await checkCriticalAppsFreshness({
+        now: new Date("2026-12-08T07:30:00.000Z"),
+        dryRun: true,
+        logger: makeLogger(),
+        listSchedules: async () => [scheduleEntry],
+        listPausedAppIds: async () => new Set(),
+        readBindingState: async (_projectId, binding) =>
+          binding === "offers_a"
+            ? {
+                lastMaterializedAt: new Date("2026-12-08T06:50:00.000Z"),
+                history: [
+                  { at: new Date("2026-12-08T06:50:00.000Z"), status: "ready" },
+                ],
+              }
+            : yesterdayState,
+        readBindingRunStartedAt: readRunStartedAt,
+      });
+      expect(atPlus45.stale).toHaveLength(1);
+      expect(atPlus45.stale[0]?.binding).toBe("offers_b");
+      expect(atPlus45.stale[0]?.reason).toBe("stale");
+    });
+
+    it("shared Valkey cooldown across 2 replicas: atomic SET NX suppresses replica 2, releases on webhook failure and on recovery", async () => {
+      const storeMap = new Map<string, number>();
+      const tryAcquireSpy = vi.fn(
+        async (key: string, ttlMs: number, now: Date) => {
+          const expiresAt = storeMap.get(key);
+          if (expiresAt !== undefined && now.getTime() < expiresAt) {
+            return false;
+          }
+          storeMap.set(key, now.getTime() + ttlMs);
+          return true;
+        },
+      );
+      const releaseSpy = vi.fn(async (key: string) => {
+        storeMap.delete(key);
+      });
+      const sharedCooldownStore: FreshnessAlertCooldownStore = {
+        tryAcquire: tryAcquireSpy,
+        release: releaseSpy,
+      };
+
+      const webhookUrl = "https://hooks.slack.com/services/T00/B00/SHARED";
+      const schedules: ScheduledAppIndexEntry[] = [
+        {
+          workspaceId: "ws-1",
+          appId: "app-shared",
+          appSlug: "core-metrics",
+          schedules: [
+            {
+              binding: "kpi",
+              cron: "*/15 * * * *",
+              refreshTier: "critical",
+            },
+          ],
+        },
+      ];
+      const staleStateAt = (ref: Date): CriticalBindingStateInput => ({
+        lastMaterializedAt: minutesAgo(90, ref),
+        history: [{ at: minutesAgo(90, ref), status: "ready" }],
+      });
+      const freshStateAt = (ref: Date): CriticalBindingStateInput => ({
+        lastMaterializedAt: minutesAgo(5, ref),
+        history: [{ at: minutesAgo(5, ref), status: "ready" }],
+      });
+
+      const t0 = new Date("2026-12-07T14:00:00.000Z");
+      const okFetch = vi.fn(async () => new Response("ok", { status: 200 }));
+
+      // Replica 1 acquires cooldown and sends webhook
+      const replica1 = await checkCriticalAppsFreshness({
+        now: t0,
+        webhookUrl,
+        cooldownStore: sharedCooldownStore,
+        fetchImpl: okFetch as unknown as typeof fetch,
+        logger: makeLogger(),
+        listSchedules: async () => schedules,
+        listPausedAppIds: async () => new Set(),
+        readBindingState: async () => staleStateAt(t0),
+      });
+      expect(replica1.webhookSent).toBe(1);
+      expect(replica1.webhookSuppressed).toBe(0);
+      expect(okFetch).toHaveBeenCalledTimes(1);
+
+      // Replica 2 runs concurrently / immediately after -> suppressed by shared store
+      const replica2 = await checkCriticalAppsFreshness({
+        now: new Date(t0.getTime() + 1_000),
+        webhookUrl,
+        cooldownStore: sharedCooldownStore,
+        fetchImpl: okFetch as unknown as typeof fetch,
+        logger: makeLogger(),
+        listSchedules: async () => schedules,
+        listPausedAppIds: async () => new Set(),
+        readBindingState: async () => staleStateAt(t0),
+      });
+      expect(replica2.webhookSent).toBe(0);
+      expect(replica2.webhookSuppressed).toBe(1);
+      expect(okFetch).toHaveBeenCalledTimes(1);
+
+      // Recovery releases cooldown key so a subsequent outage alerts immediately
+      const t15 = new Date(t0.getTime() + 15 * 60_000);
+      const recovered = await checkCriticalAppsFreshness({
+        now: t15,
+        webhookUrl,
+        cooldownStore: sharedCooldownStore,
+        fetchImpl: okFetch as unknown as typeof fetch,
+        logger: makeLogger(),
+        listSchedules: async () => schedules,
+        listPausedAppIds: async () => new Set(),
+        readBindingState: async () => freshStateAt(t15),
+      });
+      expect(recovered.stale).toHaveLength(0);
+      expect(releaseSpy).toHaveBeenCalledWith("app-shared:kpi");
+
+      // Webhook failure releases cooldown so the next 15m tick retries
+      const t30 = new Date(t0.getTime() + 30 * 60_000);
+      const failFetch = vi.fn(
+        async () => new Response("error", { status: 503 }),
+      );
+      const failedTick = await checkCriticalAppsFreshness({
+        now: t30,
+        webhookUrl,
+        cooldownStore: sharedCooldownStore,
+        fetchImpl: failFetch as unknown as typeof fetch,
+        logger: makeLogger(),
+        listSchedules: async () => schedules,
+        listPausedAppIds: async () => new Set(),
+        readBindingState: async () => staleStateAt(t30),
+      });
+      expect(failedTick.webhookSent).toBe(0);
+      expect(failedTick.webhookError).toBe("Webhook returned HTTP 503");
+      expect(releaseSpy).toHaveBeenCalledTimes(2);
+
+      // Next 15m tick retries immediately and succeeds
+      const t45 = new Date(t0.getTime() + 45 * 60_000);
+      const retryTick = await checkCriticalAppsFreshness({
+        now: t45,
+        webhookUrl,
+        cooldownStore: sharedCooldownStore,
+        fetchImpl: okFetch as unknown as typeof fetch,
+        logger: makeLogger(),
+        listSchedules: async () => schedules,
+        listPausedAppIds: async () => new Set(),
+        readBindingState: async () => staleStateAt(t45),
+      });
+      expect(retryTick.webhookSent).toBe(1);
+      expect(retryTick.webhookSuppressed).toBe(0);
+      expect(okFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it("two-stage daytime slot (10:45Z after 09:50Z ready run, age 70m <= 75m): alerts at 11:00Z (+15m) for both dead scheduler and 10:46Z error", async () => {
+      const scheduleEntry: ScheduledAppIndexEntry = {
+        workspaceId: "ws-1",
+        appId: "app-1",
+        appSlug: "intl-sales-dashboard",
+        schedules: [
+          {
+            binding: "intl_offers_recent",
+            cron: "45 7-19 * * *",
+            timezone: "Europe/Zurich",
+            refreshTier: "critical",
+          },
+        ],
+      };
+
+      // Dead scheduler on 10:45Z slot (age = 70m <= 75m): alerts at 11:00Z (+15m) with reason=not_started.
+      const deadScheduler = await checkCriticalAppsFreshness({
+        now: new Date("2026-12-08T11:00:00.000Z"),
+        dryRun: true,
+        logger: makeLogger(),
+        listSchedules: async () => [scheduleEntry],
+        listPausedAppIds: async () => new Set(),
+        readBindingState: async () => ({
+          lastMaterializedAt: new Date("2026-12-08T09:50:00.000Z"),
+          history: [
+            { at: new Date("2026-12-08T09:50:00.000Z"), status: "ready" },
+          ],
+        }),
+        readBindingRunStartedAt: async () => ({
+          available: true,
+          startedAt: new Date("2026-12-08T09:46:00.000Z"),
+        }),
+      });
+      expect(deadScheduler.stale).toHaveLength(1);
+      expect(deadScheduler.stale[0]?.reason).toBe("not_started");
+
+      // Failed run at 10:46Z (age = 70m <= 75m): alerts at 11:00Z (+15m) with reason=stale and lastError.
+      const failedDaytime = await checkCriticalAppsFreshness({
+        now: new Date("2026-12-08T11:00:00.000Z"),
+        dryRun: true,
+        logger: makeLogger(),
+        listSchedules: async () => [scheduleEntry],
+        listPausedAppIds: async () => new Set(),
+        readBindingState: async () => ({
+          lastMaterializedAt: new Date("2026-12-08T09:50:00.000Z"),
+          history: [
+            {
+              at: new Date("2026-12-08T10:46:00.000Z"),
+              status: "error",
+              error: "BQ slot timeout",
+            },
+            { at: new Date("2026-12-08T09:50:00.000Z"), status: "ready" },
+          ],
+        }),
+        readBindingRunStartedAt: async () => ({
+          available: true,
+          startedAt: new Date("2026-12-08T10:45:30.000Z"),
+        }),
+      });
+      expect(failedDaytime.stale).toHaveLength(1);
+      expect(failedDaytime.stale[0]?.reason).toBe("stale");
+      expect(failedDaytime.stale[0]?.lastError).toBe("BQ slot timeout");
+    });
+
+    it("two-stage daily cron (0 6 * * *): alerts at 06:15Z (+15m) when 0 run started", async () => {
+      const res = await checkCriticalAppsFreshness({
+        now: new Date("2026-12-08T06:15:00.000Z"),
+        dryRun: true,
+        logger: makeLogger(),
+        listSchedules: async () => [
+          {
+            workspaceId: "ws-1",
+            appId: "app-1",
+            appSlug: "intl-sales-dashboard",
+            schedules: [
+              {
+                binding: "intl_calls_2025_q1",
+                cron: "0 6 * * *",
+                timezone: "UTC",
+                refreshTier: "critical",
+              },
+            ],
+          },
+        ],
+        listPausedAppIds: async () => new Set(),
+        readBindingState: async () => ({
+          lastMaterializedAt: new Date("2026-12-07T06:02:00.000Z"),
+          history: [
+            { at: new Date("2026-12-07T06:02:00.000Z"), status: "ready" },
+          ],
+        }),
+        readBindingRunStartedAt: async () => ({
+          available: true,
+          startedAt: new Date("2026-12-07T06:00:30.000Z"),
+        }),
+      });
+      expect(res.stale).toHaveLength(1);
+      expect(res.stale[0]?.reason).toBe("not_started");
     });
   });
 });
