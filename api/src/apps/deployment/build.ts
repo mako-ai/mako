@@ -416,12 +416,13 @@ export async function buildApp(
       `${sharedLock}set -o pipefail; ( ${updateMakoPackagesCommand()} ) 2>&1 | tee -a ${log}`,
       { timeoutMs: 120_000, env: tag },
     ).catch(() => undefined);
-    // Repeat the freshness check under the shared flock before `vite build` so
-    // an 80% disk prune landing in the gap between exec calls cleanly reinstalls
-    // instead of failing the publish.
+    // Guard against an 80% disk prune landing in the gap between exec calls:
+    // the pruner deletes `.mako-installed` first, so test stamp EXISTENCE (not
+    // `INSTALL_IS_FRESH`, because `updateMakoPackagesCommand` above can rewrite
+    // `package-lock.json` mtime even with 0 version changes).
     const build = await exec(
       handle,
-      `${sharedLock}set -o pipefail; ( ${ensureInstalled} && npm run build -- --base=./ ) 2>&1 | tee -a ${log}`,
+      `${sharedLock}set -o pipefail; ( ( [ -f node_modules/.mako-installed ] || (rm -rf node_modules && ${installCommand({ verbose: true })} && touch node_modules/.mako-installed) ) && npm run build -- --base=./ ) 2>&1 | tee -a ${log}`,
       { timeoutMs: 300_000, env: { ...env, ...tag } },
     );
     if (build.exitCode !== 0 && !SUPERSEDED_EXIT_CODES.has(build.exitCode)) {
