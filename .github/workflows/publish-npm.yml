@@ -35,6 +35,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v5
       - uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
@@ -57,15 +58,12 @@ jobs:
         run: |
           v=$(node -p "require('./package.json').version")
           [ "${GITHUB_REF_NAME}" = "${{ steps.pkg.outputs.name }}-v$v" ] || { echo "tag $GITHUB_REF_NAME != package.json $v"; exit 1; }
+      - name: Install CLI dependencies
+        if: steps.pkg.outputs.name == 'cli'
+        run: pnpm install --frozen-lockfile --filter @makoai/cli...
       - name: Tests
         working-directory: ${{ steps.pkg.outputs.dir }}
-        run: |
-          # The cli depends on the workspace app-sdk; resolve it for the tests
-          # without a full pnpm install.
-          if [ "${{ steps.pkg.outputs.name }}" = "cli" ]; then
-            mkdir -p node_modules/@makoai && ln -sfn ../../../app-sdk node_modules/@makoai/app-sdk
-          fi
-          node --test
+        run: node --test
       - name: Rewrite workspace:* to the published version (cli → app-sdk)
         if: steps.pkg.outputs.name == 'cli'
         working-directory: ${{ steps.pkg.outputs.dir }}
