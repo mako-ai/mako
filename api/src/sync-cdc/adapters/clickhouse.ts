@@ -6,6 +6,7 @@ import type {
 } from "../../database/workspace-schema";
 import { connectionsRepo } from "../../repositories/connections";
 import { databaseConnectionService } from "../../services/database-connection.service";
+import { buildClickHouseClientConfig } from "../../databases/drivers/clickhouse/config";
 import { loggers } from "../../logging";
 import { buildParquetFromBatches } from "../../utils/streaming-parquet-builder";
 import {
@@ -468,11 +469,10 @@ export class ClickHouseDestinationAdapter implements CdcDestinationAdapter {
     options?: { skipDrop?: boolean; skipParquetCleanup?: boolean },
   ): Promise<{ loaded: number }> {
     const destination = await this.resolveDestination();
-    const conn = destination.connection as any;
     const db = this.getDatabase();
     const fullStaging = `${escId(db)}.${escId(stagingTable)}`;
 
-    const config = this.buildClientConfig(conn);
+    const config = buildClickHouseClientConfig(destination, db);
     const client = createClient(config);
 
     try {
@@ -717,77 +717,5 @@ export class ClickHouseDestinationAdapter implements CdcDestinationAdapter {
     await this.executeQuery(
       `DROP TABLE IF EXISTS ${escId(db)}.${escId(tableName)}`,
     );
-  }
-
-  private buildClientConfig(conn: any): {
-    url: string;
-    username: string;
-    password: string;
-    database: string;
-    request_timeout: number;
-    keep_alive: { enabled: boolean; idle_socket_ttl: number };
-  } {
-    const baseConfig = {
-      request_timeout: 120_000,
-      keep_alive: { enabled: true, idle_socket_ttl: 2500 },
-    };
-
-    if (conn.connectionString) {
-      const parsed = this.parseConnectionString(conn.connectionString);
-      return { ...parsed, ...baseConfig };
-    }
-
-    let host = conn.host || "http://localhost";
-    if (!host.startsWith("http://") && !host.startsWith("https://")) {
-      host = (conn.ssl ? "https://" : "http://") + host;
-    }
-
-    const port = conn.port || (conn.ssl ? 8443 : 8123);
-    const url = new URL(host);
-    url.port = String(port);
-
-    return {
-      url: url.toString().replace(/\/$/, ""),
-      username: conn.username || conn.user || "default",
-      password: conn.password || "",
-      database: conn.database || this.getDatabase(),
-      ...baseConfig,
-    };
-  }
-
-  private parseConnectionString(connectionString: string): {
-    url: string;
-    username: string;
-    password: string;
-    database: string;
-  } {
-    let normalized = connectionString.trim();
-    if (normalized.startsWith("jdbc:clickhouse://")) {
-      normalized = normalized.replace("jdbc:clickhouse://", "https://");
-    } else if (normalized.startsWith("clickhouse://")) {
-      normalized = normalized.replace("clickhouse://", "https://");
-    }
-
-    const url = new URL(normalized);
-    const protocol = url.protocol === "https:" ? "https" : "http";
-    const host = url.hostname;
-    const port = url.port || (protocol === "https" ? "8443" : "8123");
-    const user =
-      url.searchParams.get("user") ||
-      url.searchParams.get("username") ||
-      url.username ||
-      "default";
-    const password = url.searchParams.get("password") || url.password || "";
-    const database =
-      url.searchParams.get("database") ||
-      url.pathname.replace(/^\//, "") ||
-      this.getDatabase();
-
-    return {
-      url: `${protocol}://${host}:${port}`,
-      username: decodeURIComponent(user),
-      password: decodeURIComponent(password),
-      database,
-    };
   }
 }
