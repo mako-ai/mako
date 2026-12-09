@@ -191,6 +191,8 @@ export const workspaceRepo: WorkspaceRepository = {
   createMcpToken: input => activeWorkspaceRepo.createMcpToken(input),
   findValidMcpTokenByAccessHash: (accessTokenHash, now) =>
     activeWorkspaceRepo.findValidMcpTokenByAccessHash(accessTokenHash, now),
+  findMcpTokenByRefreshHash: refreshTokenHash =>
+    activeWorkspaceRepo.findMcpTokenByRefreshHash(refreshTokenHash),
   hasActiveMcpAgentSession: input =>
     activeWorkspaceRepo.hasActiveMcpAgentSession(input),
   rotateMcpRefreshToken: input =>

@@ -675,6 +675,9 @@ export interface WorkspaceRepository {
     accessTokenHash: string,
     now?: Date,
   ): Promise<McpOAuthTokenRecord | null>;
+  findMcpTokenByRefreshHash(
+    refreshTokenHash: string,
+  ): Promise<McpOAuthTokenRecord | null>;
   hasActiveMcpAgentSession(input: {
     workspaceId: string;
     userId: string;

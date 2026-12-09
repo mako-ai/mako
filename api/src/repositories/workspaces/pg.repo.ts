@@ -2065,6 +2065,20 @@ export class PgWorkspaceRepository implements WorkspaceRepository {
     return rows[0] ? pgMcpTokenToRecord(rows[0]) : null;
   }
 
+  async findMcpTokenByRefreshHash(
+    refreshTokenHash: string,
+  ): Promise<McpOAuthTokenRecord | null> {
+    if (!refreshTokenHash) {
+      return null;
+    }
+    const rows = await this.getDb()
+      .select()
+      .from(mcpOAuthTokens)
+      .where(eq(mcpOAuthTokens.refreshTokenHash, refreshTokenHash))
+      .limit(1);
+    return rows[0] ? pgMcpTokenToRecord(rows[0]) : null;
+  }
+
   async hasActiveMcpAgentSession(input: {
     workspaceId: string;
     userId: string;

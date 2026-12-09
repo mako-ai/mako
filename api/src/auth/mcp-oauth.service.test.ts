@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { count, eq, type SQL } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { mcpOAuthTokens } from "../database/pg/schema";
+import { loggers } from "../logging";
 import { workspaceRepo } from "../repositories/workspaces";
 import {
   ensureTestMember,
@@ -333,6 +334,75 @@ it("refresh never adds or keeps internal scopes", async () => {
     refreshToken: grant.refreshToken,
   });
   expect(renewed.scopes).not.toContain("workflows:runtime");
+});
+
+it("refused refresh logs client_id, hash8, reason, and exists_under_other_client_id with 0 raw token", async () => {
+  const grant = await authorize("Telemetry Client");
+  const warnSpy = vi.spyOn(loggers.auth(), "warn");
+
+  await expect(
+    refreshAccessToken({
+      clientId: "other-client",
+      refreshToken: grant.refreshToken,
+    }),
+  ).rejects.toThrow("invalid_grant");
+
+  const unknownToken = "mcprt_unknown_refresh_token_1234567890";
+  await expect(
+    refreshAccessToken({
+      clientId: grant.clientId,
+      refreshToken: unknownToken,
+    }),
+  ).rejects.toThrow("invalid_grant");
+
+  await patchToken(
+    eq(mcpOAuthTokens.refreshTokenHash, hash(grant.refreshToken)),
+    { refreshExpiresAt: new Date(Date.now() - 60_000) },
+  );
+  await expect(
+    refreshAccessToken({
+      clientId: grant.clientId,
+      refreshToken: grant.refreshToken,
+    }),
+  ).rejects.toThrow("invalid_grant");
+
+  await expect(
+    refreshAccessToken({
+      clientId: ACP_MCP_CLIENT_ID,
+      refreshToken: grant.refreshToken,
+    }),
+  ).rejects.toThrow("invalid_grant");
+
+  const payloads = warnSpy.mock.calls
+    .filter(c => c[0] === "MCP OAuth refresh refused")
+    .map(c => c[1] as Record<string, unknown>);
+  expect(payloads).toContainEqual({
+    client_id: "other-client",
+    hash8: hash(grant.refreshToken).slice(0, 8),
+    reason: "client_mismatch",
+    exists_under_other_client_id: true,
+  });
+  expect(payloads).toContainEqual({
+    client_id: grant.clientId,
+    hash8: hash(unknownToken).slice(0, 8),
+    reason: "unknown_token",
+    exists_under_other_client_id: false,
+  });
+  expect(payloads).toContainEqual({
+    client_id: grant.clientId,
+    hash8: hash(grant.refreshToken).slice(0, 8),
+    reason: "expired",
+    exists_under_other_client_id: false,
+  });
+  expect(payloads).toContainEqual({
+    client_id: ACP_MCP_CLIENT_ID,
+    hash8: hash(grant.refreshToken).slice(0, 8),
+    reason: "acp_blocked",
+    exists_under_other_client_id: false,
+  });
+  const serialized = JSON.stringify(warnSpy.mock.calls);
+  expect(serialized).not.toContain(grant.refreshToken);
+  expect(serialized).not.toContain(unknownToken);
 });
 
 it("workspaceService.removeMember revokes the member's MCP grants and API keys", async () => {
