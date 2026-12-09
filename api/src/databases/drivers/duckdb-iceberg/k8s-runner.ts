@@ -423,14 +423,6 @@ export class K8sDuckDBQueryRunner implements DuckDBQueryRunner {
     return this.coreApi;
   }
 
-  private headersFor(podName: string, extra?: Record<string, string>) {
-    const token = duckdbK8sAuthToken(podName);
-    return {
-      authorization: `Bearer ${token}`,
-      ...extra,
-    };
-  }
-
   private async readPod(podName: string): Promise<V1Pod | null> {
     try {
       return await this.core().readNamespacedPod({
