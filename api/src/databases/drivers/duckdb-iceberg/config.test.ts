@@ -66,7 +66,6 @@ describe("duckdb-iceberg config", () => {
       "SET allow_community_extensions = false",
       "CREATE OR REPLACE SECRET mako_iceberg_auth (TYPE ICEBERG, TOKEN 'dapi-token-123')",
       `ATTACH 'main' AS "lake" (TYPE ICEBERG, ENDPOINT 'https://unity.example.com/api/2.1/unity-catalog/iceberg', SECRET mako_iceberg_auth)`,
-      'USE "lake"',
     ]);
   });
 
@@ -82,7 +81,6 @@ describe("duckdb-iceberg config", () => {
       "SET allow_persistent_secrets = false",
       "SET allow_community_extensions = false",
       `ATTACH 'dev_wh' AS "lake" (TYPE ICEBERG, ENDPOINT 'http://localhost:8181', AUTHORIZATION_TYPE 'none')`,
-      'USE "lake"',
     ]);
   });
 

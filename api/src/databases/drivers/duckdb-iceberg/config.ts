@@ -292,8 +292,10 @@ export function buildBootstrapSql(
     );
   }
 
-  statements.push(`USE ${alias}`);
-
+  // Note: intentionally do NOT run `USE "lake"` — Iceberg REST catalogs
+  // rarely have a `main` schema, so `USE "lake"` fails with
+  // `Catalog Error: SET schema: No catalog + schema named "lake" found.`
+  // Queries reference attached tables via `"lake"."<schema>"."<table>"`.
   return statements;
 }
 
