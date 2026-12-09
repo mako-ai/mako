@@ -54,7 +54,7 @@ describe("parseSessionProperties", () => {
 });
 
 describe("buildTrinoClientConfig", () => {
-  it("uses sensible defaults (http, port 8080, username 'mako', 120s timeout)", () => {
+  it("uses sensible defaults (http, port 8080, username 'mako', 300s timeout)", () => {
     const config = buildTrinoClientConfig(
       makeConnection({ host: "trino.internal" }),
     );

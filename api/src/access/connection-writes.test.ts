@@ -4,10 +4,13 @@
  */
 import assert from "node:assert/strict";
 import {
+  MULTI_STATEMENT_NOT_SUPPORTED_ERROR,
   actingPrincipal,
   asSystem,
   checkConnectionWrite,
   inReadOnlyTransaction,
+  isReadOnlyMultiStatement,
+  isWriteRefusal,
   ownResult,
   decideWrite,
   isWrite,
@@ -334,6 +337,44 @@ async function unidentified() {
   await requestContextStorage.run({ ...anonymous, userId: "eve" }, () =>
     asSystem(async () => assert.equal(actingPrincipal(), undefined)),
   );
+  // Multi-statement read-only SQL returns MULTI_STATEMENT_NOT_SUPPORTED instead
+  // of the misleading write-access denial; multi-statement with a write is still refused as a write.
+  assert.equal(
+    isReadOnlyMultiStatement("trino", "SELECT 1 AS a; SELECT 2 AS b;"),
+    true,
+  );
+  assert.equal(
+    isReadOnlyMultiStatement("duckdb-iceberg", "SELECT 1 AS a;"),
+    false,
+  );
+  assert.equal(
+    isReadOnlyMultiStatement(
+      "trino",
+      "SELECT 1 AS a; DELETE FROM finance.invoices;",
+    ),
+    false,
+  );
+  const trinoConnection = {
+    _id: "64b000000000000000000001",
+    workspaceId: "64b000000000000000000002",
+    name: "Trino Lakehouse (PROD)",
+    type: "trino",
+    writers: [],
+  } as never;
+  await requestContextStorage.run({ ...anonymous, userId: "eve" }, async () => {
+    const multiRead = await checkConnectionWrite(
+      trinoConnection,
+      "SELECT 1 AS a; SELECT 2 AS b;",
+    );
+    assert.equal(multiRead.refused, MULTI_STATEMENT_NOT_SUPPORTED_ERROR);
+    assert.equal(isWriteRefusal(multiRead.refused), false);
+
+    const multiWrite = await checkConnectionWrite(
+      trinoConnection,
+      "SELECT 1 AS a; DELETE FROM finance.invoices;",
+    );
+    assert.equal(isWriteRefusal(multiWrite.refused), true);
+  });
 }
 
 void unidentified().then(

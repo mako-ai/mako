@@ -15,7 +15,7 @@ import {
 export const ICEBERG_CATALOG_ALIAS = "lake";
 export const DEFAULT_LOCAL_MEMORY_LIMIT_MB = 512;
 export const DEFAULT_K8S_MEMORY_LIMIT_MB = 2048;
-export const DEFAULT_QUERY_TIMEOUT_MS = 120_000;
+export const DEFAULT_QUERY_TIMEOUT_MS = 300_000;
 export const DEFAULT_MAX_ROWS = 10_000;
 
 const MIN_MEMORY_LIMIT_MB = 64;

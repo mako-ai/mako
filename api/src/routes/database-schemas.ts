@@ -793,9 +793,9 @@ const DATABASE_SCHEMAS: Record<string, DatabaseSchemaResponse> = {
         label: "Request Timeout (ms)",
         type: "number",
         required: false,
-        placeholder: "120000",
+        placeholder: "300000",
         helperText:
-          "Maximum query duration before cancelling (default 120000 ms)",
+          "Maximum query duration before cancelling (default 300000 ms / 5 min)",
         advanced: true,
       },
       {

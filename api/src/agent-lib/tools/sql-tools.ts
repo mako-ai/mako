@@ -15,6 +15,7 @@ import { z } from "zod";
 import { Types } from "mongoose";
 import type { IDatabaseConnection } from "../../database/workspace-schema";
 import { connectionsRepo } from "../../repositories/connections";
+import { quoteClickHouseIdentifier } from "../../databases/drivers/clickhouse/config";
 import { databaseConnectionService } from "../../services/database-connection.service";
 import { queryExecutionService } from "../../services/query-execution.service";
 import { sqlReadOnlyAccessError } from "../../services/read-only-query.service";
@@ -334,7 +335,7 @@ export async function listSqlDatabasesImpl(
       return (result.data || [])
         .map((row: Record<string, unknown>) => String(row.schema_name ?? ""))
         .filter(Boolean)
-        .map((name: string) => ({ name, sqlDialect: dialect }));
+        .map((name: string) => ({ name: `lake.${name}`, sqlDialect: dialect }));
     }
 
     if (dialect === "clickhouse") {
@@ -541,7 +542,7 @@ export async function listSqlTablesImpl(
           table_name: string;
           table_type?: string;
         }) => ({
-          name: `${row.table_schema}.${row.table_name}`,
+          name: `${databaseName}.${row.table_schema}.${row.table_name}`,
           type:
             String(row.table_type || "").toUpperCase() === "VIEW"
               ? "view"
@@ -552,7 +553,10 @@ export async function listSqlTablesImpl(
     }
 
     if (dialect === "duckdb") {
-      const safeSchema = databaseName.replace(/'/g, "''");
+      const schemaName = databaseName.startsWith("lake.")
+        ? databaseName.slice("lake.".length)
+        : databaseName;
+      const safeSchema = schemaName.replace(/'/g, "''");
       const result = await databaseConnectionService.executeQuery(
         database as Parameters<
           typeof databaseConnectionService.executeQuery
@@ -568,7 +572,7 @@ export async function listSqlTablesImpl(
       }
       return (result.data || []).map(
         (row: { name: string; kind?: string }) => ({
-          name: row.name,
+          name: `lake.${schemaName}.${row.name}`,
           type: row.kind === "view" ? "view" : "table",
           sqlDialect: dialect,
         }),
@@ -591,16 +595,40 @@ export async function listSqlTablesImpl(
         throw new Error(result.error || "Failed to list tables");
       }
 
-      return (result.data || []).map(
-        (row: { name: string; engine: string }) => ({
+      const rows = result.data || [];
+      if (rows.length > 0) {
+        return rows.map((row: { name: string; engine: string }) => ({
           name: row.name,
           type:
             row.engine === "View" || row.engine === "MaterializedView"
               ? "view"
               : "table",
           sqlDialect: dialect,
-        }),
+        }));
+      }
+
+      // DataLakeCatalog databases (e.g. Iceberg REST / Polaris) do not populate
+      // system.tables, so fall back to SHOW TABLES FROM `db` (matching clickhouse/driver.ts).
+      const showResult = await databaseConnectionService.executeQuery(
+        database as Parameters<
+          typeof databaseConnectionService.executeQuery
+        >[0],
+        `SHOW TABLES FROM ${quoteClickHouseIdentifier(databaseName)}`,
+        { executionId, signal },
       );
+      if (!showResult.success) {
+        throw new Error(showResult.error || "Failed to list tables");
+      }
+      return (showResult.data || [])
+        .map((row: Record<string, unknown>) =>
+          String(row.name ?? Object.values(row)[0] ?? ""),
+        )
+        .filter(Boolean)
+        .map((name: string) => ({
+          name,
+          type: "table" as const,
+          sqlDialect: dialect,
+        }));
     }
 
     // SQLite/D1
@@ -850,9 +878,14 @@ async function inspectTableInner(
     }
   } else if (dialect === "trino") {
     const safeCatalog = databaseName.replace(/"/g, '""');
-    const dot = tableName.indexOf(".");
-    const schemaPart = dot > 0 ? tableName.slice(0, dot) : "default";
-    const tablePart = dot > 0 ? tableName.slice(dot + 1) : tableName;
+    const withoutCatalog =
+      tableName.startsWith(`${databaseName}.`) &&
+      tableName.indexOf(".", databaseName.length + 1) > 0
+        ? tableName.slice(databaseName.length + 1)
+        : tableName;
+    const dot = withoutCatalog.indexOf(".");
+    const schemaPart = dot > 0 ? withoutCatalog.slice(0, dot) : "default";
+    const tablePart = dot > 0 ? withoutCatalog.slice(dot + 1) : withoutCatalog;
     const safeSchemaLit = schemaPart.replace(/'/g, "''");
     const safeTableLit = tablePart.replace(/'/g, "''");
     const safeSchemaIdent = schemaPart.replace(/"/g, '""');
@@ -887,10 +920,21 @@ async function inspectTableInner(
       samples = samplesResult.data;
     }
   } else if (dialect === "duckdb") {
-    const safeSchemaLit = databaseName.replace(/'/g, "''");
-    const safeTableLit = tableName.replace(/'/g, "''");
-    const safeSchemaIdent = databaseName.replace(/"/g, '""');
-    const safeTableIdent = tableName.replace(/"/g, '""');
+    const normalizedSchema = databaseName.startsWith("lake.")
+      ? databaseName.slice("lake.".length)
+      : databaseName;
+    let normalizedTable = tableName;
+    if (normalizedTable.startsWith(`lake.${normalizedSchema}.`)) {
+      normalizedTable = normalizedTable.slice(
+        `lake.${normalizedSchema}.`.length,
+      );
+    } else if (normalizedTable.startsWith(`${normalizedSchema}.`)) {
+      normalizedTable = normalizedTable.slice(`${normalizedSchema}.`.length);
+    }
+    const safeSchemaLit = normalizedSchema.replace(/'/g, "''");
+    const safeTableLit = normalizedTable.replace(/'/g, "''");
+    const safeSchemaIdent = normalizedSchema.replace(/"/g, '""');
+    const safeTableIdent = normalizedTable.replace(/"/g, '""');
 
     const columnsResult = await databaseConnectionService.executeQuery(
       database as Parameters<typeof databaseConnectionService.executeQuery>[0],
@@ -948,6 +992,28 @@ async function inspectTableInner(
       }),
     );
 
+    const quotedDb = quoteClickHouseIdentifier(databaseName);
+    const quotedTable = quoteClickHouseIdentifier(tableName);
+
+    // Fallback for DataLakeCatalog tables (e.g. Iceberg) that do not populate system.columns
+    if (columns.length === 0) {
+      const describeResult = await databaseConnectionService.executeQuery(
+        database as Parameters<
+          typeof databaseConnectionService.executeQuery
+        >[0],
+        `DESCRIBE TABLE ${quotedDb}.${quotedTable}`,
+        { executionId, signal },
+      );
+      if (describeResult.success && describeResult.data) {
+        columns = describeResult.data.map((row: Record<string, unknown>) => ({
+          name: String(row.name ?? ""),
+          types: [String(row.type ?? "unknown")],
+          nullable: String(row.type ?? "").startsWith("Nullable"),
+          defaultValue: (row.default_expression as string) || undefined,
+        }));
+      }
+    }
+
     // Check if it's a view
     const typeResult = await databaseConnectionService.executeQuery(
       database as Parameters<typeof databaseConnectionService.executeQuery>[0],
@@ -963,10 +1029,10 @@ async function inspectTableInner(
       entityKind = "view";
     }
 
-    // Get samples
+    // Get samples (backtick-quoted via quoteClickHouseIdentifier so dotted DataLakeCatalog names work safely)
     const samplesResult = await databaseConnectionService.executeQuery(
       database as Parameters<typeof databaseConnectionService.executeQuery>[0],
-      `SELECT * FROM "${databaseName.replace(/"/g, '""')}"."${tableName.replace(/"/g, '""')}" LIMIT ${MAX_SAMPLE_ROWS}`,
+      `SELECT * FROM ${quotedDb}.${quotedTable} LIMIT ${MAX_SAMPLE_ROWS}`,
       { executionId, signal },
     );
 

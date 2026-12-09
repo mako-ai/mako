@@ -29,7 +29,7 @@ const DEFAULT_THREADS = Number(process.env.DUCKDB_THREADS || 2);
 const IDLE_TTL_MS = Number(process.env.DUCKDB_IDLE_TTL_MS || 0);
 const MAX_BODY_BYTES = 16 * 1024 * 1024; // 16 MiB
 const DEFAULT_MAX_ROWS = 10_000;
-const DEFAULT_TIMEOUT_MS = 120_000;
+const DEFAULT_TIMEOUT_MS = 300_000;
 const MAX_TIMEOUT_MS = 30 * 60 * 1000;
 const REQUIRED_EXTENSIONS = ["httpfs", "iceberg"];
 
