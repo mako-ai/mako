@@ -441,19 +441,22 @@ function buildWrappedSqlQuery(
   limit: number,
   offset: number,
 ): string {
-  if (dialect === "postgresql" || dialect === "mysql" || dialect === "sqlite") {
-    return `SELECT * FROM (${baseQuery}) AS _mako_preview LIMIT ${limit} OFFSET ${offset}`;
-  }
-
-  if (dialect === "clickhouse") {
-    return `SELECT * FROM (${baseQuery}) AS _mako_preview LIMIT ${limit} OFFSET ${offset}`;
-  }
-
   if (dialect === "bigquery") {
     return baseQuery;
   }
 
-  return `SELECT * FROM (${baseQuery}) AS _mako_preview ORDER BY (SELECT NULL) OFFSET ${offset} ROWS FETCH NEXT ${limit} ROWS ONLY`;
+  if (dialect === "mssql") {
+    return `SELECT * FROM (${baseQuery}) AS _mako_preview ORDER BY (SELECT NULL) OFFSET ${offset} ROWS FETCH NEXT ${limit} ROWS ONLY`;
+  }
+
+  if (dialect === "trino") {
+    return offset > 0
+      ? `SELECT * FROM (${baseQuery}) AS _mako_preview OFFSET ${offset} LIMIT ${limit}`
+      : `SELECT * FROM (${baseQuery}) AS _mako_preview LIMIT ${limit}`;
+  }
+
+  // Standard ANSI / Postgres / MySQL / SQLite / ClickHouse / DuckDB / any new SQL driver
+  return `SELECT * FROM (${baseQuery}) AS _mako_preview LIMIT ${limit} OFFSET ${offset}`;
 }
 
 export function prepareSqlPreviewQuery(options: {
@@ -546,17 +549,11 @@ export function applySqlRowLimit(options: {
   const baseQuery = stripTrailingSemicolon(options.query);
   const safeLimit = Math.max(1, Math.floor(options.limit));
 
-  if (
-    dialect === "postgresql" ||
-    dialect === "mysql" ||
-    dialect === "sqlite" ||
-    dialect === "clickhouse" ||
-    dialect === "bigquery"
-  ) {
-    return `SELECT * FROM (${baseQuery}) AS _mako_export LIMIT ${safeLimit}`;
+  if (dialect === "mssql") {
+    return `SELECT * FROM (${baseQuery}) AS _mako_export ORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH NEXT ${safeLimit} ROWS ONLY`;
   }
 
-  return `SELECT * FROM (${baseQuery}) AS _mako_export ORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH NEXT ${safeLimit} ROWS ONLY`;
+  return `SELECT * FROM (${baseQuery}) AS _mako_export LIMIT ${safeLimit}`;
 }
 
 export function decodePreviewCursor(

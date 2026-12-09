@@ -194,6 +194,9 @@ function quoteRulesFor(dialect?: string | null): QuoteRules[] {
     case "sqlite":
     case "cloudflare-d1":
     case "mssql":
+    case "trino":
+    case "duckdb":
+    case "duckdb-iceberg":
       return [STANDARD_RULES];
     case "mysql":
     case "bigquery":

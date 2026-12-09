@@ -73,7 +73,7 @@ only execution is per-engine:
 | Engine | How to Identify | Execute | Safety |
 | :--- | :--- | :--- | :--- |
 | **MongoDB** | \`connectionType === "mongodb"\` | \`mongo_execute_query\` | End queries with \`.limit(500)\` |
-| **SQL** (PostgreSQL, BigQuery, ClickHouse, MySQL, SQLite, D1) | \`connectionType\` in postgresql, cloudsql-postgres, bigquery, clickhouse, mysql, sqlite, cloudflare-d1 | \`sql_execute_query\` | Include \`LIMIT 500\` |
+| **SQL** (PostgreSQL, BigQuery, ClickHouse, Trino, DuckDB Iceberg, MySQL, SQLite, D1) | \`connectionType\` in postgresql, cloudsql-postgres, bigquery, clickhouse, trino, duckdb-iceberg, mysql, sqlite, cloudflare-d1 | \`sql_execute_query\` | Include \`LIMIT 500\` |
 
 ---
 

@@ -83,7 +83,10 @@ function getNested(obj: Record<string, any> | undefined, path: string): any {
 
 /** How the type picker groups engines; anything else is "Other". */
 const TYPE_GROUPS: Array<[string, string[]]> = [
-  ["Warehouses", ["bigquery", "clickhouse", "redshift"]],
+  [
+    "Warehouses",
+    ["bigquery", "clickhouse", "redshift", "trino", "duckdb-iceberg"],
+  ],
   [
     "Databases",
     ["postgresql", "cloudsql-postgres", "mysql", "mongodb", "mssql", "sqlite"],
