@@ -134,4 +134,44 @@ describe("ResourceTree (flat rows)", () => {
     fireEvent.keyDown(window, { key: "ArrowRight" }); // expand
     expect(liveRow("weekly")).toBeTruthy();
   });
+
+  it("ignores uninitialized OverlayScrollbars host (overflow:auto) and waits for viewport", async () => {
+    const origRO = globalThis.ResizeObserver;
+    const observed: Element[] = [];
+    globalThis.ResizeObserver = class {
+      observe(el: Element) {
+        observed.push(el);
+      }
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+    try {
+      const { container } = render(
+        <div data-overlayscrollbars-initialize="" style={{ overflowY: "auto" }}>
+          <div data-testid="inner-host">
+            <Harness onItemClick={vi.fn()} />
+          </div>
+        </div>,
+      );
+      // Before OverlayScrollbars adds data-overlayscrollbars-viewport, must NOT
+      // latch onto the outer host div (which stops scrolling after init).
+      expect(
+        container.querySelector('[data-testid="virtuoso-item-list"]'),
+      ).toBeNull();
+      expect(container.querySelector("[data-flat-list]")).toBeTruthy();
+
+      // Once OverlayScrollbars marks the viewport, MutationObserver upgrades to
+      // Virtuoso bound to the inner viewport (never the outer host).
+      const inner = container.querySelector(
+        '[data-testid="inner-host"]',
+      ) as HTMLElement;
+      inner.setAttribute("data-overlayscrollbars-viewport", "");
+      await vi.waitFor(() => {
+        expect(container.querySelector("[data-flat-list]")).toBeNull();
+        expect(observed).toContain(inner);
+      });
+    } finally {
+      globalThis.ResizeObserver = origRO;
+    }
+  });
 });
