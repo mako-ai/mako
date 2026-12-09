@@ -111,6 +111,17 @@ jobs:
             sudo apt-get update -qq && sudo apt-get install -y -qq gettext-base postgresql-client
           fi
 
+      - name: Install pnpm (for preview PG migrations)
+        if: steps.vars.outputs.has_migrations == 'true'
+        uses: pnpm/action-setup@v5
+
+      - name: Setup Node.js (for preview PG migrations)
+        if: steps.vars.outputs.has_migrations == 'true'
+        uses: actions/setup-node@v5
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
       - name: Clone mako_dev_template & run migrations (if PR modifies PG migrations/schema)
         if: steps.vars.outputs.has_migrations == 'true'
         env:
