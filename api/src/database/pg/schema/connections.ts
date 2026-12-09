@@ -43,6 +43,8 @@ export const DATABASE_CONNECTION_TYPES = [
   "mssql",
   "bigquery",
   "clickhouse",
+  "trino",
+  "duckdb-iceberg",
   "cloudflare-d1",
   "cloudflare-kv",
 ] as const;
@@ -157,7 +159,7 @@ export const databaseConnections = pgTable(
       .where(sql`${table.isDemo} = true`),
     check(
       "database_connections_type_check",
-      sql`${table.type} IN ('mongodb', 'postgresql', 'redshift', 'cloudsql-postgres', 'mysql', 'sqlite', 'mssql', 'bigquery', 'clickhouse', 'cloudflare-d1', 'cloudflare-kv')`,
+      sql`${table.type} IN ('mongodb', 'postgresql', 'redshift', 'cloudsql-postgres', 'mysql', 'sqlite', 'mssql', 'bigquery', 'clickhouse', 'trino', 'duckdb-iceberg', 'cloudflare-d1', 'cloudflare-kv')`,
     ),
   ],
 );

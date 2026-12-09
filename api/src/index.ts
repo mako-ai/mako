@@ -36,6 +36,8 @@ import { CloudflareKVDatabaseDriver } from "./databases/drivers/cloudflare-kv/dr
 import { ClickHouseDatabaseDriver } from "./databases/drivers/clickhouse/driver";
 import { MySQLDatabaseDriver } from "./databases/drivers/mysql/driver";
 import { RedshiftDatabaseDriver } from "./databases/drivers/redshift/driver";
+import { TrinoDatabaseDriver } from "./databases/drivers/trino/driver";
+import { DuckDBIcebergDatabaseDriver } from "./databases/drivers/duckdb-iceberg/driver";
 import { getFunctions, inngest, logInngestStatus } from "./inngest";
 import mongoose from "mongoose";
 import { databaseConnectionService } from "./services/database-connection.service";
@@ -268,6 +270,11 @@ databaseRegistry.getOrRegister(
 );
 databaseRegistry.register(new ClickHouseDatabaseDriver());
 databaseRegistry.register(new RedshiftDatabaseDriver());
+databaseRegistry.register(new TrinoDatabaseDriver());
+databaseRegistry.getOrRegister(
+  "duckdb-iceberg",
+  () => new DuckDBIcebergDatabaseDriver(),
+);
 
 // OpenAPI specification (machine-readable) and interactive reference UI.
 // Both are public so agents and external clients can discover the API surface.

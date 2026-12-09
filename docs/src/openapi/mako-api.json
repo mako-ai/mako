@@ -717,7 +717,8 @@
               "boolean",
               "password",
               "textarea",
-              "select"
+              "select",
+              "headers"
             ]
           },
           "required": {

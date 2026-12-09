@@ -51,6 +51,9 @@ export default defineConfig({
       "src/connections/google-credential-use-paths.test.ts",
       "src/connectors/rate-gate.test.ts",
       // ClickHouse Cloud wake: wait budget, interactive cap, DNS fails fast.
+      "src/databases/http-headers.test.ts",
+      "src/databases/drivers/trino/**/*.test.ts",
+      "src/databases/drivers/duckdb-iceberg/**/*.test.ts",
       "src/databases/drivers/clickhouse/wake.test.ts",
       // ClickHouse client config (Cloudflare Access headers, :443 port handling).
       "src/databases/drivers/clickhouse/config.test.ts",
