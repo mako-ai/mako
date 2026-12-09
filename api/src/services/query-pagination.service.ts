@@ -441,8 +441,19 @@ function buildWrappedSqlQuery(
   limit: number,
   offset: number,
 ): string {
-  if (dialect === "postgresql" || dialect === "mysql" || dialect === "sqlite") {
+  if (
+    dialect === "postgresql" ||
+    dialect === "mysql" ||
+    dialect === "sqlite" ||
+    dialect === "duckdb"
+  ) {
     return `SELECT * FROM (${baseQuery}) AS _mako_preview LIMIT ${limit} OFFSET ${offset}`;
+  }
+
+  if (dialect === "trino") {
+    return offset > 0
+      ? `SELECT * FROM (${baseQuery}) AS _mako_preview OFFSET ${offset} LIMIT ${limit}`
+      : `SELECT * FROM (${baseQuery}) AS _mako_preview LIMIT ${limit}`;
   }
 
   if (dialect === "clickhouse") {
@@ -551,6 +562,8 @@ export function applySqlRowLimit(options: {
     dialect === "mysql" ||
     dialect === "sqlite" ||
     dialect === "clickhouse" ||
+    dialect === "trino" ||
+    dialect === "duckdb" ||
     dialect === "bigquery"
   ) {
     return `SELECT * FROM (${baseQuery}) AS _mako_export LIMIT ${safeLimit}`;

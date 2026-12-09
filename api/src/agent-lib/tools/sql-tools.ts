@@ -125,7 +125,7 @@ const fetchSqlDatabase = async (connectionId: string, workspaceId: string) => {
 
   if (!ALL_SQL_TYPES.has(database.type)) {
     throw new Error(
-      `This tool only supports SQL database connections (PostgreSQL, MySQL, BigQuery, SQLite, D1). Got: ${database.type}`,
+      `This tool only supports SQL database connections (PostgreSQL, MySQL, BigQuery, ClickHouse, Trino, DuckDB, SQLite, D1). Got: ${database.type}`,
     );
   }
 
@@ -299,6 +299,42 @@ export async function listSqlDatabasesImpl(
         name: ds,
         sqlDialect: dialect,
       }));
+    }
+
+    if (dialect === "trino") {
+      const result = await databaseConnectionService.executeQuery(
+        database as Parameters<
+          typeof databaseConnectionService.executeQuery
+        >[0],
+        "SHOW CATALOGS",
+        { executionId, signal },
+      );
+      if (!result.success) {
+        throw new Error(result.error || "Failed to list catalogs");
+      }
+      return (result.data || [])
+        .map((row: Record<string, unknown>) =>
+          String(row.Catalog ?? row.catalog ?? Object.values(row)[0] ?? ""),
+        )
+        .filter((name: string) => name && name !== "system")
+        .map((name: string) => ({ name, sqlDialect: dialect }));
+    }
+
+    if (dialect === "duckdb") {
+      const result = await databaseConnectionService.executeQuery(
+        database as Parameters<
+          typeof databaseConnectionService.executeQuery
+        >[0],
+        "SELECT DISTINCT schema_name FROM duckdb_tables() WHERE database_name = 'lake' AND schema_name NOT IN ('information_schema', 'pg_catalog') ORDER BY schema_name",
+        { executionId, signal },
+      );
+      if (!result.success) {
+        throw new Error(result.error || "Failed to list schemas");
+      }
+      return (result.data || [])
+        .map((row: Record<string, unknown>) => String(row.schema_name ?? ""))
+        .filter(Boolean)
+        .map((name: string) => ({ name, sqlDialect: dialect }));
     }
 
     if (dialect === "clickhouse") {
@@ -482,6 +518,61 @@ export async function listSqlTablesImpl(
         type: t.type === "VIEW" ? "view" : "table",
         sqlDialect: dialect,
       }));
+    }
+
+    if (dialect === "trino") {
+      const safeCatalog = databaseName.replace(/"/g, '""');
+      const result = await databaseConnectionService.executeQuery(
+        database as Parameters<
+          typeof databaseConnectionService.executeQuery
+        >[0],
+        `SELECT table_schema, table_name, table_type
+         FROM "${safeCatalog}".information_schema.tables
+         WHERE table_schema <> 'information_schema'
+         ORDER BY table_schema, table_name`,
+        { executionId, signal },
+      );
+      if (!result.success) {
+        throw new Error(result.error || "Failed to list tables");
+      }
+      return (result.data || []).map(
+        (row: {
+          table_schema: string;
+          table_name: string;
+          table_type?: string;
+        }) => ({
+          name: `${row.table_schema}.${row.table_name}`,
+          type:
+            String(row.table_type || "").toUpperCase() === "VIEW"
+              ? "view"
+              : "table",
+          sqlDialect: dialect,
+        }),
+      );
+    }
+
+    if (dialect === "duckdb") {
+      const safeSchema = databaseName.replace(/'/g, "''");
+      const result = await databaseConnectionService.executeQuery(
+        database as Parameters<
+          typeof databaseConnectionService.executeQuery
+        >[0],
+        `SELECT table_name AS name, 'table' AS kind FROM duckdb_tables() WHERE database_name = 'lake' AND schema_name = '${safeSchema}'
+         UNION ALL
+         SELECT view_name AS name, 'view' AS kind FROM duckdb_views() WHERE database_name = 'lake' AND schema_name = '${safeSchema}'
+         ORDER BY name`,
+        { executionId, signal },
+      );
+      if (!result.success) {
+        throw new Error(result.error || "Failed to list tables");
+      }
+      return (result.data || []).map(
+        (row: { name: string; kind?: string }) => ({
+          name: row.name,
+          type: row.kind === "view" ? "view" : "table",
+          sqlDialect: dialect,
+        }),
+      );
     }
 
     if (dialect === "clickhouse") {
@@ -754,6 +845,78 @@ async function inspectTableInner(
       { executionId, signal },
     );
 
+    if (samplesResult.success && samplesResult.data) {
+      samples = samplesResult.data;
+    }
+  } else if (dialect === "trino") {
+    const safeCatalog = databaseName.replace(/"/g, '""');
+    const dot = tableName.indexOf(".");
+    const schemaPart = dot > 0 ? tableName.slice(0, dot) : "default";
+    const tablePart = dot > 0 ? tableName.slice(dot + 1) : tableName;
+    const safeSchemaLit = schemaPart.replace(/'/g, "''");
+    const safeTableLit = tablePart.replace(/'/g, "''");
+    const safeSchemaIdent = schemaPart.replace(/"/g, '""');
+    const safeTableIdent = tablePart.replace(/"/g, '""');
+
+    const columnsResult = await databaseConnectionService.executeQuery(
+      database as Parameters<typeof databaseConnectionService.executeQuery>[0],
+      `SELECT column_name, data_type, is_nullable, column_default
+       FROM "${safeCatalog}".information_schema.columns
+       WHERE table_schema = '${safeSchemaLit}' AND table_name = '${safeTableLit}'
+       ORDER BY ordinal_position`,
+      { executionId, signal },
+    );
+    if (!columnsResult.success) {
+      throw new Error(columnsResult.error || "Failed to get columns");
+    }
+    columns = (columnsResult.data || []).map(
+      (row: Record<string, unknown>) => ({
+        name: String(row.column_name ?? ""),
+        types: [String(row.data_type ?? "unknown")],
+        nullable: String(row.is_nullable ?? "").toUpperCase() === "YES",
+        defaultValue: row.column_default as string | undefined,
+      }),
+    );
+
+    const samplesResult = await databaseConnectionService.executeQuery(
+      database as Parameters<typeof databaseConnectionService.executeQuery>[0],
+      `SELECT * FROM "${safeCatalog}"."${safeSchemaIdent}"."${safeTableIdent}" LIMIT ${MAX_SAMPLE_ROWS}`,
+      { executionId, signal },
+    );
+    if (samplesResult.success && samplesResult.data) {
+      samples = samplesResult.data;
+    }
+  } else if (dialect === "duckdb") {
+    const safeSchemaLit = databaseName.replace(/'/g, "''");
+    const safeTableLit = tableName.replace(/'/g, "''");
+    const safeSchemaIdent = databaseName.replace(/"/g, '""');
+    const safeTableIdent = tableName.replace(/"/g, '""');
+
+    const columnsResult = await databaseConnectionService.executeQuery(
+      database as Parameters<typeof databaseConnectionService.executeQuery>[0],
+      `SELECT column_name, data_type, is_nullable, column_default
+       FROM duckdb_columns()
+       WHERE database_name = 'lake' AND schema_name = '${safeSchemaLit}' AND table_name = '${safeTableLit}'
+       ORDER BY column_index`,
+      { executionId, signal },
+    );
+    if (!columnsResult.success) {
+      throw new Error(columnsResult.error || "Failed to get columns");
+    }
+    columns = (columnsResult.data || []).map(
+      (row: Record<string, unknown>) => ({
+        name: String(row.column_name ?? ""),
+        types: [String(row.data_type ?? "unknown")],
+        nullable: Boolean(row.is_nullable),
+        defaultValue: row.column_default as string | undefined,
+      }),
+    );
+
+    const samplesResult = await databaseConnectionService.executeQuery(
+      database as Parameters<typeof databaseConnectionService.executeQuery>[0],
+      `SELECT * FROM "lake"."${safeSchemaIdent}"."${safeTableIdent}" LIMIT ${MAX_SAMPLE_ROWS}`,
+      { executionId, signal },
+    );
     if (samplesResult.success && samplesResult.data) {
       samples = samplesResult.data;
     }

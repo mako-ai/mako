@@ -85,11 +85,19 @@ assert.ok(ALL_SUPPORTED_TYPES.has("mongodb"), "mongodb must be discoverable");
   assert.equal(mongo.displayName, "mongodb-conn (mongodb: analytics)");
 }
 
-// ClickHouse / MSSQL fall through with their dialect attached.
+// ClickHouse / Trino / DuckDB Iceberg / MSSQL fall through with their dialect attached.
 {
   const ch = summarizeConnectionForListing(docFor("clickhouse", {}));
   assert.equal(ch.sqlDialect, "clickhouse");
   assert.equal(ch.displayName, "clickhouse-conn (clickhouse)");
+
+  const trino = summarizeConnectionForListing(docFor("trino", {}));
+  assert.equal(trino.sqlDialect, "trino");
+  assert.equal(trino.displayName, "trino-conn (trino)");
+
+  const duckdb = summarizeConnectionForListing(docFor("duckdb-iceberg", {}));
+  assert.equal(duckdb.sqlDialect, "duckdb");
+  assert.equal(duckdb.displayName, "duckdb-iceberg-conn (duckdb)");
 }
 
 // eslint-disable-next-line no-console

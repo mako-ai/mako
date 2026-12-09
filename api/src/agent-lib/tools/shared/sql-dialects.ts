@@ -16,6 +16,8 @@ export type SqlDialect =
   | "bigquery"
   | "sqlite"
   | "clickhouse"
+  | "trino"
+  | "duckdb"
   | "mssql";
 
 /**
@@ -27,6 +29,8 @@ export const SQL_TYPES = {
   bigquery: new Set(["bigquery"]),
   sqlite: new Set(["sqlite", "cloudflare-d1"]),
   clickhouse: new Set(["clickhouse"]),
+  trino: new Set(["trino"]),
+  duckdb: new Set(["duckdb-iceberg"]),
   mssql: new Set(["mssql"]),
 } as const;
 
@@ -39,6 +43,8 @@ export const ALL_SQL_TYPES = new Set([
   ...SQL_TYPES.bigquery,
   ...SQL_TYPES.sqlite,
   ...SQL_TYPES.clickhouse,
+  ...SQL_TYPES.trino,
+  ...SQL_TYPES.duckdb,
   ...SQL_TYPES.mssql,
 ]);
 
@@ -57,6 +63,8 @@ export function getDialect(type: string): SqlDialect {
   if (SQL_TYPES.bigquery.has(type)) return "bigquery";
   if (SQL_TYPES.sqlite.has(type)) return "sqlite";
   if (SQL_TYPES.clickhouse.has(type)) return "clickhouse";
+  if (SQL_TYPES.trino.has(type)) return "trino";
+  if (SQL_TYPES.duckdb.has(type)) return "duckdb";
   if (SQL_TYPES.mssql.has(type)) return "mssql";
   throw new Error(`Unknown SQL type: ${type}`);
 }
@@ -70,6 +78,8 @@ export function getSqlDialectOrNull(type: string): SqlDialect | null {
   if (SQL_TYPES.bigquery.has(type)) return "bigquery";
   if (SQL_TYPES.sqlite.has(type)) return "sqlite";
   if (SQL_TYPES.clickhouse.has(type)) return "clickhouse";
+  if (SQL_TYPES.trino.has(type)) return "trino";
+  if (SQL_TYPES.duckdb.has(type)) return "duckdb";
   if (SQL_TYPES.mssql.has(type)) return "mssql";
   return null;
 }
