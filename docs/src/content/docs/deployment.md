@@ -113,8 +113,9 @@ Set these in Cloud Run's environment configuration (`deploy.sh` generates the se
 | `APPS_LOW_TIER_ON_OPEN_COOLDOWN_MINUTES` | Optional | Minimum minutes between on-open background refreshes of a `low`-tier [app binding](/apps/#refresh-tiers) (default `60`) |
 | `APPS_CRITICAL_FRESHNESS_MAX_AGE_MINUTES` | Optional | Artifact age (default `75`) past which a `critical` binding counts as stale; raised to the binding's cron cadence plus the grace for slower crons |
 | `APPS_CRITICAL_FRESHNESS_GRACE_MINUTES` | Optional | Grace after a missed scheduled run before a `critical` binding alerts (default `35`) |
+| `APPS_CRITICAL_FRESHNESS_START_GRACE_MINUTES` | Optional | Minutes after a scheduled run before a `critical` binding that has not started (or whose latest run errored) alerts (default `15`). The not-started check needs Valkey |
 | `APPS_FRESHNESS_ALERT_WEBHOOK_URL` | Optional | Webhook that receives the critical-binding stale alert (JSON POST); unset = log only |
-| `APPS_FRESHNESS_ALERT_COOLDOWN_MINUTES` | Optional | Minimum minutes between webhook alerts for the same binding (default `60`) |
+| `APPS_FRESHNESS_ALERT_COOLDOWN_MINUTES` | Optional | Minimum minutes between webhook alerts for the same binding (default `60`); shared across replicas via Valkey |
 | `WORKFLOWS_AUTOSCALE`          | Optional    | `on` lets Mako set each workspace's workflow worker pod count (0–5) on GKE. Off by default. See [Workflows](/workflows/#settings) |
 
 ### API Protection
