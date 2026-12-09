@@ -589,6 +589,31 @@ async function endToEnd() {
     preloadRuntime.workingSet.preloadedToolNames.length > 0,
     "slack message preloads slack tools",
   );
+
+  // P0 regression: explicitly `load_tools`-activated tools MUST enter
+  // activeTools even when `base` already exceeds `maxActiveToolTokens`.
+  const sqlBase = Array.from(toolNamesForModes(new Set(["query"])));
+  const overBudgetWeights = new Map<string, number>();
+  for (const name of sqlBase) {
+    overBudgetWeights.set(name, 1_000);
+  }
+  overBudgetWeights.set("probe_connection", 500);
+  const loadedAfterOverBudget = computeActiveTools(
+    baseModeState(["probe_connection"]),
+    new Set([...sqlBase, "probe_connection"]),
+    undefined,
+    {
+      pagingActive: true,
+      maxActiveTools: 128,
+      maxActiveToolTokens: 1_000, // base alone is >> 1_000 tokens
+      tokenWeights: overBudgetWeights,
+      preloadedToolNames: [],
+    },
+  );
+  assert.ok(
+    loadedAfterOverBudget.includes("probe_connection"),
+    "explicitly loaded tool must not be starved by base exceeding maxActiveToolTokens",
+  );
 }
 
 // runtime.ts transitively imports the full agent stack (loggers, mongoose

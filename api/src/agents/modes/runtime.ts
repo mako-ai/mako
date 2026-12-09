@@ -375,17 +375,18 @@ export function computeActiveTools(
   }
 
   const evictable: string[] = [];
+  // Loaded newest-first: explicitly `load_tools`-activated tools always sit
+  // ahead of passive MCP / preloaded tools so count-budget slicing never
+  // evicts a tool the model just requested.
+  for (const name of [...modeState.loadedToolNames].reverse()) {
+    push(evictable, name);
+  }
   if (!options.pagingActive) {
     // Hybrid bypass: the whole surface fits the budget. MCP tools stay
     // cross-cutting (their write gating is `needsApproval`, not modes) and
     // loaded/deferred names are honored too — this keeps behavior identical
     // for small workspaces while remaining trim-safe under a provider cap.
     for (const name of mcp?.toolNames ?? []) push(evictable, name);
-  }
-  // Loaded newest-first: the most recent load is the most relevant, so the
-  // end-of-list cut evicts the oldest loads first (LRU).
-  for (const name of [...modeState.loadedToolNames].reverse()) {
-    push(evictable, name);
   }
   for (const name of options.preloadedToolNames ?? []) push(evictable, name);
 
@@ -416,21 +417,33 @@ export function computeActiveTools(
   );
 
   // Count budget: trim the evictable tail; base is never evicted (it is
-  // bounded by the mode registry, far under every provider cap).
+  // bounded by the mode registry, far under every provider cap). Because
+  // explicitly `load_tools`-activated tools sit at the front of `evictable`
+  // (newest-first), LRU eviction trims passive/oldest tools first.
   if (names.length > options.maxActiveTools) {
     names = names.slice(0, Math.max(options.maxActiveTools, base.length));
   }
 
   // Token budget: applied to the tail as well, so one bloated connector
-  // schema cannot crowd out the product's own tools.
+  // schema cannot crowd out the product's own tools. If `base` itself already
+  // exceeds `maxActiveToolTokens`, guarantee headroom for explicitly
+  // `load_tools`-activated tools so `load_tools` can never silently starve.
   const { tokenWeights, maxActiveToolTokens } = options;
   if (tokenWeights && maxActiveToolTokens) {
     const kept: string[] = [];
     let tokens = 0;
     const baseSet = new Set(base);
+    let baseTokens = 0;
+    for (const name of names) {
+      if (baseSet.has(name)) baseTokens += tokenWeights.get(name) ?? 0;
+    }
+    const effectiveTokenBudget =
+      baseTokens >= maxActiveToolTokens
+        ? baseTokens + Math.min(maxActiveToolTokens, 4_000)
+        : maxActiveToolTokens;
     for (const name of names) {
       const weight = tokenWeights.get(name) ?? 0;
-      if (baseSet.has(name) || tokens + weight <= maxActiveToolTokens) {
+      if (baseSet.has(name) || tokens + weight <= effectiveTokenBudget) {
         kept.push(name);
         tokens += weight;
       }

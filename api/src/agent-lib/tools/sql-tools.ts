@@ -411,6 +411,7 @@ export async function listSqlTablesImpl(
   databaseName: string,
   workspaceId: string,
   toolExecutionContext?: AgentToolExecutionContext,
+  options?: { schema?: string; limit?: number },
 ) {
   if (!databaseName) {
     throw new Error("'database' is required");
@@ -427,14 +428,29 @@ export async function listSqlTablesImpl(
     const dialect = getDialect(database.type);
 
     if (dialect === "postgresql") {
+      const schemaFilter = options?.schema?.trim();
+      const whereClause = schemaFilter
+        ? `table_schema = '${schemaFilter.replace(/'/g, "''")}'`
+        : `table_schema NOT IN (
+            'pg_catalog',
+            'information_schema',
+            '_timescaledb_internal',
+            '_timescaledb_catalog',
+            '_timescaledb_cache',
+            '_timescaledb_config'
+          )`;
+      const limitClause =
+        options?.limit && Number.isFinite(options.limit) && options.limit > 0
+          ? ` LIMIT ${Math.floor(options.limit)}`
+          : "";
       const result = await databaseConnectionService.executeQuery(
         database as Parameters<
           typeof databaseConnectionService.executeQuery
         >[0],
         `SELECT table_schema, table_name, table_type
          FROM information_schema.tables
-         WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
-         ORDER BY table_schema, table_name;`,
+         WHERE ${whereClause}
+         ORDER BY table_schema, table_name${limitClause};`,
         { databaseName, executionId, signal },
       );
 
@@ -1162,6 +1178,12 @@ async function inspectTableInner(
 
   // Sample rows as one markdown table (column names once, cells shortened)
   // under a small budget: they show the data's shape, not the data.
+  if (columns.length === 0) {
+    throw new Error(
+      `Table '${tableName}' not found in database '${databaseName}'.`,
+    );
+  }
+
   const sampleTable = formatRowsForModel(samples, {
     maxRows: MAX_SAMPLE_ROWS,
     maxChars: INSPECT_SAMPLE_MAX_CHARS,

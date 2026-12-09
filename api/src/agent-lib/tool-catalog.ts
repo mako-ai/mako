@@ -45,7 +45,7 @@ export interface ToolCatalogEntry {
  * deferred tools are evicted oldest-first, never core/mode tools.
  */
 export const MAX_ACTIVE_TOOLS = 110;
-export const MAX_ACTIVE_TOOL_TOKENS = 12_000;
+export const MAX_ACTIVE_TOOL_TOKENS = 24_000;
 
 /**
  * Hard per-provider tool-count caps enforced by the AI gateway. Exceeding
