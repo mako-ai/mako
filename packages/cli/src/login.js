@@ -166,12 +166,19 @@ export async function login(ctx, flags, io = { log: console.log }) {
   io.log(
     `Signing in to ${apiUrl}${ctx.workspaceId ? ` (workspace ${ctx.workspaceId})` : ""}…`,
   );
-  if (flags.browser === false || !openInBrowser(authorize.toString())) {
-    io.log(`Open this URL in your browser:\n\n  ${authorize}\n`);
+  // Register the callback listener BEFORE opening the browser so a fast
+  // redirect during openInBrowser's 1 s settle window is never missed.
+  const callbackPromise = awaitCallback(server, state, LOGIN_TIMEOUT_MS);
+  const opened =
+    flags.browser !== false && (await openInBrowser(authorize.toString()));
+  if (opened) {
+    io.log(
+      `Your browser opened; pick the workspace and approve. Waiting…\n\n  ${authorize}\n`,
+    );
   } else {
-    io.log("Your browser opened; pick the workspace and approve. Waiting…");
+    io.log(`Open this URL in your browser:\n\n  ${authorize}\n`);
   }
-  const code = await awaitCallback(server, state, LOGIN_TIMEOUT_MS);
+  const code = await callbackPromise;
 
   const tokenRes = await fetch(meta.token_endpoint, {
     method: "POST",
