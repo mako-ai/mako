@@ -157,6 +157,103 @@ jobs:
             sudo mv /tmp/kubectl /usr/local/bin/kubectl
           fi
 
+      - name: Run Postgres Drizzle migrations (K8s Job)
+        env:
+          MAKO_K8S_KUBECONFIG: ${{ secrets.MAKO_K8S_KUBECONFIG }}
+          IMAGE_REF: ${{ steps.vars.outputs.image_ref }}
+          IMAGE_TAG: ${{ steps.vars.outputs.image_tag }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MAKO_K8S_KUBECONFIG}" ]; then
+            echo "::error::MAKO_K8S_KUBECONFIG secret is required for mako-prod deployments."
+            exit 1
+          fi
+
+          KUBECONFIG_PATH="${RUNNER_TEMP}/kubeconfig"
+          trap 'rm -f "${KUBECONFIG_PATH}"' EXIT
+          if echo "${MAKO_K8S_KUBECONFIG}" | grep -q "apiVersion:"; then
+            printf '%s\n' "${MAKO_K8S_KUBECONFIG}" > "${KUBECONFIG_PATH}"
+          else
+            printf '%s' "${MAKO_K8S_KUBECONFIG}" | base64 -d > "${KUBECONFIG_PATH}"
+          fi
+          chmod 600 "${KUBECONFIG_PATH}"
+          export KUBECONFIG="${KUBECONFIG_PATH}"
+
+          SHORT_SHA="$(printf '%s' "${IMAGE_TAG}" | cut -c1-12 | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9')"
+          JOB_NAME="mako-pg-migrate-${SHORT_SHA}-${RUN_ATTEMPT}"
+          kubectl -n mako-prod delete job "${JOB_NAME}" --ignore-not-found
+
+          cat <<EOF | kubectl apply -f -
+          apiVersion: batch/v1
+          kind: Job
+          metadata:
+            name: ${JOB_NAME}
+            namespace: mako-prod
+            labels:
+              app.kubernetes.io/name: mako-pg-migrate
+              app.kubernetes.io/part-of: mako-prod
+          spec:
+            backoffLimit: 0
+            activeDeadlineSeconds: 180
+            ttlSecondsAfterFinished: 3600
+            template:
+              metadata:
+                labels:
+                  app.kubernetes.io/name: mako-pg-migrate
+              spec:
+                restartPolicy: Never
+                imagePullSecrets:
+                  - name: gcp-gar-pull
+                affinity:
+                  nodeAffinity:
+                    requiredDuringSchedulingIgnoredDuringExecution:
+                      nodeSelectorTerms:
+                        - matchExpressions:
+                            - key: node-role.kubernetes.io/control-plane
+                              operator: DoesNotExist
+                containers:
+                  - name: migrate
+                    image: ${IMAGE_REF}
+                    command:
+                      - sh
+                      - -c
+                      - node dist/database/pg/cli/migrate.js --check && node dist/database/pg/cli/migrate.js
+                    envFrom:
+                      - secretRef:
+                          name: mako-prod-secrets
+                    env:
+                      - name: NODE_ENV
+                        value: "production"
+                      - name: NODE_EXTRA_CA_CERTS
+                        value: "/etc/ssl/cnpg/ca.crt"
+                      - name: PGOPTIONS
+                        value: "-c lock_timeout=5000"
+                    resources:
+                      requests:
+                        cpu: "100m"
+                        memory: "256Mi"
+                      limits:
+                        cpu: "500m"
+                        memory: "512Mi"
+                    volumeMounts:
+                      - name: cnpg-ca
+                        mountPath: /etc/ssl/cnpg
+                        readOnly: true
+                volumes:
+                  - name: cnpg-ca
+                    secret:
+                      secretName: mako-pg-ca
+          EOF
+
+          if ! kubectl -n mako-prod wait --for=condition=complete "job/${JOB_NAME}" --timeout=180s; then
+            echo "::error::Postgres migration Job ${JOB_NAME} failed; aborting deploy before mako-api rollout."
+            kubectl -n mako-prod logs "job/${JOB_NAME}" --all-containers=true || true
+            kubectl -n mako-prod describe "job/${JOB_NAME}" || true
+            exit 1
+          fi
+          kubectl -n mako-prod logs "job/${JOB_NAME}" --all-containers=true
+
       - name: Roll out mako-api to mako-prod
         env:
           MAKO_K8S_KUBECONFIG: ${{ secrets.MAKO_K8S_KUBECONFIG }}
