@@ -437,7 +437,6 @@ async function compositeAppPreviews(
 function shouldIncludeInScreenshot(node: Node): boolean {
   if (!(node instanceof Element)) return true;
   if (node.hasAttribute("hidden")) return false;
-  if (node.getAttribute("data-state") === "inactive") return false;
   if (node instanceof HTMLElement) {
     const inlineDisplay = node.style.display;
     const inlineVisibility = node.style.visibility;

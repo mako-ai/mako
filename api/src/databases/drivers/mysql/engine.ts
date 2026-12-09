@@ -103,6 +103,7 @@ const MYSQL_TYPE_NAMES: Record<number, string> = {
   14: "DATE",
   15: "VARCHAR",
   16: "BIT",
+  242: "VECTOR",
   245: "JSON",
   246: "DECIMAL",
   247: "ENUM",
