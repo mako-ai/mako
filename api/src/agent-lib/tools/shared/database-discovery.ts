@@ -868,25 +868,34 @@ export async function inspectTableImpl(
             samples = sampleResult.data.slice(0, MAX_SAMPLE_ROWS);
           }
         } else if (dialect === "duckdb") {
-          const safeSchemaLit = databaseName.replace(/'/g, "''");
-          const safeTableLit = tableName.replace(/'/g, "''");
-          const safeSchemaIdent = databaseName.replace(/"/g, '""');
-          const safeTableIdent = tableName.replace(/"/g, '""');
+          const normalizedSchema = databaseName.startsWith("lake.")
+            ? databaseName.slice("lake.".length)
+            : databaseName;
+          let normalizedTable = tableName;
+          if (normalizedTable.startsWith(`lake.${normalizedSchema}.`)) {
+            normalizedTable = normalizedTable.slice(
+              `lake.${normalizedSchema}.`.length,
+            );
+          } else if (normalizedTable.startsWith(`${normalizedSchema}.`)) {
+            normalizedTable = normalizedTable.slice(
+              `${normalizedSchema}.`.length,
+            );
+          }
+          const safeSchemaIdent = normalizedSchema.replace(/"/g, '""');
+          const safeTableIdent = normalizedTable.replace(/"/g, '""');
 
           const colResult = await databaseConnectionService.executeQuery(
             database as unknown as Parameters<
               typeof databaseConnectionService.executeQuery
             >[0],
-            `SELECT column_name AS name, data_type AS type FROM duckdb_columns() WHERE database_name = 'lake' AND schema_name = '${safeSchemaLit}' AND table_name = '${safeTableLit}' ORDER BY column_index`,
+            `DESCRIBE SELECT * FROM "lake"."${safeSchemaIdent}"."${safeTableIdent}"`,
             { executionId: registeredExecutionId, signal },
           );
           if (colResult.success && colResult.data) {
-            columns = colResult.data.map(
-              (row: { name: string; type: string }) => ({
-                name: row.name,
-                type: row.type,
-              }),
-            );
+            columns = colResult.data.map((row: Record<string, unknown>) => ({
+              name: String(row.column_name ?? ""),
+              type: String(row.column_type ?? row.data_type ?? "unknown"),
+            }));
           }
 
           const sampleResult = await databaseConnectionService.executeQuery(

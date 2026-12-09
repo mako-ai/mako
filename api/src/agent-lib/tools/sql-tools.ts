@@ -38,6 +38,7 @@ import {
   withAgentTimeout,
 } from "./shared/truncation";
 import {
+  ALL_SQL_TYPES,
   isSqlType,
   getDialect,
   ensureValidObjectId,
@@ -126,7 +127,7 @@ const fetchSqlDatabase = async (connectionId: string, workspaceId: string) => {
 
   if (!isSqlType(database.type)) {
     throw new Error(
-      `This tool only supports SQL database connections (PostgreSQL, MySQL, BigQuery, ClickHouse, Trino, DuckDB, SQLite, D1). Got: ${database.type}`,
+      `This tool only supports SQL database connections (${Array.from(ALL_SQL_TYPES).join(", ")}). Got: ${database.type}`,
     );
   }
 
@@ -931,17 +932,15 @@ async function inspectTableInner(
     } else if (normalizedTable.startsWith(`${normalizedSchema}.`)) {
       normalizedTable = normalizedTable.slice(`${normalizedSchema}.`.length);
     }
-    const safeSchemaLit = normalizedSchema.replace(/'/g, "''");
-    const safeTableLit = normalizedTable.replace(/'/g, "''");
     const safeSchemaIdent = normalizedSchema.replace(/"/g, '""');
     const safeTableIdent = normalizedTable.replace(/"/g, '""');
 
+    // Use DESCRIBE instead of duckdb_columns(): DuckDB's iceberg extension
+    // returns a single `__` / `UNKNOWN` placeholder row from duckdb_columns()
+    // for attached Iceberg tables, whereas DESCRIBE resolves the full schema.
     const columnsResult = await databaseConnectionService.executeQuery(
       database as Parameters<typeof databaseConnectionService.executeQuery>[0],
-      `SELECT column_name, data_type, is_nullable, column_default
-       FROM duckdb_columns()
-       WHERE database_name = 'lake' AND schema_name = '${safeSchemaLit}' AND table_name = '${safeTableLit}'
-       ORDER BY column_index`,
+      `DESCRIBE SELECT * FROM "lake"."${safeSchemaIdent}"."${safeTableIdent}"`,
       { executionId, signal },
     );
     if (!columnsResult.success) {
@@ -950,9 +949,13 @@ async function inspectTableInner(
     columns = (columnsResult.data || []).map(
       (row: Record<string, unknown>) => ({
         name: String(row.column_name ?? ""),
-        types: [String(row.data_type ?? "unknown")],
-        nullable: Boolean(row.is_nullable),
-        defaultValue: row.column_default as string | undefined,
+        types: [String(row.column_type ?? row.data_type ?? "unknown")],
+        nullable:
+          row.null !== undefined
+            ? String(row.null).toUpperCase() === "YES"
+            : Boolean(row.is_nullable ?? true),
+        defaultValue: (row.default ?? row.column_default ?? undefined) as
+          string | undefined,
       }),
     );
 
