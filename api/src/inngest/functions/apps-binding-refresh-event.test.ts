@@ -18,7 +18,10 @@ const state = vi.hoisted(() => ({
     timezone: "UTC",
   } as Record<string, unknown> | null,
   artifactReady: false,
-  bindingState: null as null | { history: Array<{ at: Date; status: string }> },
+  bindingState: null as null | {
+    lastMaterializedAt?: Date;
+    history: Array<{ at: Date; status: string }>;
+  },
   freshness: { skip: false, reason: "never_materialized" } as Record<
     string,
     unknown
@@ -70,6 +73,7 @@ import {
   AFTER_PUBLISH_MAX_ATTEMPTS,
   APPS_BINDING_MATERIALIZE_EVENT,
   FRESHNESS_RECHECK_DELAY_MS,
+  FRESHNESS_RECHECK_MAX_ATTEMPTS,
   RESOURCE_RETRY_DELAY_MS,
   requestBindingRefreshes,
   runBindingMaterializeEvent,
@@ -365,8 +369,13 @@ describe("delayed freshness re-check on upstream_unchanged skip", () => {
       data: Record<string, unknown>;
     };
     expect(recheck.name).toBe(APPS_BINDING_MATERIALIZE_EVENT);
-    expect(recheck.id).toMatch(/^binding-freshness-recheck-app:sales-/);
-    expect(recheck.data).toEqual({ ...scheduled, freshnessRecheck: true });
+    expect(recheck.id).toMatch(/^binding-freshness-recheck-app:sales-1-/);
+    expect(recheck.data).toMatchObject({
+      ...scheduled,
+      freshnessRecheck: true,
+      freshnessRecheckAttempt: 1,
+    });
+    expect(typeof recheck.data.freshnessRecheckQueuedAt).toBe("number");
     expect(recheck.ts).toBeGreaterThanOrEqual(
       Date.now() + FRESHNESS_RECHECK_DELAY_MS - 1_000,
     );
@@ -402,48 +411,161 @@ describe("delayed freshness re-check on upstream_unchanged skip", () => {
     expect(inngest.send).not.toHaveBeenCalled();
   });
 
-  it("materializes on the re-check when upstream tables have since updated", async () => {
+  it("bypasses the 24h ceiling on re-check and materializes when upstream tables updated", async () => {
     state.binding = {
       name: "sales",
       connectionId: "warehouse",
       schedule: "45 6 * * *",
       timezone: "UTC",
     };
-    state.bindingState = { history: [{ at: new Date(), status: "skipped" }] };
-    state.freshness = { skip: false, reason: "upstream_changed" };
+    const queuedAt = Date.now() - 60 * 60 * 1000;
+    state.bindingState = {
+      lastMaterializedAt: new Date(queuedAt - 10_000),
+      history: [{ at: new Date(queuedAt), status: "skipped" }],
+    };
+    state.freshness = { skip: false, reason: "upstream_modified" };
 
     await expect(
-      runBindingMaterializeEvent({ ...scheduled, freshnessRecheck: true }),
+      runBindingMaterializeEvent({
+        ...scheduled,
+        freshnessRecheck: true,
+        freshnessRecheckAttempt: 1,
+        freshnessRecheckQueuedAt: queuedAt,
+      }),
     ).resolves.toEqual({ ok: true, rowCount: 7 });
+    expect(checkBindingFreshness).toHaveBeenCalledWith(
+      expect.objectContaining({ ignoreMaxSkipAge: true }),
+    );
     expect(materializeAppBinding).toHaveBeenCalledTimes(1);
     expect(inngest.send).not.toHaveBeenCalled();
   });
 
-  it("does not loop when upstream is still unchanged on the re-check", async () => {
+  it("queues subsequent re-checks up to FRESHNESS_RECHECK_MAX_ATTEMPTS and stops after", async () => {
     state.binding = {
       name: "sales",
       connectionId: "warehouse",
       schedule: "45 6 * * *",
       timezone: "UTC",
     };
-    state.bindingState = { history: [{ at: new Date(), status: "skipped" }] };
+    const queuedAt = Date.now() - 60 * 60 * 1000;
+    state.bindingState = {
+      lastMaterializedAt: new Date(queuedAt - 10_000),
+      history: [{ at: new Date(queuedAt), status: "skipped" }],
+    };
     state.freshness = upstreamUnchanged;
 
+    // Attempt 1 still unchanged -> queues attempt 2
     await expect(
-      runBindingMaterializeEvent({ ...scheduled, freshnessRecheck: true }),
+      runBindingMaterializeEvent({
+        ...scheduled,
+        freshnessRecheck: true,
+        freshnessRecheckAttempt: 1,
+        freshnessRecheckQueuedAt: queuedAt,
+      }),
+    ).resolves.toEqual({ skipped: "upstream_unchanged" });
+    expect(inngest.send).toHaveBeenCalledTimes(1);
+    expect(
+      (
+        vi.mocked(inngest.send).mock.calls[0][0] as {
+          data: Record<string, unknown>;
+        }
+      ).data.freshnessRecheckAttempt,
+    ).toBe(2);
+
+    vi.mocked(inngest.send).mockClear();
+
+    // Final attempt still unchanged -> stops (0 loop)
+    await expect(
+      runBindingMaterializeEvent({
+        ...scheduled,
+        freshnessRecheck: true,
+        freshnessRecheckAttempt: FRESHNESS_RECHECK_MAX_ATTEMPTS,
+        freshnessRecheckQueuedAt: queuedAt,
+      }),
     ).resolves.toEqual({ skipped: "upstream_unchanged" });
     expect(materializeAppBinding).not.toHaveBeenCalled();
     expect(inngest.send).not.toHaveBeenCalled();
   });
 
-  it("stands down on the re-check when a build landed in the meantime", async () => {
-    state.bindingState = { history: [{ at: new Date(), status: "ready" }] };
+  it("stands down on the re-check when a newer build landed after it was queued", async () => {
+    const queuedAt = Date.now() - 60 * 60 * 1000;
+    state.bindingState = {
+      lastMaterializedAt: new Date(queuedAt + 5_000),
+      history: [{ at: new Date(queuedAt + 5_000), status: "ready" }],
+    };
 
     await expect(
-      runBindingMaterializeEvent({ ...scheduled, freshnessRecheck: true }),
+      runBindingMaterializeEvent({
+        ...scheduled,
+        freshnessRecheck: true,
+        freshnessRecheckAttempt: 1,
+        freshnessRecheckQueuedAt: queuedAt,
+      }),
     ).resolves.toEqual({ skipped: "not-due" });
     expect(checkBindingFreshness).not.toHaveBeenCalled();
     expect(materializeAppBinding).not.toHaveBeenCalled();
+  });
+
+  it("queues a re-check after a 24h ceiling-forced build when upstream was still unchanged", async () => {
+    state.binding = {
+      name: "sales",
+      connectionId: "warehouse",
+      schedule: "45 6 * * *",
+      timezone: "UTC",
+    };
+    vi.mocked(checkBindingFreshness)
+      .mockResolvedValueOnce({
+        skip: false,
+        reason: "max_skip_age_exceeded",
+      } as never)
+      .mockResolvedValueOnce(upstreamUnchanged as never);
+
+    await expect(runBindingMaterializeEvent(scheduled)).resolves.toEqual({
+      ok: true,
+      rowCount: 7,
+    });
+    expect(materializeAppBinding).toHaveBeenCalledTimes(1);
+    expect(checkBindingFreshness).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ ignoreMaxSkipAge: true }),
+    );
+    expect(inngest.send).toHaveBeenCalledTimes(1);
+    expect(
+      (
+        vi.mocked(inngest.send).mock.calls[0][0] as {
+          data: Record<string, unknown>;
+        }
+      ).data,
+    ).toMatchObject({
+      ...scheduled,
+      freshnessRecheck: true,
+      freshnessRecheckAttempt: 1,
+    });
+  });
+
+  it("does not queue a re-check after a 24h ceiling-forced build when upstream already updated", async () => {
+    state.binding = {
+      name: "sales",
+      connectionId: "warehouse",
+      schedule: "45 6 * * *",
+      timezone: "UTC",
+    };
+    vi.mocked(checkBindingFreshness)
+      .mockResolvedValueOnce({
+        skip: false,
+        reason: "max_skip_age_exceeded",
+      } as never)
+      .mockResolvedValueOnce({
+        skip: false,
+        reason: "upstream_modified",
+      } as never);
+
+    await expect(runBindingMaterializeEvent(scheduled)).resolves.toEqual({
+      ok: true,
+      rowCount: 7,
+    });
+    expect(materializeAppBinding).toHaveBeenCalledTimes(1);
+    expect(inngest.send).not.toHaveBeenCalled();
   });
 });
 

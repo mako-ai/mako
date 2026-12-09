@@ -108,8 +108,12 @@ export interface MaterializeEventData {
   release?: number;
   /** The one retry of a scheduled build the warehouse ran out of resources on. */
   resourceRetry?: boolean;
-  /** The one delayed re-check of a scheduled build skipped as upstream_unchanged. */
+  /** Delayed re-check of a scheduled build whose upstream tables were unchanged. */
   freshnessRecheck?: boolean;
+  /** Which delayed freshness re-check attempt this is (1..FRESHNESS_RECHECK_MAX_ATTEMPTS). */
+  freshnessRecheckAttempt?: number;
+  /** Epoch ms when this freshness re-check was queued; stands down if a build landed after it. */
+  freshnessRecheckQueuedAt?: number;
   /** Why this background refresh was queued (`open_refresh` for `low` tier). */
   trigger?: "schedule" | "open_refresh";
 }
@@ -376,23 +380,47 @@ async function afterPublishRebuildFailed(
 export const RESOURCE_RETRY_DELAY_MS = 10 * 60 * 1000;
 
 /**
- * Wait before the one delayed re-check of a scheduled build skipped because
- * upstream BigQuery tables had not changed yet (e.g. a late upstream dbt run).
+ * Wait before a delayed re-check of a scheduled build whose upstream BigQuery
+ * tables had not changed yet (e.g. a late upstream dbt run).
  */
 export const FRESHNESS_RECHECK_DELAY_MS = 60 * 60 * 1000;
 
 /**
- * Queue a single delayed freshness re-check only when the binding's next
- * scheduled cron occurrence is further away than `FRESHNESS_RECHECK_DELAY_MS`
- * (e.g. daily or multi-hour bindings). Frequent bindings (<= 60m) will already
- * re-check on their next cron tick.
+ * Maximum number of 60-minute delayed re-checks after an `upstream_unchanged`
+ * tick (covers up to 3 hours of late upstream dbt runs without looping).
+ */
+export const FRESHNESS_RECHECK_MAX_ATTEMPTS = 3;
+
+function currentFreshnessRecheckAttempt(
+  data: Pick<
+    MaterializeEventData,
+    "freshnessRecheck" | "freshnessRecheckAttempt"
+  >,
+): number {
+  if (typeof data.freshnessRecheckAttempt === "number") {
+    return data.freshnessRecheckAttempt;
+  }
+  return data.freshnessRecheck ? 1 : 0;
+}
+
+/**
+ * Queue a delayed freshness re-check only when attempts remain (`< 3`) and the
+ * binding's next scheduled cron occurrence is further away than
+ * `FRESHNESS_RECHECK_DELAY_MS` (e.g. daily or multi-hour bindings). Frequent
+ * bindings (<= 60m) will already re-check on their next cron tick.
  */
 export function shouldQueueFreshnessRecheck(
   binding: Pick<AppBinding, "schedule" | "timezone">,
-  data: Pick<MaterializeEventData, "freshnessRecheck" | "trigger">,
+  data: Pick<
+    MaterializeEventData,
+    "freshnessRecheck" | "freshnessRecheckAttempt" | "trigger"
+  >,
   now: Date = new Date(),
 ): boolean {
-  if (data.freshnessRecheck || data.trigger === "open_refresh") return false;
+  if (data.trigger === "open_refresh") return false;
+  if (currentFreshnessRecheckAttempt(data) >= FRESHNESS_RECHECK_MAX_ATTEMPTS) {
+    return false;
+  }
   if (!binding.schedule) return false;
   try {
     const nextRun = nextCronRunAt(binding.schedule, {
@@ -409,9 +437,10 @@ async function queueFreshnessRecheck(
   data: MaterializeEventData,
 ): Promise<void> {
   const now = Date.now();
+  const nextAttempt = currentFreshnessRecheckAttempt(data) + 1;
   try {
     await inngest.send({
-      id: `binding-freshness-recheck-${data.key}-${Math.floor(now / 60_000)}`,
+      id: `binding-freshness-recheck-${data.key}-${nextAttempt}-${Math.floor(now / 60_000)}`,
       name: APPS_BINDING_MATERIALIZE_EVENT,
       data: {
         workspaceId: data.workspaceId,
@@ -419,6 +448,8 @@ async function queueFreshnessRecheck(
         binding: data.binding,
         key: data.key,
         freshnessRecheck: true,
+        freshnessRecheckAttempt: nextAttempt,
+        freshnessRecheckQueuedAt: now,
         ...(data.trigger ? { trigger: data.trigger } : {}),
       } satisfies MaterializeEventData,
       ts: now + FRESHNESS_RECHECK_DELAY_MS,
@@ -513,10 +544,22 @@ async function isResourceRetryMoot(
 }
 
 /**
- * Is a delayed freshness re-check moot? Only when a build or error landed
- * after the `upstream_unchanged` skip that queued it.
+ * Is a delayed freshness re-check moot? Only when a build landed strictly
+ * after the skip (or ceiling-forced build) that queued this re-check.
  */
-function isFreshnessRecheckMoot(state: AppBindingStateDoc | null): boolean {
+function isFreshnessRecheckMoot(
+  state: AppBindingStateDoc | null,
+  queuedAt?: number,
+): boolean {
+  if (typeof queuedAt === "number") {
+    const lastBuiltAt = state?.lastMaterializedAt?.getTime();
+    if (typeof lastBuiltAt === "number" && lastBuiltAt > queuedAt) return true;
+    const latestRun = state?.history?.[0];
+    if (latestRun?.status === "error" && latestRun.at.getTime() > queuedAt) {
+      return true;
+    }
+    return false;
+  }
   return state?.history?.[0]?.status !== "skipped";
 }
 
@@ -565,6 +608,9 @@ export async function runBindingMaterializeEvent(
         ? await getBindingState(projectId, name, data.workspaceId || undefined)
         : null;
     const isOpenRefresh = data.trigger === "open_refresh";
+    const isFreshnessRecheck = Boolean(
+      data.freshnessRecheck || data.freshnessRecheckAttempt,
+    );
     const moot = afterPublish
       ? await isBindingArtifactReady(binding, { projectId, sha: at ?? "main" })
       : data.resourceRetry
@@ -573,8 +619,8 @@ export async function runBindingMaterializeEvent(
             name,
             data.workspaceId || undefined,
           )
-        : data.freshnessRecheck
-          ? isFreshnessRecheckMoot(bindingState)
+        : isFreshnessRecheck
+          ? isFreshnessRecheckMoot(bindingState, data.freshnessRecheckQueuedAt)
           : isOpenRefresh
             ? false
             : await isScheduledBuildMoot(projectId, binding, bindingState);
@@ -583,12 +629,19 @@ export async function runBindingMaterializeEvent(
     // or resourceRetry): if every upstream BigQuery base table is unchanged
     // since the last materialization of this exact definition, advance the
     // check timestamp and skip scanning BigQuery / rewriting Parquet.
+    // On a delayed freshnessRecheck, bypass the 24h max-skip ceiling so it
+    // rebuilds ONLY when upstream tables actually changed.
+    // On an initial tick that hits the 24h ceiling (`max_skip_age_exceeded`),
+    // still inspect upstream metadata once so an unchanged upstream (e.g. a
+    // late dbt run) queues a delayed re-check after the safety rebuild.
+    let queueRecheckAfterCeilingBuild = false;
     if (!afterPublish && !data.resourceRetry) {
       try {
         const freshness = await checkBindingFreshness({
           workspaceId: project.workspaceId.toString(),
           binding,
           state: bindingState,
+          ignoreMaxSkipAge: isFreshnessRecheck,
         });
         if (freshness.skip) {
           log.info("Skipping scheduled binding materialization", {
@@ -616,6 +669,21 @@ export async function runBindingMaterializeEvent(
             await queueFreshnessRecheck(data);
           }
           return { skipped: "upstream_unchanged" };
+        }
+        if (
+          !isFreshnessRecheck &&
+          freshness.reason === "max_skip_age_exceeded" &&
+          shouldQueueFreshnessRecheck(binding, data)
+        ) {
+          const upstreamCheck = await checkBindingFreshness({
+            workspaceId: project.workspaceId.toString(),
+            binding,
+            state: bindingState,
+            ignoreMaxSkipAge: true,
+          });
+          if (upstreamCheck.skip) {
+            queueRecheckAfterCeilingBuild = true;
+          }
         }
       } catch (freshnessError) {
         log.warn("Binding freshness check failed; proceeding with build", {
@@ -652,6 +720,9 @@ export async function runBindingMaterializeEvent(
       projectId,
       name,
     );
+    if (queueRecheckAfterCeilingBuild) {
+      await queueFreshnessRecheck(data);
+    }
     return { ok: true, rowCount: result.rowCount };
   } catch (error) {
     log.warn("Scheduled binding materialization failed", {

@@ -350,6 +350,23 @@ describe("checkBindingFreshness", () => {
     );
     expect(decision).toEqual({ skip: false, reason: "max_skip_age_exceeded" });
     expect(runQuery).not.toHaveBeenCalled();
+
+    // Delayed freshness re-checks pass ignoreMaxSkipAge: true so they still
+    // skip when upstream tables remain unchanged past the 24h ceiling.
+    const recheckDecision = await checkBindingFreshness(
+      {
+        workspaceId: "ws1",
+        binding,
+        state: stateFor(binding),
+        ignoreMaxSkipAge: true,
+      },
+      deps,
+    );
+    expect(recheckDecision).toMatchObject({
+      skip: true,
+      reason: "upstream_unchanged",
+    });
+    expect(runQuery).toHaveBeenCalledTimes(1);
   });
 
   it("falls back to building when SQL definition (artifactKey) changed", async () => {
