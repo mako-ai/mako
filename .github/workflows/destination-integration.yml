@@ -12,7 +12,7 @@ on:
 jobs:
   integration:
     name: Destination round-trip (testcontainers)
-    runs-on: mako-k8s
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v5
