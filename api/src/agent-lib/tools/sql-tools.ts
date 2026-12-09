@@ -741,6 +741,7 @@ async function inspectTableInner(
   }>;
   let samples: unknown[] = [];
   let entityKind: "table" | "view" = "table";
+  let canonicalEntityName = tableName;
 
   if (dialect === "postgresql") {
     // Parse schema.table if present
@@ -903,6 +904,7 @@ async function inspectTableInner(
     const dot = withoutCatalog.indexOf(".");
     const schemaPart = dot > 0 ? withoutCatalog.slice(0, dot) : "default";
     const tablePart = dot > 0 ? withoutCatalog.slice(dot + 1) : withoutCatalog;
+    canonicalEntityName = `${databaseName}.${schemaPart}.${tablePart}`;
     const safeSchemaLit = schemaPart.replace(/'/g, "''");
     const safeTableLit = tablePart.replace(/'/g, "''");
     const safeSchemaIdent = schemaPart.replace(/"/g, '""');
@@ -924,7 +926,8 @@ async function inspectTableInner(
         name: String(row.column_name ?? ""),
         types: [String(row.data_type ?? "unknown")],
         nullable: String(row.is_nullable ?? "").toUpperCase() === "YES",
-        defaultValue: row.column_default as string | undefined,
+        defaultValue:
+          row.column_default != null ? String(row.column_default) : undefined,
       }),
     );
 
@@ -948,6 +951,7 @@ async function inspectTableInner(
     } else if (normalizedTable.startsWith(`${normalizedSchema}.`)) {
       normalizedTable = normalizedTable.slice(`${normalizedSchema}.`.length);
     }
+    canonicalEntityName = `lake.${normalizedSchema}.${normalizedTable}`;
     const safeSchemaIdent = normalizedSchema.replace(/"/g, '""');
     const safeTableIdent = normalizedTable.replace(/"/g, '""');
 
@@ -970,8 +974,10 @@ async function inspectTableInner(
           row.null !== undefined
             ? String(row.null).toUpperCase() === "YES"
             : Boolean(row.is_nullable ?? true),
-        defaultValue: (row.default ?? row.column_default ?? undefined) as
-          string | undefined,
+        defaultValue:
+          (row.default ?? row.column_default) != null
+            ? String(row.default ?? row.column_default)
+            : undefined,
       }),
     );
 
@@ -1199,7 +1205,7 @@ async function inspectTableInner(
     {
       sqlDialect: dialect,
       entityKind,
-      entityName: tableName,
+      entityName: canonicalEntityName,
       database: databaseName,
       fields: columns,
       samples: sampleTable.table,
@@ -1342,7 +1348,14 @@ export async function resolveSqlQueryTarget(
   }
 
   let options: SqlQueryTarget["options"] = {};
-  if ((dialect === "postgresql" || dialect === "mysql") && databaseName) {
+  if (
+    (dialect === "postgresql" ||
+      dialect === "mysql" ||
+      dialect === "clickhouse" ||
+      dialect === "trino" ||
+      dialect === "duckdb") &&
+    databaseName
+  ) {
     options = { databaseName };
   } else if (dialect === "sqlite" && databaseName) {
     options = { databaseId: databaseName };

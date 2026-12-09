@@ -22,6 +22,7 @@ export interface DuckDBRunnerExecuteRequest {
   connectionId: string;
   config: DuckDBIcebergConnectionConfig;
   sql: string;
+  databaseName?: string;
   executionId?: string;
   maxRows?: number;
   timeoutMs?: number;

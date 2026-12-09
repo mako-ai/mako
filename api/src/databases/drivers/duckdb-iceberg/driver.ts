@@ -148,6 +148,7 @@ export class DuckDBIcebergDatabaseDriver
       connectionId: connectionIdOf(database),
       config,
       sql: query,
+      databaseName: options?.databaseName,
       executionId: options?.executionId,
       maxRows: options?.maxRows,
       timeoutMs: options?.maxWakeTimeoutMs,

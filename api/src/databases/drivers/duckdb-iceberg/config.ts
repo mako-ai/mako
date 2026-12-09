@@ -232,6 +232,7 @@ export function parseDuckDBIcebergConfig(
  */
 export function buildBootstrapSql(
   config: DuckDBIcebergConnectionConfig,
+  databaseName?: string,
 ): string[] {
   const statements: string[] = [
     "SET allow_persistent_secrets = false",
@@ -292,10 +293,23 @@ export function buildBootstrapSql(
     );
   }
 
-  // Note: intentionally do NOT run `USE "lake"` — Iceberg REST catalogs
+  // Note: intentionally do NOT run bare `USE "lake"` — Iceberg REST catalogs
   // rarely have a `main` schema, so `USE "lake"` fails with
   // `Catalog Error: SET schema: No catalog + schema named "lake" found.`
-  // Queries reference attached tables via `"lake"."<schema>"."<table>"`.
+  // When a caller specifies a schema (e.g. `lake.iceberg_it` or `iceberg_it`),
+  // run `USE "lake"."<schema>"` so relative (`table`) and two-part
+  // (`<schema>.<table>`) references resolve against the attached catalog.
+  const trimmedDb = databaseName?.trim();
+  if (trimmedDb) {
+    const aliasName = config.catalogAlias || ICEBERG_CATALOG_ALIAS;
+    const prefix = `${aliasName}.`;
+    const schemaName = trimmedDb.startsWith(prefix)
+      ? trimmedDb.slice(prefix.length).trim()
+      : trimmedDb;
+    if (schemaName && schemaName !== aliasName) {
+      statements.push(`USE ${alias}.${quoteDuckDBIdentifier(schemaName)}`);
+    }
+  }
   return statements;
 }
 

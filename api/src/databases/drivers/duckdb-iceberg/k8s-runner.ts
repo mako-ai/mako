@@ -639,7 +639,10 @@ export class K8sDuckDBQueryRunner implements DuckDBQueryRunner {
 
       request.signal?.addEventListener("abort", onAbort, { once: true });
 
-      const bootstrapSql = buildBootstrapSql(request.config);
+      const bootstrapSql = buildBootstrapSql(
+        request.config,
+        request.databaseName,
+      );
       const httpSignal = request.signal
         ? AbortSignal.any([
             request.signal,

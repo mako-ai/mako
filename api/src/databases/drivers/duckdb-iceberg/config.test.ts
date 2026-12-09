@@ -82,6 +82,14 @@ describe("duckdb-iceberg config", () => {
       "SET allow_community_extensions = false",
       `ATTACH 'dev_wh' AS "lake" (TYPE ICEBERG, ENDPOINT 'http://localhost:8181', AUTHORIZATION_TYPE 'none')`,
     ]);
+
+    expect(buildBootstrapSql(config, "lake.iceberg_it").at(-1)).toBe(
+      `USE "lake"."iceberg_it"`,
+    );
+    expect(buildBootstrapSql(config, "iceberg_it").at(-1)).toBe(
+      `USE "lake"."iceberg_it"`,
+    );
+    expect(buildBootstrapSql(config, "lake")).toEqual(sql);
   });
 
   it("resolves custom HTTP headers (including Cloudflare Access) into HTTP secret MAP", () => {

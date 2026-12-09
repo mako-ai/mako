@@ -240,15 +240,52 @@ export class ClickHouseEngine implements QueryEngine {
     query: DatabaseQuery,
     options?: QueryExecuteOptions,
   ): Promise<QueryResult> {
-    // JSONEachRow: json() is the row array.
+    // JSON format returns `{ meta: [{ name, type }], data: [...] }` so callers
+    // get column types alongside rows (matching Trino and DuckDB). Statements
+    // with no result set (INSERT, CREATE, ALTER, DROP, TRUNCATE, OPTIMIZE)
+    // return an empty body, which `rs.json()` rejects under FORMAT JSON; read
+    // as text first and treat an empty body as 0 rows (falling back to
+    // `rs.json()` only for minimal test stubs without `.text()`).
     const result = await this.runQuery(
       database,
       query,
       options,
-      async rs => (await rs.json()) as unknown[],
+      async rs => {
+        let raw:
+          | unknown[]
+          | {
+              meta?: Array<{ name: string; type: string }>;
+              data?: unknown[];
+            };
+        if (typeof (rs as { text?: unknown }).text === "function") {
+          const body = (
+            await (rs as { text(): Promise<string> }).text()
+          ).trim();
+          if (!body) {
+            return { data: [], fields: undefined };
+          }
+          raw = JSON.parse(body) as typeof raw;
+        } else {
+          raw = (await rs.json()) as typeof raw;
+        }
+        if (Array.isArray(raw)) {
+          return { data: raw, fields: undefined };
+        }
+        const data = Array.isArray(raw?.data) ? raw.data : [];
+        const fields = Array.isArray(raw?.meta)
+          ? raw.meta.map(col => ({ name: col.name, type: col.type }))
+          : undefined;
+        return { data, fields };
+      },
+      "JSON",
     );
     if (!result.success) return result;
-    return { success: true, data: result.value, rowCount: result.value.length };
+    return {
+      success: true,
+      data: result.value.data,
+      rowCount: result.value.data.length,
+      ...(result.value.fields ? { fields: result.value.fields } : {}),
+    };
   }
 
   /**
@@ -298,6 +335,7 @@ export class ClickHouseEngine implements QueryEngine {
     query: DatabaseQuery,
     options: QueryExecuteOptions | undefined,
     read: (resultSet: ClickHouseResultSet) => Promise<T>,
+    format: "JSON" | "JSONEachRow" = "JSONEachRow",
   ): Promise<{ success: true; value: T } | { success: false; error: string }> {
     const executionId = options?.executionId;
     const signal = options?.signal;
@@ -349,7 +387,7 @@ export class ClickHouseEngine implements QueryEngine {
         // query_id makes the query cancellable (KILL QUERY).
         const resultSet = await client.query({
           query: query as string,
-          format: "JSONEachRow",
+          format,
           query_id: queryId,
           clickhouse_settings: {
             // Allow query to be cancelled
