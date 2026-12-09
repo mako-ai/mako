@@ -344,6 +344,13 @@ export interface CheckBindingFreshnessInput {
   state: AppBindingStateDoc | null;
   /** Optional pre-extracted table list (e.g. from AppIndexEntry.bindingTables). */
   tables?: string[];
+  /**
+   * Bypass the 24h max-skip ceiling and inspect upstream table timestamps
+   * directly. Used by delayed `freshnessRecheck` runs so they rebuild only when
+   * upstream tables actually changed, and by ceiling-forced builds to detect
+   * whether upstream was still unchanged at build time.
+   */
+  ignoreMaxSkipAge?: boolean;
 }
 
 export interface BindingFreshnessDeps {
@@ -401,10 +408,14 @@ export async function checkBindingFreshness(
 
   // 3. Enforce 24h max-skip ceiling so every scheduled binding rebuilds at
   //    least once per day even if upstream metadata appears unchanged.
-  const now = (deps.now ?? (() => new Date()))();
-  const maxSkipAgeMs = deps.maxSkipAgeMs ?? getBindingMaxSkipAgeMs();
-  if (now.getTime() - state.lastMaterializedAt.getTime() >= maxSkipAgeMs) {
-    return { skip: false, reason: "max_skip_age_exceeded" };
+  //    Bypassed on delayed freshness re-checks (`ignoreMaxSkipAge: true`) so
+  //    re-checks rebuild only when upstream tables actually changed.
+  if (!input.ignoreMaxSkipAge) {
+    const now = (deps.now ?? (() => new Date()))();
+    const maxSkipAgeMs = deps.maxSkipAgeMs ?? getBindingMaxSkipAgeMs();
+    if (now.getTime() - state.lastMaterializedAt.getTime() >= maxSkipAgeMs) {
+      return { skip: false, reason: "max_skip_age_exceeded" };
+    }
   }
 
   // 4. Reject time-rolling SQL or wildcard tables before touching BigQuery.
