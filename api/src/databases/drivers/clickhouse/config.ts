@@ -261,3 +261,20 @@ export function buildClickHouseClientConfig(
     ...baseConfig,
   };
 }
+
+/**
+ * Quote a ClickHouse identifier in backticks. ClickHouse treats backslash as
+ * an escape inside backtick-quoted identifiers (Lexer.cpp), so backslashes
+ * must be doubled before doubling backticks.
+ */
+export function quoteClickHouseIdentifier(identifier: string): string {
+  return `\`${identifier.replace(/\\/g, "\\\\").replace(/`/g, "``")}\``;
+}
+
+/**
+ * Escape a ClickHouse single-quoted string literal body (without surrounding
+ * quotes). Backslashes must be doubled before doubling single quotes.
+ */
+export function escapeClickHouseString(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/'/g, "''");
+}

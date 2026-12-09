@@ -5,7 +5,11 @@ import {
 } from "../../driver";
 import { IDatabaseConnection } from "../../../database/workspace-schema";
 import { executeCheckedQuery } from "../../checked-query";
-import { CLICKHOUSE_INTERACTIVE_WAKE_TIMEOUT_MS } from "./config";
+import {
+  CLICKHOUSE_INTERACTIVE_WAKE_TIMEOUT_MS,
+  escapeClickHouseString,
+  quoteClickHouseIdentifier,
+} from "./config";
 import type { QueryExecuteOptions, QueryResult } from "../../query-types";
 import { clickHouseEngine } from "./engine";
 
@@ -16,10 +20,6 @@ import { clickHouseEngine } from "./engine";
 const INTERACTIVE = {
   maxWakeTimeoutMs: CLICKHOUSE_INTERACTIVE_WAKE_TIMEOUT_MS,
 };
-
-function quoteClickHouseIdentifier(identifier: string): string {
-  return `\`${identifier.replace(/`/g, "``")}\``;
-}
 
 function mapColumnNodes(
   databaseName: string,
@@ -60,7 +60,7 @@ export class ClickHouseDatabaseDriver implements DatabaseDriver {
    */
   buildRowCountBatchQuery(schema: string, tableNames: string[]): string | null {
     if (tableNames.length === 0) return null;
-    const escape = (value: string) => `'${value.replace(/'/g, "''")}'`;
+    const escape = (value: string) => `'${escapeClickHouseString(value)}'`;
     const inList = tableNames.map(escape).join(",");
     return `SELECT name AS table_id, coalesce(total_rows, 0) AS row_count FROM system.tables WHERE database = ${escape(schema)} AND name IN (${inList})`;
   }
@@ -113,7 +113,7 @@ export class ClickHouseDatabaseDriver implements DatabaseDriver {
         database,
         `SELECT name, engine 
          FROM system.tables 
-         WHERE database = '${dbName.replace(/'/g, "''")}'
+         WHERE database = '${escapeClickHouseString(dbName)}'
          ORDER BY name`,
         INTERACTIVE,
       );
@@ -172,8 +172,8 @@ export class ClickHouseDatabaseDriver implements DatabaseDriver {
         database,
         `SELECT name, type 
          FROM system.columns 
-         WHERE database = '${databaseName.replace(/'/g, "''")}' 
-           AND table = '${tableName.replace(/'/g, "''")}'
+         WHERE database = '${escapeClickHouseString(databaseName)}' 
+           AND table = '${escapeClickHouseString(tableName)}'
          ORDER BY position`,
         INTERACTIVE,
       );
