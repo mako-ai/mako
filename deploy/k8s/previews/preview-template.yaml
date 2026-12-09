@@ -64,6 +64,8 @@ spec:
               value: "https://${PREVIEW_HOST}"
             - name: CLIENT_URL
               value: "https://${PREVIEW_HOST}"
+            - name: PRODUCTION_URL
+              value: "https://app.mako.ai"
             - name: VITE_API_URL
               value: "https://${PREVIEW_HOST}/api"
             - name: APPS_ORIGIN_BASE
