@@ -216,6 +216,25 @@ const DATABASE_SCHEMAS: Record<string, DatabaseSchemaResponse> = {
           "How long Mako keeps retrying a server that is asleep or starting before it fails the query. Empty: 600000 (10 min) for a *.clickhouse.cloud host, which idles and wakes on the first query, else 0. 0: no wake wait (3 quick retries).",
         advanced: true,
       },
+      {
+        name: "cf_access_client_id",
+        label: "Cloudflare Access Client ID (optional)",
+        type: "string",
+        required: false,
+        placeholder: "<token-id>.access",
+        helperText:
+          "Sent as CF-Access-Client-Id header for ClickHouse servers behind Cloudflare Access.",
+        advanced: true,
+      },
+      {
+        name: "cf_access_client_secret",
+        label: "Cloudflare Access Client Secret (optional)",
+        type: "password",
+        required: false,
+        helperText:
+          "Sent as CF-Access-Client-Secret header (stored encrypted, write-only).",
+        advanced: true,
+      },
     ],
   },
   postgresql: {

@@ -6,6 +6,8 @@ import {
 import { IDatabaseConnection } from "../../../database/workspace-schema";
 import { executeCheckedQuery } from "../../checked-query";
 import { CLICKHOUSE_INTERACTIVE_WAKE_TIMEOUT_MS } from "./config";
+import type { QueryExecuteOptions, QueryResult } from "../../query-types";
+import { clickHouseEngine } from "./engine";
 
 /**
  * Schema-tree and autocomplete reads hold the browser's request open: wait at
@@ -14,8 +16,34 @@ import { CLICKHOUSE_INTERACTIVE_WAKE_TIMEOUT_MS } from "./config";
 const INTERACTIVE = {
   maxWakeTimeoutMs: CLICKHOUSE_INTERACTIVE_WAKE_TIMEOUT_MS,
 };
-import type { QueryExecuteOptions, QueryResult } from "../../query-types";
-import { clickHouseEngine } from "./engine";
+
+function quoteClickHouseIdentifier(identifier: string): string {
+  return `\`${identifier.replace(/`/g, "``")}\``;
+}
+
+function mapColumnNodes(
+  databaseName: string,
+  tableName: string,
+  rows: Array<{ name?: string; type?: string }>,
+): DatabaseTreeNode[] {
+  return rows
+    .filter(
+      (row): row is { name: string; type: string } =>
+        typeof row.name === "string" && typeof row.type === "string",
+    )
+    .map((row): DatabaseTreeNode => ({
+      id: `${databaseName}.${tableName}.${row.name}`,
+      label: `${row.name}: ${row.type}`,
+      kind: "column",
+      hasChildren: false,
+      metadata: {
+        databaseName,
+        tableName,
+        columnName: row.name,
+        columnType: row.type,
+      },
+    }));
+}
 
 export class ClickHouseDatabaseDriver implements DatabaseDriver {
   getMetadata(): DatabaseDriverMetadata {
@@ -94,18 +122,45 @@ export class ClickHouseDatabaseDriver implements DatabaseDriver {
         return [];
       }
 
-      return result.data.map(
-        (row: { name: string; engine: string }): DatabaseTreeNode => ({
+      if (result.data.length > 0) {
+        return result.data.map(
+          (row: { name: string; engine: string }): DatabaseTreeNode => ({
+            id: `${dbName}.${row.name}`,
+            label: row.name,
+            kind:
+              row.engine === "View" || row.engine === "MaterializedView"
+                ? "view"
+                : "table",
+            hasChildren: true,
+            metadata: { databaseName: dbName, tableName: row.name },
+          }),
+        );
+      }
+
+      // DataLakeCatalog databases (e.g. Iceberg REST catalogs) do not populate
+      // system.tables, so fall back to SHOW TABLES when system.tables is empty.
+      const fallback = await executeCheckedQuery(
+        database,
+        `SHOW TABLES FROM ${quoteClickHouseIdentifier(dbName)}`,
+        INTERACTIVE,
+      );
+
+      if (!fallback.success || !fallback.data) {
+        return [];
+      }
+
+      return (fallback.data as Array<{ name?: string }>)
+        .filter(
+          (row): row is { name: string } =>
+            typeof row.name === "string" && row.name.length > 0,
+        )
+        .map((row): DatabaseTreeNode => ({
           id: `${dbName}.${row.name}`,
           label: row.name,
-          kind:
-            row.engine === "View" || row.engine === "MaterializedView"
-              ? "view"
-              : "table",
+          kind: "table",
           hasChildren: true,
           metadata: { databaseName: dbName, tableName: row.name },
-        }),
-      );
+        }));
     }
 
     if (parent.kind === "table" || parent.kind === "view") {
@@ -127,19 +182,31 @@ export class ClickHouseDatabaseDriver implements DatabaseDriver {
         return [];
       }
 
-      return result.data.map(
-        (row: { name: string; type: string }): DatabaseTreeNode => ({
-          id: `${databaseName}.${tableName}.${row.name}`,
-          label: `${row.name}: ${row.type}`,
-          kind: "column",
-          hasChildren: false,
-          metadata: {
-            databaseName,
-            tableName,
-            columnName: row.name,
-            columnType: row.type,
-          },
-        }),
+      if (result.data.length > 0) {
+        return mapColumnNodes(
+          databaseName,
+          tableName,
+          result.data as Array<{ name?: string; type?: string }>,
+        );
+      }
+
+      // External catalog tables (e.g. DataLakeCatalog Iceberg tables with
+      // dotted names like `iceberg_ch.post_merged_listings`) do not populate
+      // system.columns; backtick-quoting both parts preserves embedded dots.
+      const fallback = await executeCheckedQuery(
+        database,
+        `DESCRIBE TABLE ${quoteClickHouseIdentifier(databaseName)}.${quoteClickHouseIdentifier(tableName)}`,
+        INTERACTIVE,
+      );
+
+      if (!fallback.success || !fallback.data) {
+        return [];
+      }
+
+      return mapColumnNodes(
+        databaseName,
+        tableName,
+        fallback.data as Array<{ name?: string; type?: string }>,
       );
     }
 

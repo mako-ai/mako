@@ -52,6 +52,10 @@ export default defineConfig({
       "src/connectors/rate-gate.test.ts",
       // ClickHouse Cloud wake: wait budget, interactive cap, DNS fails fast.
       "src/databases/drivers/clickhouse/wake.test.ts",
+      // ClickHouse client config (Cloudflare Access headers, :443 port handling).
+      "src/databases/drivers/clickhouse/config.test.ts",
+      // ClickHouse explorer tree discovery (DataLakeCatalog SHOW TABLES / DESCRIBE fallback).
+      "src/databases/drivers/clickhouse/driver.test.ts",
       // Streamed reads run the query once: no OFFSET pages over an unordered result.
       "src/databases/drivers/clickhouse/stream.test.ts",
       // Cloud SQL cursor, MySQL stream, capped single read: never OFFSET pages.

@@ -110,6 +110,9 @@ export interface IDatabaseConnection extends Document {
     authType?: string; // 'IAM' or 'PASSWORD'
     ipType?: string; // 'PUBLIC' | 'PRIVATE'
     service_account_json?: string; // Stored encrypted
+    // Cloudflare Access Service Token (ClickHouse behind Zero Trust Access)
+    cf_access_client_id?: string;
+    cf_access_client_secret?: string;
     sshTunnel?: {
       enabled: boolean;
       host?: string;
