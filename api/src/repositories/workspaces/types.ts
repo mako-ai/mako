@@ -659,6 +659,11 @@ export interface WorkspaceRepository {
 
   // ── 6. MCP OAuth clients ─────────────────────────────────────────────
   findMcpClient(clientId: string): Promise<McpOAuthClientRecord | null>;
+  findMcpClientByMetadata(input: {
+    clientName: string;
+    redirectUris: string[];
+    excludeClientId?: string;
+  }): Promise<McpOAuthClientRecord | null>;
   createMcpClient(input: CreateMcpClientInput): Promise<McpOAuthClientRecord>;
   ensureMcpClient(input: CreateMcpClientInput): Promise<McpOAuthClientRecord>;
 

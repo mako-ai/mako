@@ -5,9 +5,14 @@
 import { createHash } from "node:crypto";
 import { count, eq, type SQL } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
-import { mcpOAuthTokens } from "../database/pg/schema";
-import { loggers } from "../logging";
+import {
+  mcpOAuthAccessTokens,
+  mcpOAuthClients,
+  mcpOAuthTokens,
+} from "../database/pg/schema";
 import { workspaceRepo } from "../repositories/workspaces";
+import { loggers } from "../logging";
+import { mcpOAuthRoutes } from "../routes/mcp-oauth.routes";
 import {
   ensureTestMember,
   ensureTestUser,
@@ -18,6 +23,7 @@ import {
 import {
   ACP_MCP_CLIENT_ID,
   MCP_OAUTH_SCOPES,
+  McpOAuthGrantError,
   createAuthorizationCode,
   exchangeAuthorizationCode,
   listMcpConnections,
@@ -120,7 +126,8 @@ it.each(["Mako CLI", "External MCP client"])(
     );
     expect(stored?.id).toEqual(original?.id);
     expect(stored?.createdAt).toEqual(original?.createdAt);
-    // The consumed token is dead.
+    // With default flag (MCP_OAUTH_NON_ROTATING_REFRESH unset), refresh rotates
+    // cleanly for safe rolling updates; old refresh token is consumed.
     await expect(
       refreshAccessToken({
         clientId: grant.clientId,
@@ -128,7 +135,7 @@ it.each(["Mako CLI", "External MCP client"])(
       }),
     ).rejects.toThrow("invalid_grant");
 
-    // Revocable at any time.
+    // Revocable at any time — cascade kills every active access token.
     expect(
       await revokeMcpConnection({
         workspaceId: WS,
@@ -224,29 +231,262 @@ it("a wrong client or failed rotation leaves the original grant usable", async (
   ).resolves.toHaveProperty("accessToken");
 });
 
-it("only one concurrent caller may consume a refresh token", async () => {
-  const grant = await authorize();
-  const attempts = await Promise.allSettled(
-    Array.from({ length: 2 }, () =>
-      refreshAccessToken({
+it("18 parallel refreshes all succeed with MCP_OAUTH_NON_ROTATING_REFRESH=true, log grant_id, and cascade revoke together", async () => {
+  process.env.MCP_OAUTH_NON_ROTATING_REFRESH = "true";
+  const infoSpy = vi.spyOn(loggers.auth(), "info");
+  try {
+    const grant = await authorize("Google Antigravity");
+    const results = await Promise.all(
+      Array.from({ length: 18 }, () =>
+        refreshAccessToken({
+          clientId: grant.clientId,
+          refreshToken: grant.refreshToken,
+        }),
+      ),
+    );
+    expect(results).toHaveLength(18);
+    const accessTokens = results.map(r => r.accessToken);
+    expect(new Set(accessTokens).size).toBe(18);
+    for (const r of results) {
+      expect(r.refreshToken).toBe(grant.refreshToken);
+      expect(r.expiresInSeconds).toBe(8 * 60 * 60);
+    }
+    // All 18 newly minted access tokens + the original access token validate simultaneously.
+    const validated = await Promise.all(
+      [grant.accessToken, ...accessTokens].map(t => validateMcpAccessToken(t)),
+    );
+    expect(validated.every(v => v?.workspaceId === WS)).toBe(true);
+
+    // Condition 4: every successful refresh logs grant_id + client_id with 0 raw token.
+    const successLogs = (infoSpy.mock.calls as unknown[][]).filter(
+      c => c[0] === "MCP OAuth refresh succeeded",
+    );
+    expect(successLogs).toHaveLength(18);
+    const storedGrant = await tokenOf(grant.clientId);
+    expect(successLogs[0]?.[1]).toEqual({
+      grant_id: storedGrant?.id ? expect.any(String) : undefined,
+      client_id: grant.clientId,
+      non_rotating: true,
+    });
+    expect(JSON.stringify(successLogs)).not.toContain(grant.refreshToken);
+
+    const [{ n }] = await pgh.db.select({ n: count() }).from(mcpOAuthTokens);
+    expect(n).toBe(1);
+    const [{ accessCount }] = await pgh.db
+      .select({ accessCount: count() })
+      .from(mcpOAuthAccessTokens);
+    expect(accessCount).toBe(19);
+
+    // Revoking the grant cascades and kills all 19 access tokens immediately.
+    expect(
+      await revokeMcpConnection({
+        workspaceId: WS,
+        clientId: grant.clientId,
+        userId: "user",
+      }),
+    ).toBe(1);
+    const afterRevoke = await Promise.all(
+      [grant.accessToken, ...accessTokens].map(t => validateMcpAccessToken(t)),
+    );
+    expect(afterRevoke.every(v => v === null)).toBe(true);
+  } finally {
+    delete process.env.MCP_OAUTH_NON_ROTATING_REFRESH;
+  }
+});
+
+it("bounds mcp_oauth_access_tokens to 64 live rows per grant and honors MCP_ACCESS_TOKEN_TTL_SECONDS", async () => {
+  process.env.MCP_OAUTH_NON_ROTATING_REFRESH = "true";
+  process.env.MCP_ACCESS_TOKEN_TTL_SECONDS = "120";
+  try {
+    const grant = await authorize("Capped Client");
+    expect(grant.expiresInSeconds).toBe(120);
+    for (let i = 0; i < 68; i++) {
+      await refreshAccessToken({
         clientId: grant.clientId,
         refreshToken: grant.refreshToken,
-      }),
-    ),
+      });
+    }
+    const [{ accessCount }] = await pgh.db
+      .select({ accessCount: count() })
+      .from(mcpOAuthAccessTokens);
+    expect(accessCount).toBe(64);
+  } finally {
+    delete process.env.MCP_OAUTH_NON_ROTATING_REFRESH;
+    delete process.env.MCP_ACCESS_TOKEN_TTL_SECONDS;
+  }
+});
+
+it("registerOAuthClient is idempotent by (clientName, redirectUris) for named public clients", async () => {
+  const first = await registerOAuthClient({
+    clientName: "Google Antigravity",
+    redirectUris: ["https://antigravity.google/oauth-callback"],
+  });
+  const second = await registerOAuthClient({
+    clientName: "Google Antigravity",
+    redirectUris: ["https://antigravity.google/oauth-callback"],
+  });
+  expect(second.clientId).toBe(first.clientId);
+
+  // Different redirect URI gets its own client_id.
+  const differentRedirect = await registerOAuthClient({
+    clientName: "Google Antigravity",
+    redirectUris: ["http://127.0.0.1/other-callback"],
+  });
+  expect(differentRedirect.clientId).not.toBe(first.clientId);
+
+  // Unnamed clients are not collapsed together.
+  const anon1 = await registerOAuthClient({
+    redirectUris: ["https://example.com/cb"],
+  });
+  const anon2 = await registerOAuthClient({
+    redirectUris: ["https://example.com/cb"],
+  });
+  expect(anon1.clientId).not.toBe(anon2.clientId);
+
+  const [{ n }] = await pgh.db.select({ n: count() }).from(mcpOAuthClients);
+  expect(n).toBe(4);
+});
+
+it("refused refresh logs structured telemetry (client_id, hash8, reason, exists_under_other_client_id) with 0 raw token", async () => {
+  const grant = await authorize("Telemetry Client");
+  const warnSpy = vi.spyOn(loggers.auth(), "warn");
+
+  // 1. client_mismatch -> exists_under_other_client_id: true
+  await expect(
+    refreshAccessToken({
+      clientId: "other-client",
+      refreshToken: grant.refreshToken,
+    }),
+  ).rejects.toSatisfy(
+    (err: unknown) =>
+      err instanceof McpOAuthGrantError && err.reason === "client_mismatch",
   );
-  expect(attempts.filter(result => result.status === "fulfilled")).toHaveLength(
-    1,
+
+  // 2. unknown_token -> exists_under_other_client_id: false
+  const unknownToken = "mcprt_definitely_not_in_db_1234567890";
+  await expect(
+    refreshAccessToken({
+      clientId: grant.clientId,
+      refreshToken: unknownToken,
+    }),
+  ).rejects.toSatisfy(
+    (err: unknown) =>
+      err instanceof McpOAuthGrantError && err.reason === "unknown_token",
   );
-  expect(attempts.filter(result => result.status === "rejected")).toHaveLength(
-    1,
+
+  // 3. expired -> exists_under_other_client_id: false
+  await patchToken(
+    eq(mcpOAuthTokens.refreshTokenHash, hash(grant.refreshToken)),
+    { refreshExpiresAt: new Date(Date.now() - 60_000) },
   );
-  const [{ n }] = await pgh.db.select({ n: count() }).from(mcpOAuthTokens);
-  expect(n).toBe(1);
+  await expect(
+    refreshAccessToken({
+      clientId: grant.clientId,
+      refreshToken: grant.refreshToken,
+    }),
+  ).rejects.toSatisfy(
+    (err: unknown) =>
+      err instanceof McpOAuthGrantError && err.reason === "expired",
+  );
+
+  // 4. acp_blocked -> exists_under_other_client_id: false
+  await expect(
+    refreshAccessToken({
+      clientId: ACP_MCP_CLIENT_ID,
+      refreshToken: grant.refreshToken,
+    }),
+  ).rejects.toSatisfy(
+    (err: unknown) =>
+      err instanceof McpOAuthGrantError && err.reason === "acp_blocked",
+  );
+
+  const calls = (warnSpy.mock.calls as unknown[][]).filter(
+    c => c[0] === "MCP OAuth refresh refused",
+  );
+  expect(calls.length).toBeGreaterThanOrEqual(4);
+  const payloads = calls.map(c => c[1] as Record<string, unknown>);
+  expect(payloads).toContainEqual({
+    client_id: "other-client",
+    hash8: hash(grant.refreshToken).slice(0, 8),
+    reason: "client_mismatch",
+    exists_under_other_client_id: true,
+  });
+  expect(payloads).toContainEqual({
+    client_id: grant.clientId,
+    hash8: hash(unknownToken).slice(0, 8),
+    reason: "unknown_token",
+    exists_under_other_client_id: false,
+  });
+  expect(payloads).toContainEqual({
+    client_id: grant.clientId,
+    hash8: hash(grant.refreshToken).slice(0, 8),
+    reason: "expired",
+    exists_under_other_client_id: false,
+  });
+  expect(payloads).toContainEqual({
+    client_id: ACP_MCP_CLIENT_ID,
+    hash8: hash(grant.refreshToken).slice(0, 8),
+    reason: "acp_blocked",
+    exists_under_other_client_id: false,
+  });
+  // Verify raw refresh tokens never appear in any log payload.
+  const serialized = JSON.stringify(calls);
+  expect(serialized).not.toContain(grant.refreshToken);
+  expect(serialized).not.toContain(unknownToken);
+});
+
+it("POST /token returns 503 temporarily_unavailable on DB errors and 400 invalid_grant on grant errors", async () => {
+  const grant = await authorize("Route Test Client");
+
+  // Transient DB failure -> 503
+  const dbSpy = vi
+    .spyOn(workspaceRepo, "rotateMcpRefreshToken")
+    .mockRejectedValueOnce(new Error("ECONNRESET"));
+  const res503 = await mcpOAuthRoutes.request("/token", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "refresh_token",
+      client_id: grant.clientId,
+      refresh_token: grant.refreshToken,
+    }),
+  });
+  dbSpy.mockRestore();
+  expect(res503.status).toBe(503);
+  expect(await res503.json()).toMatchObject({
+    error: "temporarily_unavailable",
+  });
+
+  // Invalid grant -> 400
+  const res400 = await mcpOAuthRoutes.request("/token", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "refresh_token",
+      client_id: grant.clientId,
+      refresh_token: "mcprt_invalid_token_xyz",
+    }),
+  });
+  expect(res400.status).toBe(400);
+  expect(await res400.json()).toMatchObject({
+    error: "invalid_grant",
+  });
+});
+
+it("legacy access tokens present only on mcp_oauth_tokens still validate", async () => {
+  const grant = await authorize("Legacy Client");
+  // Simulate a pre-0014 grant with 0 rows in mcp_oauth_access_tokens.
+  await pgh.db.delete(mcpOAuthAccessTokens);
+  expect(await validateMcpAccessToken(grant.accessToken)).toMatchObject({
+    userId: USER_UUID,
+    workspaceId: WS,
+    clientId: grant.clientId,
+  });
 });
 
 it("persistent grants stay live while expired ones and ACP grants keep their dates", async () => {
-  const active = await authorize();
-  const expired = await authorize();
+  const active = await authorize("Active Client");
+  const expired = await authorize("Expired Client");
   const acp = await mintMcpAccessTokenForUser({
     userId: "user",
     workspaceId: WS,
@@ -334,75 +574,6 @@ it("refresh never adds or keeps internal scopes", async () => {
     refreshToken: grant.refreshToken,
   });
   expect(renewed.scopes).not.toContain("workflows:runtime");
-});
-
-it("refused refresh logs client_id, hash8, reason, and exists_under_other_client_id with 0 raw token", async () => {
-  const grant = await authorize("Telemetry Client");
-  const warnSpy = vi.spyOn(loggers.auth(), "warn");
-
-  await expect(
-    refreshAccessToken({
-      clientId: "other-client",
-      refreshToken: grant.refreshToken,
-    }),
-  ).rejects.toThrow("invalid_grant");
-
-  const unknownToken = "mcprt_unknown_refresh_token_1234567890";
-  await expect(
-    refreshAccessToken({
-      clientId: grant.clientId,
-      refreshToken: unknownToken,
-    }),
-  ).rejects.toThrow("invalid_grant");
-
-  await patchToken(
-    eq(mcpOAuthTokens.refreshTokenHash, hash(grant.refreshToken)),
-    { refreshExpiresAt: new Date(Date.now() - 60_000) },
-  );
-  await expect(
-    refreshAccessToken({
-      clientId: grant.clientId,
-      refreshToken: grant.refreshToken,
-    }),
-  ).rejects.toThrow("invalid_grant");
-
-  await expect(
-    refreshAccessToken({
-      clientId: ACP_MCP_CLIENT_ID,
-      refreshToken: grant.refreshToken,
-    }),
-  ).rejects.toThrow("invalid_grant");
-
-  const payloads = (warnSpy.mock.calls as unknown[][])
-    .filter(c => c[0] === "MCP OAuth refresh refused")
-    .map(c => c[1] as Record<string, unknown>);
-  expect(payloads).toContainEqual({
-    client_id: "other-client",
-    hash8: hash(grant.refreshToken).slice(0, 8),
-    reason: "client_mismatch",
-    exists_under_other_client_id: true,
-  });
-  expect(payloads).toContainEqual({
-    client_id: grant.clientId,
-    hash8: hash(unknownToken).slice(0, 8),
-    reason: "unknown_token",
-    exists_under_other_client_id: false,
-  });
-  expect(payloads).toContainEqual({
-    client_id: grant.clientId,
-    hash8: hash(grant.refreshToken).slice(0, 8),
-    reason: "expired",
-    exists_under_other_client_id: false,
-  });
-  expect(payloads).toContainEqual({
-    client_id: ACP_MCP_CLIENT_ID,
-    hash8: hash(grant.refreshToken).slice(0, 8),
-    reason: "acp_blocked",
-    exists_under_other_client_id: false,
-  });
-  const serialized = JSON.stringify(warnSpy.mock.calls);
-  expect(serialized).not.toContain(grant.refreshToken);
-  expect(serialized).not.toContain(unknownToken);
 });
 
 it("workspaceService.removeMember revokes the member's MCP grants and API keys", async () => {

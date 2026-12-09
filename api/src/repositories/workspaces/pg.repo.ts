@@ -42,6 +42,7 @@ import { users } from "../../database/pg/schema/auth";
 import {
   acpPlanGrants,
   githubInstallations,
+  mcpOAuthAccessTokens,
   mcpOAuthClients,
   mcpOAuthCodes,
   mcpOAuthTokens,
@@ -1930,6 +1931,30 @@ export class PgWorkspaceRepository implements WorkspaceRepository {
     return rows[0] ? pgMcpClientToRecord(rows[0]) : null;
   }
 
+  async findMcpClientByMetadata(input: {
+    clientName: string;
+    redirectUris: string[];
+    excludeClientId?: string;
+  }): Promise<McpOAuthClientRecord | null> {
+    if (!input.clientName || input.redirectUris.length === 0) {
+      return null;
+    }
+    const conditions = [
+      eq(mcpOAuthClients.clientName, input.clientName),
+      eq(mcpOAuthClients.redirectUris, input.redirectUris),
+    ];
+    if (input.excludeClientId) {
+      conditions.push(ne(mcpOAuthClients.clientId, input.excludeClientId));
+    }
+    const rows = await this.getDb()
+      .select()
+      .from(mcpOAuthClients)
+      .where(and(...conditions))
+      .orderBy(asc(mcpOAuthClients.createdAt))
+      .limit(1);
+    return rows[0] ? pgMcpClientToRecord(rows[0]) : null;
+  }
+
   async createMcpClient(
     input: CreateMcpClientInput,
   ): Promise<McpOAuthClientRecord> {
@@ -2027,24 +2052,33 @@ export class PgWorkspaceRepository implements WorkspaceRepository {
       db,
     );
     const now = input.createdAt ?? new Date();
-    const [row] = await db
-      .insert(mcpOAuthTokens)
-      .values({
-        ...(input.id ? { id: toPgUuid(input.id) } : {}),
-        accessTokenHash: input.accessTokenHash,
-        refreshTokenHash: input.refreshTokenHash,
-        clientId: input.clientId,
-        userId: pgUserUuid,
-        workspaceId: toPgUuid(input.workspaceId),
-        agentSessionId: input.agentSessionId ?? null,
-        scopes: input.scopes,
-        accessExpiresAt: input.accessExpiresAt,
-        refreshExpiresAt: input.refreshExpiresAt ?? null,
+    const row = await db.transaction(async tx => {
+      const [inserted] = await tx
+        .insert(mcpOAuthTokens)
+        .values({
+          ...(input.id ? { id: toPgUuid(input.id) } : {}),
+          accessTokenHash: input.accessTokenHash,
+          refreshTokenHash: input.refreshTokenHash,
+          clientId: input.clientId,
+          userId: pgUserUuid,
+          workspaceId: toPgUuid(input.workspaceId),
+          agentSessionId: input.agentSessionId ?? null,
+          scopes: input.scopes,
+          accessExpiresAt: input.accessExpiresAt,
+          refreshExpiresAt: input.refreshExpiresAt ?? null,
+          createdAt: now,
+          lastUsedAt: null,
+          updatedAt: now,
+        })
+        .returning();
+      await tx.insert(mcpOAuthAccessTokens).values({
+        tokenHash: input.accessTokenHash,
+        grantId: inserted.id,
+        expiresAt: input.accessExpiresAt,
         createdAt: now,
-        lastUsedAt: null,
-        updatedAt: now,
-      })
-      .returning();
+      });
+      return inserted;
+    });
     return pgMcpTokenToRecord(row);
   }
 
@@ -2052,7 +2086,34 @@ export class PgWorkspaceRepository implements WorkspaceRepository {
     accessTokenHash: string,
     now: Date = new Date(),
   ): Promise<McpOAuthTokenRecord | null> {
-    const rows = await this.getDb()
+    const db = this.getDb();
+    const joined = await db
+      .select({
+        grant: mcpOAuthTokens,
+        tokenHash: mcpOAuthAccessTokens.tokenHash,
+        expiresAt: mcpOAuthAccessTokens.expiresAt,
+      })
+      .from(mcpOAuthAccessTokens)
+      .innerJoin(
+        mcpOAuthTokens,
+        eq(mcpOAuthAccessTokens.grantId, mcpOAuthTokens.id),
+      )
+      .where(
+        and(
+          eq(mcpOAuthAccessTokens.tokenHash, accessTokenHash),
+          gt(mcpOAuthAccessTokens.expiresAt, now),
+        ),
+      )
+      .limit(1);
+    if (joined[0]) {
+      return {
+        ...pgMcpTokenToRecord(joined[0].grant),
+        accessTokenHash: joined[0].tokenHash,
+        accessExpiresAt: joined[0].expiresAt,
+      };
+    }
+    // Fallback for access tokens minted before mcp_oauth_access_tokens existed.
+    const rows = await db
       .select()
       .from(mcpOAuthTokens)
       .where(
@@ -2119,28 +2180,57 @@ export class PgWorkspaceRepository implements WorkspaceRepository {
     for (const s of input.stripScopes) {
       scopesExpr = sql`array_remove(${scopesExpr}, ${s})`;
     }
-    const rows = await this.getDb()
-      .update(mcpOAuthTokens)
-      .set({
-        accessTokenHash: input.newAccessTokenHash,
-        refreshTokenHash: input.newRefreshTokenHash,
-        accessExpiresAt: input.newAccessExpiresAt,
-        refreshExpiresAt: input.newRefreshExpiresAt,
-        scopes: scopesExpr as unknown as string[],
-        updatedAt: now,
-      })
-      .where(
-        and(
-          eq(mcpOAuthTokens.refreshTokenHash, input.currentRefreshTokenHash),
-          eq(mcpOAuthTokens.clientId, input.clientId),
-          or(
-            isNull(mcpOAuthTokens.refreshExpiresAt),
-            gt(mcpOAuthTokens.refreshExpiresAt, now),
+    const row = await this.getDb().transaction(async tx => {
+      const rows = await tx
+        .update(mcpOAuthTokens)
+        .set({
+          accessTokenHash: input.newAccessTokenHash,
+          refreshTokenHash: input.newRefreshTokenHash,
+          accessExpiresAt: input.newAccessExpiresAt,
+          refreshExpiresAt: input.newRefreshExpiresAt,
+          scopes: scopesExpr as unknown as string[],
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(mcpOAuthTokens.refreshTokenHash, input.currentRefreshTokenHash),
+            eq(mcpOAuthTokens.clientId, input.clientId),
+            or(
+              isNull(mcpOAuthTokens.refreshExpiresAt),
+              gt(mcpOAuthTokens.refreshExpiresAt, now),
+            ),
           ),
-        ),
-      )
-      .returning();
-    return rows[0] ? pgMcpTokenToRecord(rows[0]) : null;
+        )
+        .returning();
+      if (!rows[0]) {
+        return null;
+      }
+      await tx.insert(mcpOAuthAccessTokens).values({
+        tokenHash: input.newAccessTokenHash,
+        grantId: rows[0].id,
+        expiresAt: input.newAccessExpiresAt,
+        createdAt: now,
+      });
+      // Condition 2: bound mcp_oauth_access_tokens per grant — prune expired
+      // rows and cap live rows at 64 (enough for 18+ concurrent tabs).
+      await tx.execute(sql`
+        DELETE FROM mcp_oauth_access_tokens
+        WHERE grant_id = ${rows[0].id}
+          AND (
+            expires_at <= ${now}
+            OR token_hash NOT IN (
+              SELECT token_hash
+              FROM mcp_oauth_access_tokens
+              WHERE grant_id = ${rows[0].id}
+                AND expires_at > ${now}
+              ORDER BY created_at DESC, token_hash DESC
+              LIMIT 64
+            )
+          )
+      `);
+      return rows[0];
+    });
+    return row ? pgMcpTokenToRecord(row) : null;
   }
 
   async touchMcpTokenLastUsedReturningChanged(

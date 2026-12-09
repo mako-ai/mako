@@ -62,6 +62,7 @@ export const DEFAULT_PG_TTL_RULES: readonly TtlTableRule[] = [
   { tableName: "workspace_invites", timestampColumn: "expires_at" },
   { tableName: "mcp_oauth_codes", timestampColumn: "expires_at" },
   { tableName: "mcp_oauth_tokens", timestampColumn: "refresh_expires_at" },
+  { tableName: "mcp_oauth_access_tokens", timestampColumn: "expires_at" },
   { tableName: "acp_plan_grants", timestampColumn: "expires_at" },
   // Connections
   {

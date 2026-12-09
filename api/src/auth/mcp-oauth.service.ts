@@ -25,6 +25,19 @@ import {
 
 const logger = loggers.auth();
 
+export type McpRefreshFailureReason =
+  "acp_blocked" | "unknown_token" | "client_mismatch" | "expired";
+
+export class McpOAuthGrantError extends Error {
+  readonly code = "invalid_grant" as const;
+  readonly reason?: McpRefreshFailureReason;
+  constructor(message: string, reason?: McpRefreshFailureReason) {
+    super(message);
+    this.name = "McpOAuthGrantError";
+    this.reason = reason;
+  }
+}
+
 export type { McpConnectionSummary };
 
 export const MCP_ACCESS_TOKEN_PREFIX = "mcpat_";
@@ -32,17 +45,51 @@ const MCP_REFRESH_TOKEN_PREFIX = "mcprt_";
 const CLIENT_ID_PREFIX = "mcpc_";
 
 const AUTH_CODE_TTL_MS = 10 * 60 * 1000;
-const ACCESS_TOKEN_TTL_MS = 8 * 60 * 60 * 1000;
+const DEFAULT_ACCESS_TOKEN_TTL_SECONDS = 8 * 60 * 60;
+const MIN_ACCESS_TOKEN_TTL_SECONDS = 60;
+const MAX_ACCESS_TOKEN_TTL_SECONDS = 24 * 60 * 60;
 // Session-minted Desktop ACP grants expire 30 days after minting, fixed.
 const ACP_GRANT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /**
+ * Access token lifetime in milliseconds (`MCP_ACCESS_TOKEN_TTL_SECONDS`,
+ * default 28,800 s = 8 h, clamped to [60 s, 86,400 s]). Overridable on
+ * preview environments for multi-process refresh proofs.
+ */
+export function accessTokenTtlMs(): number {
+  const raw = process.env.MCP_ACCESS_TOKEN_TTL_SECONDS;
+  if (raw === undefined || raw === "") {
+    return DEFAULT_ACCESS_TOKEN_TTL_SECONDS * 1000;
+  }
+  const seconds = Number(raw);
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    return DEFAULT_ACCESS_TOKEN_TTL_SECONDS * 1000;
+  }
+  const clamped = Math.min(
+    MAX_ACCESS_TOKEN_TTL_SECONDS,
+    Math.max(MIN_ACCESS_TOKEN_TTL_SECONDS, Math.floor(seconds)),
+  );
+  return clamped * 1000;
+}
+
+/**
+ * Feature flag for two-step rolling deployment:
+ * Step 1 deploys `mcp_oauth_access_tokens` dual-read with this flag OFF
+ * (default) so old pods and new pods both rotate cleanly during rollout.
+ * Step 2 sets `MCP_OAUTH_NON_ROTATING_REFRESH=true` once all pods are on
+ * the new image so refresh tokens stay stable across multi-process siblings.
+ */
+export function isNonRotatingRefreshEnabled(): boolean {
+  return process.env.MCP_OAUTH_NON_ROTATING_REFRESH === "true";
+}
+
+/**
  * Idle lifetime of a browser-authorized refresh token, SLIDING: every refresh
- * rotates the token and pushes the expiry out again, so a client in regular
- * use never notices, while a leaked `mcprt_` stops working once it has sat
- * unused this long. (Grants used to be renewable forever, which made a leaked
- * refresh token a permanent foothold.)
+ * keeps the refresh token stable (so multi-process clients sharing one token
+ * file never strand siblings) and pushes the idle expiry out again, with 0
+ * absolute expiry while in use. A leaked `mcprt_` stops working once it has
+ * sat unused this long or is revoked.
  *
  * `MCP_REFRESH_TOKEN_IDLE_DAYS` overrides the default of 30; `0` restores
  * never-expiring grants.
@@ -139,10 +186,24 @@ export async function registerOAuthClient(input: {
       throw new Error(`Unsupported redirect_uri: ${uri}`);
     }
   }
+  const normalizedName = input.clientName?.slice(0, 200);
+  if (normalizedName) {
+    const existing = await workspaceRepo.findMcpClientByMetadata({
+      clientName: normalizedName,
+      redirectUris: input.redirectUris,
+      excludeClientId: ACP_MCP_CLIENT_ID,
+    });
+    if (existing) {
+      return {
+        clientId: existing.clientId,
+        redirectUris: existing.redirectUris,
+      };
+    }
+  }
   const clientId = randomToken(CLIENT_ID_PREFIX).slice(0, 40);
   await workspaceRepo.createMcpClient({
     clientId,
-    clientName: input.clientName?.slice(0, 200),
+    clientName: normalizedName,
     redirectUris: input.redirectUris,
   });
   return { clientId, redirectUris: input.redirectUris };
@@ -191,6 +252,7 @@ async function issueTokens(grant: {
 }): Promise<IssuedTokens> {
   const accessToken = randomToken(MCP_ACCESS_TOKEN_PREFIX);
   const refreshToken = randomToken(MCP_REFRESH_TOKEN_PREFIX);
+  const accessTtlMs = accessTokenTtlMs();
   await workspaceRepo.createMcpToken({
     accessTokenHash: sha256(accessToken),
     refreshTokenHash: sha256(refreshToken),
@@ -199,13 +261,13 @@ async function issueTokens(grant: {
     workspaceId: grant.workspaceId,
     agentSessionId: grant.agentSessionId,
     scopes: grant.scopes,
-    accessExpiresAt: new Date(Date.now() + ACCESS_TOKEN_TTL_MS),
+    accessExpiresAt: new Date(Date.now() + accessTtlMs),
     ...refreshExpiryFields(grant.clientId),
   });
   return {
     accessToken,
     refreshToken,
-    expiresInSeconds: Math.floor(ACCESS_TOKEN_TTL_MS / 1000),
+    expiresInSeconds: Math.floor(accessTtlMs / 1000),
     scopes: grant.scopes,
     agentSessionId: grant.agentSessionId,
   };
@@ -266,16 +328,18 @@ export async function exchangeAuthorizationCode(input: {
   // Atomically claim the code so a replayed request can never win the race.
   const record = await workspaceRepo.redeemMcpCodeOnce(sha256(input.code));
   if (!record) {
-    throw new Error("invalid_grant: unknown or expired code");
+    throw new McpOAuthGrantError("invalid_grant: unknown or expired code");
   }
   if (record.clientId !== input.clientId) {
-    throw new Error("invalid_grant: code was issued to a different client");
+    throw new McpOAuthGrantError(
+      "invalid_grant: code was issued to a different client",
+    );
   }
   if (input.redirectUri && record.redirectUri !== input.redirectUri) {
-    throw new Error("invalid_grant: redirect_uri mismatch");
+    throw new McpOAuthGrantError("invalid_grant: redirect_uri mismatch");
   }
   if (!verifyPkce(input.codeVerifier, record.codeChallenge)) {
-    throw new Error("invalid_grant: PKCE verification failed");
+    throw new McpOAuthGrantError("invalid_grant: PKCE verification failed");
   }
   return issueTokens({
     clientId: record.clientId,
@@ -292,30 +356,43 @@ export async function refreshAccessToken(input: {
   const refreshTokenHash = sha256(input.refreshToken);
   if (input.clientId === ACP_MCP_CLIENT_ID) {
     logger.warn("MCP OAuth refresh refused", {
-      client_id: input.clientId,
+      client_id: input.clientId.slice(0, 128),
       hash8: refreshTokenHash.slice(0, 8),
       reason: "acp_blocked",
       exists_under_other_client_id: false,
     });
-    throw new Error("invalid_grant: session-minted tokens cannot be refreshed");
+    throw new McpOAuthGrantError(
+      "invalid_grant: session-minted tokens cannot be refreshed",
+      "acp_blocked",
+    );
   }
   const accessToken = randomToken(MCP_ACCESS_TOKEN_PREFIX);
-  const refreshToken = randomToken(MCP_REFRESH_TOKEN_PREFIX);
+  const nonRotating = isNonRotatingRefreshEnabled();
+  const nextRefreshToken = nonRotating
+    ? input.refreshToken
+    : randomToken(MCP_REFRESH_TOKEN_PREFIX);
+  const accessTtlMs = accessTokenTtlMs();
   const idle = refreshIdleTtlMs();
   const now = new Date();
+  // When MCP_OAUTH_NON_ROTATING_REFRESH=true, keep refresh_token_hash stable so
+  // multi-process clients sharing a token file never strand siblings. Each
+  // refresh mints an independent access token in mcp_oauth_access_tokens (0 401
+  // ping-pong, bounded at 64 live rows/grant) and slides the 30-day idle expiry
+  // forward (0 absolute expiry while in use).
   const record = await workspaceRepo.rotateMcpRefreshToken({
     currentRefreshTokenHash: refreshTokenHash,
     clientId: input.clientId,
     newAccessTokenHash: sha256(accessToken),
-    newRefreshTokenHash: sha256(refreshToken),
-    newAccessExpiresAt: new Date(now.getTime() + ACCESS_TOKEN_TTL_MS),
+    newRefreshTokenHash: nonRotating
+      ? refreshTokenHash
+      : sha256(nextRefreshToken),
+    newAccessExpiresAt: new Date(now.getTime() + accessTtlMs),
     newRefreshExpiresAt: idle === null ? null : new Date(now.getTime() + idle),
     stripScopes: INTERNAL_WORKSPACE_API_KEY_SCOPES,
     now,
   });
   if (!record) {
-    let reason: "unknown_token" | "client_mismatch" | "expired" =
-      "unknown_token";
+    let reason: McpRefreshFailureReason = "unknown_token";
     let existsUnderOtherClientId = false;
     try {
       const existing =
@@ -332,17 +409,25 @@ export async function refreshAccessToken(input: {
       /* diagnostic lookup only; never mask invalid_grant */
     }
     logger.warn("MCP OAuth refresh refused", {
-      client_id: input.clientId,
+      client_id: input.clientId.slice(0, 128),
       hash8: refreshTokenHash.slice(0, 8),
       reason,
       exists_under_other_client_id: existsUnderOtherClientId,
     });
-    throw new Error("invalid_grant: unknown or expired token");
+    throw new McpOAuthGrantError(
+      "invalid_grant: unknown or expired token",
+      reason,
+    );
   }
+  logger.info("MCP OAuth refresh succeeded", {
+    grant_id: record.id,
+    client_id: input.clientId,
+    non_rotating: nonRotating,
+  });
   return {
     accessToken,
-    refreshToken,
-    expiresInSeconds: Math.floor(ACCESS_TOKEN_TTL_MS / 1000),
+    refreshToken: nextRefreshToken,
+    expiresInSeconds: Math.floor(accessTtlMs / 1000),
     scopes: record.scopes,
     agentSessionId: record.agentSessionId,
   };
