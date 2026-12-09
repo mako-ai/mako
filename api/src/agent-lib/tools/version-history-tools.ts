@@ -4,12 +4,15 @@ import {
   listVersions,
   getVersion,
 } from "../../services/entity-version.service";
+import { consolesChartsRepo } from "../../repositories/consoles-charts";
+import { consoleHistory } from "../../apps/workspace-consoles.service";
+import { RepoRequiredError } from "../../apps/config";
 
 export const createVersionHistoryTools = (workspaceId: string) => ({
   browse_version_history: tool({
     description:
       "Browse the version history of a saved console. " +
-      "Returns a list of past versions with who saved them, when, and their commit comment. " +
+      "Returns a list of past versions (git commits for repo-backed consoles, or legacy saved versions) with who saved them, when, and their commit comment. " +
       "Use after search_consoles to inspect change history, " +
       "understand who changed what, or help the user decide which version to restore " +
       "(consoles restore via their own flows; git-backed apps version through git). " +
@@ -29,8 +32,51 @@ export const createVersionHistoryTools = (workspaceId: string) => ({
     }),
     execute: async ({ entityType, entityId, limit }) => {
       try {
+        const cappedLimit = limit || 10;
+        const consoleDoc = await consolesChartsRepo.findConsoleById(
+          workspaceId,
+          entityId,
+        );
+        if (consoleDoc) {
+          if (!consoleDoc.path) {
+            return {
+              success: true as const,
+              entityType,
+              entityId,
+              total: 0,
+              versions: [],
+              message:
+                "Found 0 saved version(s): this console is an unsaved draft (versions are recorded in git once saved to a folder).",
+            };
+          }
+          try {
+            const commits = await consoleHistory(consoleDoc, cappedLimit);
+            if (commits.length > 0) {
+              return {
+                success: true as const,
+                entityType,
+                entityId,
+                path: consoleDoc.path,
+                total: commits.length,
+                versions: commits.map((c, idx) => ({
+                  version: commits.length - idx,
+                  sha: c.oid,
+                  savedBy: c.author,
+                  comment: c.subject || "(no comment)",
+                  restoredFrom: null,
+                  createdAt: new Date(c.timestamp * 1000).toISOString(),
+                })),
+                message: `Found ${commits.length} git commit(s) for this ${entityType} (${consoleDoc.path})`,
+              };
+            }
+          } catch (gitErr) {
+            if (!(gitErr instanceof RepoRequiredError)) {
+              throw gitErr;
+            }
+          }
+        }
         const result = await listVersions(entityId, entityType, {
-          limit: limit || 10,
+          limit: cappedLimit,
           workspaceId,
         });
         return {

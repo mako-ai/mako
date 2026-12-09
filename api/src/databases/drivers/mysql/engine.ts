@@ -85,6 +85,49 @@ export function normalizeMySQLValue(value: unknown): unknown {
   return value;
 }
 
+const MYSQL_TYPE_NAMES: Record<number, string> = {
+  0: "DECIMAL",
+  1: "TINYINT",
+  2: "SMALLINT",
+  3: "INT",
+  4: "FLOAT",
+  5: "DOUBLE",
+  6: "NULL",
+  7: "TIMESTAMP",
+  8: "BIGINT",
+  9: "MEDIUMINT",
+  10: "DATE",
+  11: "TIME",
+  12: "DATETIME",
+  13: "YEAR",
+  14: "DATE",
+  15: "VARCHAR",
+  16: "BIT",
+  245: "JSON",
+  246: "DECIMAL",
+  247: "ENUM",
+  248: "SET",
+  249: "TINYBLOB",
+  250: "MEDIUMBLOB",
+  251: "LONGBLOB",
+  252: "BLOB",
+  253: "VARCHAR",
+  254: "CHAR",
+  255: "GEOMETRY",
+};
+
+function resolveMySQLTypeName(
+  rawType: unknown,
+  columnType?: unknown,
+): string | undefined {
+  const code = typeof rawType === "number" ? rawType : columnType;
+  if (typeof code === "number") {
+    return MYSQL_TYPE_NAMES[code] ?? `MYSQL_TYPE_${code}`;
+  }
+  if (typeof rawType === "string" && rawType.length > 0) return rawType;
+  return undefined;
+}
+
 function normalizeFields(fields: unknown): unknown {
   if (!Array.isArray(fields)) return fields;
   return fields.map(field => {
@@ -94,7 +137,7 @@ function normalizeFields(fields: unknown): unknown {
         : undefined;
     return {
       name: fieldPacket?.name,
-      type: fieldPacket?.type ?? fieldPacket?.columnType,
+      type: resolveMySQLTypeName(fieldPacket?.type, fieldPacket?.columnType),
       columnType: fieldPacket?.columnType,
       columnLength: fieldPacket?.columnLength,
       decimals: fieldPacket?.decimals,

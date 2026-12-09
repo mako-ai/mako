@@ -434,6 +434,18 @@ async function compositeAppPreviews(
   return { dataUrl: baseDataUrl, compositedCount: 0, failures: [] };
 }
 
+function shouldIncludeInScreenshot(node: Node): boolean {
+  if (!(node instanceof Element)) return true;
+  if (node.hasAttribute("hidden")) return false;
+  if (node.getAttribute("data-state") === "inactive") return false;
+  if (node instanceof HTMLElement) {
+    const inlineDisplay = node.style.display;
+    const inlineVisibility = node.style.visibility;
+    if (inlineDisplay === "none" || inlineVisibility === "hidden") return false;
+  }
+  return true;
+}
+
 async function captureWithModernScreenshot(
   target: HTMLElement,
   options: { scale: number; backgroundColor?: string | null },
@@ -445,6 +457,7 @@ async function captureWithModernScreenshot(
   const dataUrl = await domToPng(target, {
     backgroundColor: options.backgroundColor ?? null,
     scale: options.scale,
+    filter: shouldIncludeInScreenshot,
   });
   return {
     dataUrl,
@@ -517,11 +530,15 @@ export async function captureScreenshot(
     };
   }
 
+  const domSummary = summarizeDom(target.element);
+  const isHeavyDom =
+    domSummary.elementCount > 2500 || domSummary.svgCount > 200;
   const scale =
     typeof input.scale === "number" && Number.isFinite(input.scale)
       ? Math.min(3, Math.max(0.5, input.scale))
-      : 1;
-  const domSummary = summarizeDom(target.element);
+      : isHeavyDom
+        ? 0.5
+        : 1;
   const featureRects = getVisibleFeatureRects(target.element);
   const totalStarted = now();
   const resourcesStarted = now();
@@ -633,6 +650,9 @@ export async function captureScreenshot(
   } catch (error) {
     const resourceEntries = getResourceEntriesSince(resourcesStarted);
     const memoryAfter = getMemorySnapshot();
+    const rawMessage =
+      error instanceof Error ? error.message : "Screenshot failed";
+    const isStringLengthOverflow = /invalid string length/i.test(rawMessage);
     return {
       success: false,
       renderer: "modern-screenshot",
@@ -642,7 +662,9 @@ export async function captureScreenshot(
         selector: target.selector,
         ...domSummary,
       },
-      error: error instanceof Error ? error.message : "Screenshot failed",
+      error: isStringLengthOverflow
+        ? `${rawMessage} (DOM too large to serialize at scale=${scale}: ${domSummary.elementCount} elements, ${domSummary.svgCount} SVGs). Retry with target="active_tab" or a narrower CSS selector and scale=0.5.`
+        : rawMessage,
       totalMs: Number((now() - totalStarted).toFixed(1)),
       memoryDeltaBytes: memoryDeltaBytes(memoryBefore, memoryAfter),
       resourceTiming: summarizeResources(resourceEntries),
