@@ -19,7 +19,7 @@ concurrency:
 jobs:
   lint:
     name: Lint
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'mako-k8s' || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     env:
       NODE_OPTIONS: --max-old-space-size=4096
     steps:
@@ -35,7 +35,7 @@ jobs:
 
   typecheck:
     name: Typecheck (api incl. tests, app)
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'mako-k8s' || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     env:
       NODE_OPTIONS: --max-old-space-size=7168
     steps:
@@ -59,7 +59,7 @@ jobs:
 
   connectors:
     name: Connector folders (typecheck, format, conformance)
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'mako-k8s' || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: pnpm/action-setup@v5
@@ -78,7 +78,7 @@ jobs:
 
   audit:
     name: Dependency audit (prod, high+)
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'mako-k8s' || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: pnpm/action-setup@v5

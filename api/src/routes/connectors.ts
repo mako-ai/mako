@@ -394,6 +394,18 @@ connectorRoutes.openapi(
         "icon.svg",
       );
     }
+    // Top-level `connectors/<type>/icon.svg` (dev mode when running from src/).
+    if (!fs.existsSync(iconPath)) {
+      iconPath = path.resolve(
+        __dirname,
+        "..",
+        "..",
+        "..",
+        "connectors",
+        type,
+        "icon.svg",
+      );
+    }
     // A type kept as a call profile with `connection` (custom_api) has no
     // connector folder: its icon sits with the profiles. src/routes ->
     // src/connections/..., and dist/routes -> dist/connections/...

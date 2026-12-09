@@ -16,6 +16,10 @@
  * Pure functions, no I/O — the route and its tests both import from here.
  */
 import { createHash } from "node:crypto";
+import {
+  isSensitiveHeaderName,
+  type HttpHeaderEntry,
+} from "../databases/http-headers";
 
 /** Matches `scheme://user:password@` — capture 2 is the password. */
 export const CONNECTION_STRING_PASSWORD =
@@ -115,6 +119,79 @@ export function connectionStringGroupKey(connectionString: string): string {
   return `opaque:${createHash("sha256").update(connectionString).digest("hex").slice(0, 16)}`;
 }
 
+function redactHttpHeaders(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(entry => {
+      if (!entry || typeof entry !== "object") return entry;
+      const item = entry as Partial<HttpHeaderEntry>;
+      const name = typeof item.name === "string" ? item.name : "";
+      const rawValue = typeof item.value === "string" ? item.value : "";
+      const shouldMask = item.secret !== false || isSensitiveHeaderName(name);
+      return {
+        ...item,
+        name,
+        secret: shouldMask,
+        value: shouldMask && rawValue ? SECRET_KEPT : rawValue,
+      };
+    });
+  }
+  if (value && typeof value === "object") {
+    const redactedMap: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      redactedMap[k] = typeof v === "string" && v ? SECRET_KEPT : v;
+    }
+    return redactedMap;
+  }
+  return value;
+}
+
+function findPreviousHeaderValue(
+  headerName: string,
+  previous: Record<string, unknown>,
+): string | undefined {
+  const lower = headerName.trim().toLowerCase();
+  if (!lower) return undefined;
+
+  const prevHeaders = previous.httpHeaders;
+  if (Array.isArray(prevHeaders)) {
+    for (const entry of prevHeaders) {
+      if (
+        entry &&
+        typeof entry === "object" &&
+        typeof (entry as Partial<HttpHeaderEntry>).name === "string" &&
+        (entry as Partial<HttpHeaderEntry>).name!.trim().toLowerCase() ===
+          lower &&
+        typeof (entry as Partial<HttpHeaderEntry>).value === "string"
+      ) {
+        return (entry as Partial<HttpHeaderEntry>).value;
+      }
+    }
+  } else if (prevHeaders && typeof prevHeaders === "object") {
+    for (const [k, v] of Object.entries(
+      prevHeaders as Record<string, unknown>,
+    )) {
+      if (k.trim().toLowerCase() === lower && typeof v === "string") {
+        return v;
+      }
+    }
+  }
+
+  // Fallback for connections migrating from legacy ClickHouse CF Access fields
+  if (
+    lower === "cf-access-client-id" &&
+    typeof previous.cf_access_client_id === "string"
+  ) {
+    return previous.cf_access_client_id;
+  }
+  if (
+    lower === "cf-access-client-secret" &&
+    typeof previous.cf_access_client_secret === "string"
+  ) {
+    return previous.cf_access_client_secret;
+  }
+  return undefined;
+}
+
 /** Strip every credential from a decrypted connection, keeping its shape. */
 export function redactConnectionSecrets(
   connection: Record<string, unknown> | undefined,
@@ -123,6 +200,8 @@ export function redactConnectionSecrets(
   for (const [key, value] of Object.entries(connection ?? {})) {
     if (key === "connectionString" && typeof value === "string") {
       redacted[key] = redactConnectionString(value);
+    } else if (key === "httpHeaders") {
+      redacted[key] = redactHttpHeaders(value);
     } else if (SECRET_FIELD.test(key) && typeof value === "string" && value) {
       redacted[key] = SECRET_KEPT;
     } else {
@@ -148,6 +227,50 @@ export function restoreKeptSecrets(
     if (typeof previous[key] === "string") restored[key] = previous[key];
     // Nothing stored to put back: drop it rather than persist the sentinel.
     else delete restored[key];
+  }
+
+  // Restore write-only sentinel values inside `httpHeaders`.
+  if (Array.isArray(restored.httpHeaders)) {
+    const nextHeaders: HttpHeaderEntry[] = [];
+    for (const raw of restored.httpHeaders) {
+      if (!raw || typeof raw !== "object") continue;
+      const item = raw as Partial<HttpHeaderEntry>;
+      const name = typeof item.name === "string" ? item.name.trim() : "";
+      const rawVal = typeof item.value === "string" ? item.value : "";
+      if (!name && !rawVal) continue;
+      if (rawVal === SECRET_KEPT) {
+        const stored = findPreviousHeaderValue(name, previous);
+        if (stored !== undefined) {
+          nextHeaders.push({
+            name,
+            value: stored,
+            secret: item.secret !== false || isSensitiveHeaderName(name),
+          });
+        }
+        // Drop unresolved sentinels rather than persisting the literal string.
+      } else {
+        nextHeaders.push({
+          name,
+          value: rawVal,
+          secret: item.secret !== false || isSensitiveHeaderName(name),
+        });
+      }
+    }
+    restored.httpHeaders = nextHeaders;
+  } else if (restored.httpHeaders && typeof restored.httpHeaders === "object") {
+    const nextMap: Record<string, string> = {};
+    for (const [name, val] of Object.entries(
+      restored.httpHeaders as Record<string, unknown>,
+    )) {
+      if (typeof val !== "string") continue;
+      if (val === SECRET_KEPT) {
+        const stored = findPreviousHeaderValue(name, previous);
+        if (stored !== undefined) nextMap[name] = stored;
+      } else {
+        nextMap[name] = val;
+      }
+    }
+    restored.httpHeaders = nextMap;
   }
 
   // A masked connection string comes back as `scheme://user:*****@host/db`.

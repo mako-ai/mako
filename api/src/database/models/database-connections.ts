@@ -90,6 +90,8 @@ export interface IDatabaseConnection extends Document {
     | "mssql"
     | "bigquery"
     | "clickhouse"
+    | "trino"
+    | "duckdb-iceberg"
     | "cloudflare-d1"
     | "cloudflare-kv";
   connection: {
@@ -110,7 +112,25 @@ export interface IDatabaseConnection extends Document {
     authType?: string; // 'IAM' or 'PASSWORD'
     ipType?: string; // 'PUBLIC' | 'PRIVATE'
     service_account_json?: string; // Stored encrypted
-    // Cloudflare Access Service Token (ClickHouse behind Zero Trust Access)
+    // Generic custom HTTP headers (ClickHouse, Trino, DuckDB Iceberg, etc.)
+    httpHeaders?: Array<{ name: string; value: string; secret?: boolean }>;
+    // Trino
+    url?: string;
+    catalog?: string;
+    schema?: string;
+    sessionProperties?: string | Record<string, string>;
+    requestTimeoutMs?: number;
+    // DuckDB Iceberg REST Catalog
+    catalogUrl?: string;
+    warehouse?: string;
+    authMethod?: "oauth2" | "bearer" | "none";
+    oauth2ServerUri?: string;
+    clientId?: string;
+    clientSecret?: string;
+    oauth2Scope?: string;
+    token?: string;
+    memoryLimitMb?: number;
+    // @deprecated Legacy Cloudflare Access Service Token fields (ClickHouse PR #1632)
     cf_access_client_id?: string;
     cf_access_client_secret?: string;
     sshTunnel?: {
@@ -171,6 +191,8 @@ const DatabaseConnectionSchema = new Schema<IDatabaseConnection>(
         "mssql",
         "bigquery",
         "clickhouse",
+        "trino",
+        "duckdb-iceberg",
         "cloudflare-d1",
         "cloudflare-kv",
       ],

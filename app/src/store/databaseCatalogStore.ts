@@ -14,7 +14,14 @@ export interface DatabaseTypeItem {
 export interface FieldSchema {
   name: string;
   label: string;
-  type: "string" | "number" | "boolean" | "password" | "textarea" | "select";
+  type:
+    | "string"
+    | "number"
+    | "boolean"
+    | "password"
+    | "textarea"
+    | "select"
+    | "headers";
   required?: boolean;
   default?: any;
   helperText?: string;
@@ -49,7 +56,7 @@ interface CatalogState {
   ) => Promise<DatabaseSchemaResponse | null>;
 }
 
-export const DATABASE_CATALOG_STORE_VERSION = 4;
+export const DATABASE_CATALOG_STORE_VERSION = 5;
 
 export function migrateDatabaseCatalogState(
   persisted: unknown,
@@ -124,8 +131,8 @@ export const useDatabaseCatalogStore = create<CatalogState>()(
     })),
     {
       name: "database-catalog-store",
-      // v4: invalidate schemas cached before #1632 added Cloudflare Access
-      // advanced fields to the ClickHouse connection schema.
+      // v5: invalidate schemas cached before generic HTTP Headers field
+      // replaced Cloudflare Access fields on ClickHouse.
       version: DATABASE_CATALOG_STORE_VERSION,
       // Explicit migrate (zustand otherwise logs an error and drops state on
       // a version bump).
