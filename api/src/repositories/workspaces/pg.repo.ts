@@ -2213,16 +2213,19 @@ export class PgWorkspaceRepository implements WorkspaceRepository {
       });
       // Condition 2: bound mcp_oauth_access_tokens per grant — prune expired
       // rows and cap live rows at 64 (enough for 18+ concurrent tabs).
+      // Pass ISO string + ::timestamptz (never a raw JS Date) so drizzle +
+      // postgres.js (prepare: false) serializes cleanly in prod.
+      const nowIso = now.toISOString();
       await tx.execute(sql`
         DELETE FROM mcp_oauth_access_tokens
         WHERE grant_id = ${rows[0].id}
           AND (
-            expires_at <= ${now}
+            expires_at <= ${nowIso}::timestamptz
             OR token_hash NOT IN (
               SELECT token_hash
               FROM mcp_oauth_access_tokens
               WHERE grant_id = ${rows[0].id}
-                AND expires_at > ${now}
+                AND expires_at > ${nowIso}::timestamptz
               ORDER BY created_at DESC, token_hash DESC
               LIMIT 64
             )

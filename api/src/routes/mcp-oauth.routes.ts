@@ -551,7 +551,7 @@ mcpOAuthRoutes.post("/token", async c => {
     }
     logger.error("MCP OAuth token endpoint transient error", {
       grant_type: grantType,
-      client_id: clientId,
+      client_id: clientId.slice(0, 128),
       error: error instanceof Error ? error.message : String(error),
     });
     return c.json(

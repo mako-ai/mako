@@ -4,6 +4,7 @@
  */
 import { createHash } from "node:crypto";
 import { count, eq, type SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import {
   mcpOAuthAccessTokens,
@@ -482,6 +483,40 @@ it("legacy access tokens present only on mcp_oauth_tokens still validate", async
     workspaceId: WS,
     clientId: grant.clientId,
   });
+});
+
+it("rotateMcpRefreshToken passes 0 raw Date params to tx.execute (postgres.js prepare:false safe)", async () => {
+  const grant = await authorize("PostgresJS Driver Check");
+  const dialect = new PgDialect();
+  const capturedParams: unknown[][] = [];
+  const origTransaction = pgh.db.transaction.bind(pgh.db);
+  const txSpy = vi.spyOn(pgh.db, "transaction").mockImplementation((async (
+    fn: (tx: unknown) => Promise<unknown>,
+  ) =>
+    origTransaction(async tx => {
+      const origExecute = tx.execute.bind(tx);
+      const wrappedTx = Object.create(tx);
+      wrappedTx.execute = (query: SQL) => {
+        const compiled = dialect.sqlToQuery(query);
+        capturedParams.push(compiled.params);
+        return origExecute(query);
+      };
+      return fn(wrappedTx);
+    })) as typeof pgh.db.transaction);
+  try {
+    await refreshAccessToken({
+      clientId: grant.clientId,
+      refreshToken: grant.refreshToken,
+    });
+  } finally {
+    txSpy.mockRestore();
+  }
+  expect(capturedParams.length).toBeGreaterThanOrEqual(1);
+  for (const params of capturedParams) {
+    for (const p of params) {
+      expect(p).not.toBeInstanceOf(Date);
+    }
+  }
 });
 
 it("persistent grants stay live while expired ones and ACP grants keep their dates", async () => {
