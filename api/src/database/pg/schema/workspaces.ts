@@ -399,7 +399,10 @@ export const mcpOAuthClients = pgTable(
       .notNull()
       .defaultNow(),
   },
-  table => [uniqueIndex("uq_mcp_oauth_clients_client_id").on(table.clientId)],
+  table => [
+    uniqueIndex("uq_mcp_oauth_clients_client_id").on(table.clientId),
+    index("idx_mcp_oauth_clients_name").on(table.clientName),
+  ],
 );
 
 export const mcpOAuthCodes = pgTable(
@@ -472,6 +475,24 @@ export const mcpOAuthTokens = pgTable(
     index("idx_mcp_oauth_tokens_refresh_expires_at")
       .on(table.refreshExpiresAt)
       .where(sql`${table.refreshExpiresAt} IS NOT NULL`),
+  ],
+);
+
+export const mcpOAuthAccessTokens = pgTable(
+  "mcp_oauth_access_tokens",
+  {
+    tokenHash: text("token_hash").primaryKey(),
+    grantId: uuid("grant_id")
+      .notNull()
+      .references(() => mcpOAuthTokens.id, { onDelete: "cascade" }),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  table => [
+    index("idx_mcp_oauth_access_tokens_grant_id").on(table.grantId),
+    index("idx_mcp_oauth_access_tokens_expires_at").on(table.expiresAt),
   ],
 );
 

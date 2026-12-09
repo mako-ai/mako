@@ -179,6 +179,8 @@ export const workspaceRepo: WorkspaceRepository = {
 
   // 6. MCP OAuth clients
   findMcpClient: clientId => activeWorkspaceRepo.findMcpClient(clientId),
+  findMcpClientByMetadata: input =>
+    activeWorkspaceRepo.findMcpClientByMetadata(input),
   createMcpClient: input => activeWorkspaceRepo.createMcpClient(input),
   ensureMcpClient: input => activeWorkspaceRepo.ensureMcpClient(input),
 

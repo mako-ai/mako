@@ -31,9 +31,10 @@ const EXPECTED_TABLES = [
   "sessions",
   "user_attributions",
   "users",
-  // Phase 1B: workspaces_core + github_installations (10)
+  // Phase 1B: workspaces_core + github_installations (11)
   "acp_plan_grants",
   "github_installations",
+  "mcp_oauth_access_tokens",
   "mcp_oauth_clients",
   "mcp_oauth_codes",
   "mcp_oauth_tokens",
@@ -142,7 +143,7 @@ describe("Full Postgres migration schema with post-backfill FKs", () => {
     await pg.close();
   });
 
-  it("creates all 70 tables with zero stream-event tables and no chat_messages.parts jsonb column", async () => {
+  it("creates all 71 tables with zero stream-event tables and no chat_messages.parts jsonb column", async () => {
     const res = await pg.query<{ table_name: string }>(
       `SELECT table_name
          FROM information_schema.tables
@@ -151,7 +152,7 @@ describe("Full Postgres migration schema with post-backfill FKs", () => {
     );
     const actual = res.rows.map(r => r.table_name).sort();
     expect(actual).toEqual(EXPECTED_TABLES);
-    expect(actual).toHaveLength(70);
+    expect(actual).toHaveLength(71);
     expect(actual).not.toContain("stream_events");
     expect(actual).not.toContain("chat_stream_events");
 
