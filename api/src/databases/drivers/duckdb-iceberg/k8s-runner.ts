@@ -365,8 +365,25 @@ interface ReadyPod {
 
 interface ActiveExecution {
   workspaceId: string;
-  podName: string;
-  podIP: string;
+  baseUrl: string;
+  authToken?: string;
+}
+
+interface WorkerTarget {
+  baseUrl: string;
+  authToken?: string;
+  pod: ReadyPod | null;
+}
+
+/**
+ * Optional standalone worker URL (e.g. `http://127.0.0.1:8091` running
+ * `node deploy/duckdb/runner.mjs`) for local development without Kubernetes.
+ * Ignored in production so production always uses per-workspace gVisor pods.
+ */
+function resolveStandaloneWorkerUrl(): string | undefined {
+  if (process.env.NODE_ENV === "production") return undefined;
+  const raw = process.env.DUCKDB_WORKER_URL?.trim();
+  return raw ? raw.replace(/\/+$/, "") : undefined;
 }
 
 export interface K8sDuckDBRunnerDeps {
@@ -559,6 +576,33 @@ export class K8sDuckDBQueryRunner implements DuckDBQueryRunner {
     this.idleTimers.set(workspaceId, timer);
   }
 
+  private async resolveTarget(workspaceId: string): Promise<WorkerTarget> {
+    const standaloneUrl = resolveStandaloneWorkerUrl();
+    if (standaloneUrl) {
+      return {
+        baseUrl: standaloneUrl,
+        authToken: process.env.DUCKDB_WORKER_AUTH_TOKEN?.trim() || undefined,
+        pod: null,
+      };
+    }
+    const pod = await this.ensurePod(workspaceId);
+    const port = duckdbK8sPort();
+    return {
+      baseUrl: `http://${pod.podIP}:${port}`,
+      authToken: duckdbK8sAuthToken(pod.podName),
+      pod,
+    };
+  }
+
+  private targetHeaders(
+    authToken: string | undefined,
+    extra: Record<string, string> = {},
+  ): Record<string, string> {
+    return authToken
+      ? { authorization: `Bearer ${authToken}`, ...extra }
+      : { ...extra };
+  }
+
   async execute(
     request: DuckDBRunnerExecuteRequest,
   ): Promise<DuckDBRunnerExecuteResult> {
@@ -591,14 +635,13 @@ export class K8sDuckDBQueryRunner implements DuckDBQueryRunner {
     };
 
     try {
-      const pod = await this.ensurePod(workspaceId);
-      const port = duckdbK8sPort();
+      const target = await this.resolveTarget(workspaceId);
 
       if (request.executionId) {
         this.activeExecutions.set(request.executionId, {
           workspaceId,
-          podName: pod.podName,
-          podIP: pod.podIP,
+          baseUrl: target.baseUrl,
+          authToken: target.authToken,
         });
       }
 
@@ -612,30 +655,35 @@ export class K8sDuckDBQueryRunner implements DuckDBQueryRunner {
           ])
         : AbortSignal.timeout(timeoutMs + 15_000);
 
-      const response = await this.fetchImpl(
-        `http://${pod.podIP}:${port}/query`,
-        {
-          method: "POST",
-          headers: this.headersFor(pod.podName, {
-            "content-type": "application/json",
-          }),
-          body: JSON.stringify({
-            executionId: request.executionId,
-            bootstrapSql,
-            sql: request.sql,
-            maxRows,
-            timeoutMs,
-            memoryLimitMb,
-          }),
-          signal: httpSignal,
-        },
-      );
+      const response = await this.fetchImpl(`${target.baseUrl}/query`, {
+        method: "POST",
+        headers: this.targetHeaders(target.authToken, {
+          "content-type": "application/json",
+        }),
+        body: JSON.stringify({
+          executionId: request.executionId,
+          bootstrapSql,
+          sql: request.sql,
+          maxRows,
+          timeoutMs,
+          memoryLimitMb,
+        }),
+        signal: httpSignal,
+      });
 
       if (response.status === 401) {
-        await this.deletePod(pod.podName, pod.uid).catch(() => undefined);
+        if (target.pod) {
+          await this.deletePod(target.pod.podName, target.pod.uid).catch(
+            () => undefined,
+          );
+          return {
+            success: false,
+            error: `DuckDB worker pod ${target.pod.podName} rejected auth token (401); deleted for recreation`,
+          };
+        }
         return {
           success: false,
-          error: `DuckDB worker pod ${pod.podName} rejected auth token (401); deleted for recreation`,
+          error: "DuckDB worker rejected auth token (401)",
         };
       }
 
@@ -687,19 +735,15 @@ export class K8sDuckDBQueryRunner implements DuckDBQueryRunner {
     if (!active) {
       return { success: false, error: QUERY_NOT_FOUND };
     }
-    const port = duckdbK8sPort();
     try {
-      const response = await this.fetchImpl(
-        `http://${active.podIP}:${port}/cancel`,
-        {
-          method: "POST",
-          headers: this.headersFor(active.podName, {
-            "content-type": "application/json",
-          }),
-          body: JSON.stringify({ executionId }),
-          signal: AbortSignal.timeout(10_000),
-        },
-      );
+      const response = await this.fetchImpl(`${active.baseUrl}/cancel`, {
+        method: "POST",
+        headers: this.targetHeaders(active.authToken, {
+          "content-type": "application/json",
+        }),
+        body: JSON.stringify({ executionId }),
+        signal: AbortSignal.timeout(10_000),
+      });
       if (!response.ok) {
         return {
           success: false,

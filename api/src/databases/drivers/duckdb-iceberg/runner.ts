@@ -1,6 +1,11 @@
 /**
- * Common runner interface and provider selector for DuckDB Iceberg query
- * execution (`DUCKDB_QUERY_PROVIDER=local` vs `DUCKDB_QUERY_PROVIDER=k8s`).
+ * Common runner interface and process-wide accessor for DuckDB Iceberg query
+ * execution.
+ *
+ * DuckDB queries never run in-process inside the API: every query goes over
+ * HTTP to an isolated DuckDB worker (`deploy/duckdb/runner.mjs`) — either a
+ * per-workspace Kubernetes gVisor pod (default) or a standalone worker URL
+ * (`DUCKDB_WORKER_URL`) for local development.
  */
 import type {
   CancelResult,
@@ -9,9 +14,8 @@ import type {
 } from "../../query-types";
 import type { DuckDBIcebergConnectionConfig } from "./config";
 import { K8sDuckDBQueryRunner } from "./k8s-runner";
-import { LocalDuckDBQueryRunner } from "./local-runner";
 
-export type DuckDBQueryProviderKind = "local" | "k8s";
+export type DuckDBQueryProviderKind = "k8s";
 
 export interface DuckDBRunnerExecuteRequest {
   workspaceId: string;
@@ -53,55 +57,18 @@ export interface DuckDBQueryRunner {
   closeAll?(): Promise<void>;
 }
 
-export function resolveDuckDBQueryProvider(): DuckDBQueryProviderKind {
-  const isProd = process.env.NODE_ENV === "production";
-  const raw = process.env.DUCKDB_QUERY_PROVIDER?.trim().toLowerCase();
-
-  if (!raw) {
-    return isProd ? "k8s" : "local";
-  }
-  if (raw === "k8s") {
-    return "k8s";
-  }
-  if (raw === "local") {
-    if (isProd) {
-      throw new Error(
-        "In-process DuckDB execution (DUCKDB_QUERY_PROVIDER=local) is disabled in production to protect API pods from tenant compute/memory load. Use DUCKDB_QUERY_PROVIDER=k8s (gVisor worker pods).",
-      );
-    }
-    return "local";
-  }
-  throw new Error(
-    `Invalid DUCKDB_QUERY_PROVIDER "${raw}" (expected "local" or "k8s")`,
-  );
-}
-
-let cachedProviderKind: DuckDBQueryProviderKind | null = null;
 let cachedRunner: DuckDBQueryRunner | null = null;
 
 /**
- * Return the process-wide DuckDB query runner for the configured
- * `DUCKDB_QUERY_PROVIDER` (`local` by default, or `k8s` for in-cluster gVisor
- * worker pods). Re-instantiates automatically if `DUCKDB_QUERY_PROVIDER`
- * changes between calls (e.g. in tests).
+ * Return the process-wide DuckDB query runner (in-cluster gVisor worker pods,
+ * or standalone `DUCKDB_WORKER_URL` for local dev).
  */
 export function getDuckDBQueryRunner(): DuckDBQueryRunner {
-  const kind = resolveDuckDBQueryProvider();
-  if (cachedRunner && cachedProviderKind === kind) {
-    return cachedRunner;
-  }
-
-  if (kind === "k8s") {
-    cachedRunner = new K8sDuckDBQueryRunner();
-  } else {
-    cachedRunner = new LocalDuckDBQueryRunner();
-  }
-  cachedProviderKind = kind;
+  cachedRunner ??= new K8sDuckDBQueryRunner();
   return cachedRunner;
 }
 
 /** Test helper to clear the cached runner singleton. */
 export function resetDuckDBQueryRunnerForTests(): void {
   cachedRunner = null;
-  cachedProviderKind = null;
 }

@@ -902,7 +902,7 @@ const DATABASE_SCHEMAS: Record<string, DatabaseSchemaResponse> = {
         group: "Performance",
         placeholder: "2048",
         helperText:
-          "DuckDB memory_limit in MB (defaults to 2048 on K8s gVisor workers, 512 locally)",
+          "DuckDB memory_limit in MB on the gVisor worker pod (default 2048)",
       },
     ],
   },

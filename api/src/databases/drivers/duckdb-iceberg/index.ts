@@ -35,13 +35,8 @@ export {
   type K8sDuckDBRunnerDeps,
 } from "./k8s-runner";
 export {
-  LocalDuckDBQueryRunner,
-  type LocalDuckDBRunnerOptions,
-} from "./local-runner";
-export {
   getDuckDBQueryRunner,
   resetDuckDBQueryRunnerForTests,
-  resolveDuckDBQueryProvider,
   type DuckDBQueryProviderKind,
   type DuckDBQueryRunner,
   type DuckDBRunnerExecuteRequest,

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { IDatabaseConnection } from "../../../database/workspace-schema";
 import { DuckDBIcebergDatabaseDriver } from "./driver";
-import { LocalDuckDBQueryRunner } from "./local-runner";
+import { K8sDuckDBQueryRunner } from "./k8s-runner";
 import {
   getDuckDBQueryRunner,
   resetDuckDBQueryRunnerForTests,
@@ -30,7 +30,8 @@ function makeConnection(
 
 describe("DuckDBIcebergDatabaseDriver", () => {
   afterEach(() => {
-    delete process.env.DUCKDB_QUERY_PROVIDER;
+    delete process.env.DUCKDB_WORKER_URL;
+    delete process.env.DUCKDB_WORKER_AUTH_TOKEN;
     resetDuckDBQueryRunnerForTests();
     vi.restoreAllMocks();
   });
@@ -47,38 +48,14 @@ describe("DuckDBIcebergDatabaseDriver", () => {
     expect(driver.formatTableRef(undefined, "orders")).toBe('"orders"');
   });
 
-  it("selects local runner by default in dev/test, k8s in production, and refuses local in production", () => {
-    const prevNodeEnv = process.env.NODE_ENV;
-    try {
-      process.env.NODE_ENV = "test";
-      delete process.env.DUCKDB_QUERY_PROVIDER;
-      expect(getDuckDBQueryRunner().provider).toBe("local");
-
-      process.env.DUCKDB_QUERY_PROVIDER = "k8s";
-      expect(getDuckDBQueryRunner().provider).toBe("k8s");
-
-      process.env.NODE_ENV = "production";
-      delete process.env.DUCKDB_QUERY_PROVIDER;
-      resetDuckDBQueryRunnerForTests();
-      expect(getDuckDBQueryRunner().provider).toBe("k8s");
-
-      process.env.DUCKDB_QUERY_PROVIDER = "local";
-      resetDuckDBQueryRunnerForTests();
-      expect(() => getDuckDBQueryRunner()).toThrow(/disabled in production/i);
-
-      process.env.DUCKDB_QUERY_PROVIDER = "invalid";
-      expect(() => getDuckDBQueryRunner()).toThrow(
-        /Invalid DUCKDB_QUERY_PROVIDER/,
-      );
-    } finally {
-      process.env.NODE_ENV = prevNodeEnv;
-    }
+  it("always uses the k8s gVisor worker runner (never in-process DuckDB)", () => {
+    expect(getDuckDBQueryRunner().provider).toBe("k8s");
   });
 
   it("lists schemas in getTreeRoot and falls back to SHOW ALL TABLES when duckdb_tables() is empty", async () => {
     const queries: string[] = [];
     const mockRunner: DuckDBQueryRunner = {
-      provider: "local",
+      provider: "k8s",
       execute: vi.fn(async (req: DuckDBRunnerExecuteRequest) => {
         queries.push(req.sql);
         if (req.sql.includes("FROM duckdb_tables()")) {
@@ -123,7 +100,7 @@ describe("DuckDBIcebergDatabaseDriver", () => {
 
   it("lists tables/views for a schema and columns for a table in getChildren", async () => {
     const mockRunner: DuckDBQueryRunner = {
-      provider: "local",
+      provider: "k8s",
       execute: vi.fn(async (req: DuckDBRunnerExecuteRequest) => {
         if (req.sql.includes("duckdb_views()")) {
           return {
@@ -221,7 +198,7 @@ describe("DuckDBIcebergDatabaseDriver", () => {
 
   it("builds autocomplete schema map from duckdb_columns()", async () => {
     const mockRunner: DuckDBQueryRunner = {
-      provider: "local",
+      provider: "k8s",
       execute: vi.fn(async () => ({
         success: true,
         data: [
@@ -256,29 +233,44 @@ describe("DuckDBIcebergDatabaseDriver", () => {
     });
   });
 
-  it("executes real in-process DuckDB queries via LocalDuckDBQueryRunner with row cap", async () => {
-    const localRunner = new LocalDuckDBQueryRunner({
-      skipBootstrapForTests: true,
-    });
-    const driver = new DuckDBIcebergDatabaseDriver(localRunner);
-    const conn = makeConnection();
+  it("routes directly to DUCKDB_WORKER_URL in dev without touching Kubernetes", async () => {
+    process.env.DUCKDB_WORKER_URL = "http://127.0.0.1:8091/";
+    process.env.DUCKDB_WORKER_AUTH_TOKEN = "dev-tok";
 
-    const result = await driver.executeQuery(
-      conn,
-      "SELECT range AS n, 'row_' || range AS label FROM range(10)",
-      { maxRows: 3 },
+    const loadCoreApi = vi.fn();
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            success: true,
+            data: [{ n: 1 }],
+            fields: [{ name: "n", type: "BIGINT" }],
+            rowCount: 1,
+            truncated: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
     );
 
-    expect(result.success).toBe(true);
-    expect(result.rowCount).toBe(3);
-    expect(result.truncated).toBe(true);
-    expect(result.fields).toEqual([
-      { name: "n", type: "BIGINT" },
-      { name: "label", type: "VARCHAR" },
-    ]);
-    expect(result.data).toHaveLength(3);
+    const runner = new K8sDuckDBQueryRunner({
+      loadCoreApi,
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+    const driver = new DuckDBIcebergDatabaseDriver(runner);
+    const conn = makeConnection();
 
-    const testRes = await driver.testConnection(conn);
-    expect(testRes).toEqual({ success: true });
+    const result = await driver.executeQuery(conn, "SELECT 1 AS n");
+    expect(result.success).toBe(true);
+    expect(result.data).toEqual([{ n: 1 }]);
+    expect(loadCoreApi).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledWith(
+      "http://127.0.0.1:8091/query",
+      expect.objectContaining({
+        method: "POST",
+        headers: expect.objectContaining({
+          authorization: "Bearer dev-tok",
+        }),
+      }),
+    );
   });
 });
