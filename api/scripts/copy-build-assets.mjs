@@ -51,6 +51,22 @@ for (const rel of walk(src)) {
   if (isAsset) copy(path.join(src, rel), path.join(dist, rel));
 }
 
+// 1b. Native connector icons living in the top-level `connectors/<type>/icon.svg`
+//     folder (copied to `dist/connectors/<type>/icon.svg` so GET /api/connectors/:type/icon.svg
+//     resolves them at runtime inside the API container).
+const topConnectorsDir = path.join(repoDir, "connectors");
+if (fs.existsSync(topConnectorsDir)) {
+  for (const entry of fs.readdirSync(topConnectorsDir, {
+    withFileTypes: true,
+  })) {
+    if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+    const iconSrc = path.join(topConnectorsDir, entry.name, "icon.svg");
+    if (fs.existsSync(iconSrc)) {
+      copy(iconSrc, path.join(dist, "connectors", entry.name, "icon.svg"));
+    }
+  }
+}
+
 // 2. The app SDK, served to sandboxes as a flat package: dist/app-sdk/<file>
 const appSdk = path.join(repoDir, "packages/app-sdk");
 for (const f of [
