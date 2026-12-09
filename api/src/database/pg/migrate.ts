@@ -79,9 +79,44 @@ export function checkMigrationsFolder(
   return { folder, tags, count: tags.length };
 }
 
+export const DEFAULT_MIGRATE_LOCK_TIMEOUT_MS = 5000;
+
 export interface RunPgMigrationsOptions {
   connectionString?: string;
   migrationsFolder?: string;
+  lockTimeoutMs?: number;
+}
+
+export function resolveMigrateLockTimeoutMs(override?: number): number {
+  const raw =
+    override ??
+    (process.env.PG_MIGRATE_LOCK_TIMEOUT_MS
+      ? Number(process.env.PG_MIGRATE_LOCK_TIMEOUT_MS)
+      : DEFAULT_MIGRATE_LOCK_TIMEOUT_MS);
+  if (!Number.isFinite(raw) || raw <= 0) {
+    return DEFAULT_MIGRATE_LOCK_TIMEOUT_MS;
+  }
+  return Math.floor(raw);
+}
+
+/**
+ * Create the dedicated single-connection `postgres.js` client used for
+ * migrations, setting `lock_timeout` in the startup parameters (postgres.js
+ * does not read libpq's `PGOPTIONS`).
+ */
+export function createMigrationSqlClient(
+  connectionString: string,
+  lockTimeoutMs: number = resolveMigrateLockTimeoutMs(),
+) {
+  return postgres(connectionString, {
+    max: 1,
+    connect_timeout: 15,
+    prepare: !connectionString.includes("-pooler"),
+    ssl: resolvePgSslOption(connectionString),
+    connection: {
+      lock_timeout: lockTimeoutMs,
+    },
+  });
 }
 
 export interface RunPgMigrationsResult {
@@ -109,13 +144,9 @@ export async function runPgMigrations(
     );
   }
 
+  const lockTimeoutMs = resolveMigrateLockTimeoutMs(options.lockTimeoutMs);
   const local = isLocalPostgres(connectionString);
-  const sql = postgres(connectionString, {
-    max: 1,
-    connect_timeout: 15,
-    prepare: !connectionString.includes("-pooler"),
-    ssl: resolvePgSslOption(connectionString),
-  });
+  const sql = createMigrationSqlClient(connectionString, lockTimeoutMs);
 
   const start = Date.now();
   try {
@@ -123,7 +154,19 @@ export async function runPgMigrations(
       folder: info.folder,
       count: info.count,
       local,
+      lockTimeoutMs,
     });
+    // Reinforce lock_timeout on the max:1 session so DDL never blocks prod
+    // traffic indefinitely even if an intermediary strips startup params.
+    await sql.unsafe(`SET lock_timeout = '${lockTimeoutMs}ms'`);
+    const [ltRow] = await sql<{ lock_timeout: string }[]>`SHOW lock_timeout`;
+    const appliedLockTimeout = ltRow?.lock_timeout ?? "unknown";
+    logger.info("Verified Postgres session lock_timeout", {
+      lockTimeout: appliedLockTimeout,
+    });
+    console.info(
+      `[pg:migrate] Session SHOW lock_timeout = ${appliedLockTimeout}`,
+    );
     const db = drizzle(sql);
     await migrate(db, { migrationsFolder: info.folder });
     const durationMs = Date.now() - start;

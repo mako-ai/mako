@@ -113,13 +113,11 @@ jobs:
           VITE_BUILD_ID: ${{ github.sha }}
 
       - name: Authenticate to Google Cloud
-        if: steps.vars.outputs.skip_build != 'true'
         uses: google-github-actions/auth@v3
         with:
           credentials_json: ${{ secrets.GCP_PROD_SERVICE_ACCOUNT }}
 
       - name: Setup gcloud
-        if: steps.vars.outputs.skip_build != 'true'
         uses: google-github-actions/setup-gcloud@v3
         with:
           project_id: ${{ env.GCP_PROJECT_ID }}
@@ -133,6 +131,7 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Build and push Docker image
+        id: build
         if: steps.vars.outputs.skip_build != 'true'
         uses: docker/build-push-action@v6
         with:
@@ -149,6 +148,27 @@ jobs:
           provenance: false
           sbom: false
 
+      - name: Resolve pinned image digest
+        id: image
+        env:
+          IMAGE_URI: ${{ steps.vars.outputs.image_uri }}
+          IMAGE_REF: ${{ steps.vars.outputs.image_ref }}
+          BUILD_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [ -n "${BUILD_DIGEST}" ]; then
+            DIGEST="${BUILD_DIGEST}"
+          else
+            DIGEST="$(gcloud artifacts docker images describe "${IMAGE_REF}" --format='value(image_summary.digest)')"
+          fi
+          if [ -z "${DIGEST}" ] || [ "${DIGEST#sha256:}" = "${DIGEST}" ]; then
+            echo "::error::Failed to resolve sha256 image digest for ${IMAGE_REF} (got '${DIGEST}')."
+            exit 1
+          fi
+          PINNED_REF="${IMAGE_URI}@${DIGEST}"
+          echo "pinned_ref=${PINNED_REF}" >> "$GITHUB_OUTPUT"
+          echo "Resolved digest-pinned image: ${PINNED_REF}"
+
       - name: Install kubectl
         run: |
           if ! command -v kubectl >/dev/null 2>&1; then
@@ -160,8 +180,8 @@ jobs:
       - name: Run Postgres Drizzle migrations (K8s Job)
         env:
           MAKO_K8S_KUBECONFIG: ${{ secrets.MAKO_K8S_KUBECONFIG }}
-          IMAGE_REF: ${{ steps.vars.outputs.image_ref }}
-          IMAGE_TAG: ${{ steps.vars.outputs.image_tag }}
+          IMAGE_REF: ${{ steps.image.outputs.pinned_ref }}
+          IMAGE_TAG: ${{ steps.vars.outputs.tag }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -euo pipefail
@@ -202,6 +222,7 @@ jobs:
                 labels:
                   app.kubernetes.io/name: mako-pg-migrate
               spec:
+                automountServiceAccountToken: false
                 restartPolicy: Never
                 imagePullSecrets:
                   - name: gcp-gar-pull
@@ -219,16 +240,24 @@ jobs:
                       - sh
                       - -c
                       - node dist/database/pg/cli/migrate.js --check && node dist/database/pg/cli/migrate.js
-                    envFrom:
-                      - secretRef:
-                          name: mako-prod-secrets
                     env:
                       - name: NODE_ENV
                         value: "production"
                       - name: NODE_EXTRA_CA_CERTS
                         value: "/etc/ssl/cnpg/ca.crt"
-                      - name: PGOPTIONS
-                        value: "-c lock_timeout=5000"
+                      - name: PG_MIGRATE_LOCK_TIMEOUT_MS
+                        value: "5000"
+                      - name: POSTGRES_DIRECT_URL
+                        valueFrom:
+                          secretKeyRef:
+                            name: mako-prod-secrets
+                            key: POSTGRES_DIRECT_URL
+                      - name: POSTGRES_URL
+                        valueFrom:
+                          secretKeyRef:
+                            name: mako-prod-secrets
+                            key: POSTGRES_URL
+                            optional: true
                     resources:
                       requests:
                         cpu: "100m"
@@ -246,18 +275,27 @@ jobs:
                       secretName: mako-pg-ca
           EOF
 
-          if ! kubectl -n mako-prod wait --for=condition=complete "job/${JOB_NAME}" --timeout=180s; then
-            echo "::error::Postgres migration Job ${JOB_NAME} failed; aborting deploy before mako-api rollout."
-            kubectl -n mako-prod logs "job/${JOB_NAME}" --all-containers=true || true
-            kubectl -n mako-prod describe "job/${JOB_NAME}" || true
-            exit 1
-          fi
+          DEADLINE=$(( $(date +%s) + 180 ))
+          while true; do
+            SUCCEEDED="$(kubectl -n mako-prod get "job/${JOB_NAME}" -o jsonpath='{.status.succeeded}' || true)"
+            FAILED="$(kubectl -n mako-prod get "job/${JOB_NAME}" -o jsonpath='{.status.failed}' || true)"
+            if [ "${SUCCEEDED:-0}" -ge 1 ]; then
+              break
+            fi
+            if [ "${FAILED:-0}" -ge 1 ] || [ "$(date +%s)" -ge "${DEADLINE}" ]; then
+              echo "::error::Postgres migration Job ${JOB_NAME} failed or timed out; aborting deploy before mako-api rollout."
+              kubectl -n mako-prod logs "job/${JOB_NAME}" --all-containers=true || true
+              kubectl -n mako-prod describe "job/${JOB_NAME}" || true
+              exit 1
+            fi
+            sleep 2
+          done
           kubectl -n mako-prod logs "job/${JOB_NAME}" --all-containers=true
 
       - name: Roll out mako-api to mako-prod
         env:
           MAKO_K8S_KUBECONFIG: ${{ secrets.MAKO_K8S_KUBECONFIG }}
-          IMAGE_REF: ${{ steps.vars.outputs.image_ref }}
+          IMAGE_REF: ${{ steps.image.outputs.pinned_ref }}
           DISABLE_CRONS: ${{ steps.vars.outputs.disable_crons }}
         run: |
           set -euo pipefail
