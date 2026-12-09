@@ -38,8 +38,10 @@ const ACCESS_TOKEN_TTL_MS = 8 * 60 * 60 * 1000;
 const ACP_GRANT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_REFRESH_GRACE_SECONDS = 60;
+const MAX_REFRESH_GRACE_SECONDS = 300;
 const GRACE_CACHE_MAX_ENTRIES = 10_000;
 const GRACE_RACE_RETRY_DELAYS_MS = [50, 50, 50];
+const GRACE_KEY_DOMAIN = "mcp-refresh-grace-key-v1";
 
 const logger = loggers.auth();
 
@@ -76,7 +78,7 @@ export function refreshGraceTtlMs(): number {
   if (!Number.isFinite(seconds) || seconds < 0) {
     return DEFAULT_REFRESH_GRACE_SECONDS * 1000;
   }
-  return Math.floor(seconds * 1000);
+  return Math.floor(Math.min(seconds, MAX_REFRESH_GRACE_SECONDS) * 1000);
 }
 
 interface RefreshGraceCache {
@@ -108,8 +110,12 @@ function createRedisRefreshGraceCache(url: string): RefreshGraceCache {
   const redis = new Redis(url, {
     ...BASE_REDIS_OPTIONS,
     maxRetriesPerRequest: 1,
-    enableOfflineQueue: false,
+    // Keep offline queue enabled so the very first refresh on a freshly booted
+    // pod waits for the initial TCP handshake (~1 ms) instead of dropping the
+    // SET into pod-local memory while the connection is still connecting.
+    enableOfflineQueue: true,
     connectTimeout: 2000,
+    commandTimeout: 2000,
   });
   redis.on("error", error =>
     logger.warn("MCP OAuth refresh grace redis error", {
@@ -145,6 +151,12 @@ function getRefreshGraceCache(): RefreshGraceCache {
   return sharedGraceCache;
 }
 
+// Warm the Valkey connection on startup in multi-pod prod so the first refresh
+// hits an already-ready socket.
+if (process.env.REDIS_URL) {
+  getRefreshGraceCache();
+}
+
 /** Test seam: drop the singleton grace cache so each test starts clean. */
 export function resetMcpRefreshGraceCacheForTests(): void {
   sharedGraceCache = null;
@@ -161,16 +173,29 @@ function graceCacheKey(clientId: string, oldRefreshToken: string): string {
 }
 
 /**
- * Encrypt the rotated token pair with `sha256(oldRefreshToken)` as the
- * AES-256-GCM key and `clientId` as AAD. Even a full Valkey dump cannot
- * recover the rotated tokens without already possessing `oldRefreshToken`.
+ * Derive a domain-separated AES-256 key from `oldRefreshToken` so the key is
+ * cryptographically independent of `sha256(oldRefreshToken)` stored in
+ * Postgres `mcp_oauth_tokens.refresh_token_hash`.
+ */
+function deriveGraceKey(oldRefreshToken: string): Buffer {
+  return crypto
+    .createHmac("sha256", oldRefreshToken)
+    .update(GRACE_KEY_DOMAIN)
+    .digest();
+}
+
+/**
+ * Encrypt the rotated token pair with a domain-separated HMAC key derived from
+ * `oldRefreshToken` and `clientId` as AAD. Even read access to both Postgres
+ * (which only holds `sha256(oldRefreshToken)`) and Valkey cannot recover the
+ * rotated tokens without possessing the plaintext `oldRefreshToken`.
  */
 function sealGracePayload(
   clientId: string,
   oldRefreshToken: string,
   payload: CachedRotatedGrant,
 ): string {
-  const key = crypto.createHash("sha256").update(oldRefreshToken).digest();
+  const key = deriveGraceKey(oldRefreshToken);
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
   cipher.setAAD(Buffer.from(clientId, "utf8"));
@@ -190,7 +215,7 @@ function openGracePayload(
   const parts = sealed.split(".");
   if (parts.length !== 3) return null;
   try {
-    const key = crypto.createHash("sha256").update(oldRefreshToken).digest();
+    const key = deriveGraceKey(oldRefreshToken);
     const iv = Buffer.from(parts[0], "base64url");
     const tag = Buffer.from(parts[1], "base64url");
     const ciphertext = Buffer.from(parts[2], "base64url");
