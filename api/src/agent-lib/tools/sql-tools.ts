@@ -725,6 +725,7 @@ async function inspectTableInner(
   }>;
   let samples: unknown[] = [];
   let entityKind: "table" | "view" = "table";
+  let canonicalEntityName = tableName;
 
   if (dialect === "postgresql") {
     // Parse schema.table if present
@@ -887,6 +888,7 @@ async function inspectTableInner(
     const dot = withoutCatalog.indexOf(".");
     const schemaPart = dot > 0 ? withoutCatalog.slice(0, dot) : "default";
     const tablePart = dot > 0 ? withoutCatalog.slice(dot + 1) : withoutCatalog;
+    canonicalEntityName = `${databaseName}.${schemaPart}.${tablePart}`;
     const safeSchemaLit = schemaPart.replace(/'/g, "''");
     const safeTableLit = tablePart.replace(/'/g, "''");
     const safeSchemaIdent = schemaPart.replace(/"/g, '""');
@@ -933,6 +935,7 @@ async function inspectTableInner(
     } else if (normalizedTable.startsWith(`${normalizedSchema}.`)) {
       normalizedTable = normalizedTable.slice(`${normalizedSchema}.`.length);
     }
+    canonicalEntityName = `lake.${normalizedSchema}.${normalizedTable}`;
     const safeSchemaIdent = normalizedSchema.replace(/"/g, '""');
     const safeTableIdent = normalizedTable.replace(/"/g, '""');
 
@@ -1176,30 +1179,6 @@ async function inspectTableInner(
     (warehouseDescriptions
       ? await warehouseDescriptions().catch(() => null)
       : null);
-  let canonicalEntityName = tableName;
-  if (dialect === "trino") {
-    const withoutCatalog =
-      tableName.startsWith(`${databaseName}.`) &&
-      tableName.indexOf(".", databaseName.length + 1) > 0
-        ? tableName.slice(databaseName.length + 1)
-        : tableName;
-    canonicalEntityName = withoutCatalog.includes(".")
-      ? `${databaseName}.${withoutCatalog}`
-      : `${databaseName}.default.${withoutCatalog}`;
-  } else if (dialect === "duckdb") {
-    const normalizedSchema = databaseName.startsWith("lake.")
-      ? databaseName.slice("lake.".length)
-      : databaseName;
-    let normalizedTable = tableName;
-    if (normalizedTable.startsWith(`lake.${normalizedSchema}.`)) {
-      normalizedTable = normalizedTable.slice(
-        `lake.${normalizedSchema}.`.length,
-      );
-    } else if (normalizedTable.startsWith(`${normalizedSchema}.`)) {
-      normalizedTable = normalizedTable.slice(`${normalizedSchema}.`.length);
-    }
-    canonicalEntityName = `lake.${normalizedSchema}.${normalizedTable}`;
-  }
   return withDescriptions(
     {
       sqlDialect: dialect,

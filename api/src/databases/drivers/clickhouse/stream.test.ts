@@ -189,3 +189,55 @@ describe("ClickHouseEngine.executeStreamingQuery", () => {
     expect(fake.queries).toHaveLength(0);
   });
 });
+
+describe("ClickHouseEngine.executeQuery FORMAT JSON + empty body", () => {
+  function makeDeps(body: string): ClickHouseConnectDeps {
+    return {
+      createClient: () =>
+        ({
+          ping: async () => ({ success: true }),
+          query: async () => ({
+            text: async () => body,
+            json: async () => JSON.parse(body),
+          }),
+          close: async () => undefined,
+        }) as unknown as ReturnType<ClickHouseConnectDeps["createClient"]>,
+      now: Date.now,
+      sleep: async () => undefined,
+    };
+  }
+
+  it("extracts columns[].type from FORMAT JSON meta", async () => {
+    const engine = new ClickHouseEngine(
+      makeDeps(
+        JSON.stringify({
+          meta: [{ name: "n", type: "UInt64" }],
+          data: [{ n: "42" }],
+        }),
+      ),
+    );
+    const result = await engine.executeQuery(
+      conn("clickhouse"),
+      "SELECT count() AS n FROM t",
+    );
+    expect(result).toEqual({
+      success: true,
+      data: [{ n: "42" }],
+      rowCount: 1,
+      fields: [{ name: "n", type: "UInt64" }],
+    });
+  });
+
+  it("treats an empty response body (INSERT/CREATE/DDL) as success with 0 rows", async () => {
+    const engine = new ClickHouseEngine(makeDeps(""));
+    const result = await engine.executeQuery(
+      conn("clickhouse"),
+      "INSERT INTO t VALUES (1)",
+    );
+    expect(result).toEqual({
+      success: true,
+      data: [],
+      rowCount: 0,
+    });
+  });
+});

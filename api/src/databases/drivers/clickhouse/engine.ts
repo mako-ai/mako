@@ -241,19 +241,33 @@ export class ClickHouseEngine implements QueryEngine {
     options?: QueryExecuteOptions,
   ): Promise<QueryResult> {
     // JSON format returns `{ meta: [{ name, type }], data: [...] }` so callers
-    // get column types alongside rows (matching Trino and DuckDB). Fall back
-    // cleanly if a test stub returns a bare row array (JSONEachRow shape).
+    // get column types alongside rows (matching Trino and DuckDB). Statements
+    // with no result set (INSERT, CREATE, ALTER, DROP, TRUNCATE, OPTIMIZE)
+    // return an empty body, which `rs.json()` rejects under FORMAT JSON; read
+    // as text first and treat an empty body as 0 rows (falling back to
+    // `rs.json()` only for minimal test stubs without `.text()`).
     const result = await this.runQuery(
       database,
       query,
       options,
       async rs => {
-        const raw = (await rs.json()) as
+        let raw:
           | unknown[]
           | {
               meta?: Array<{ name: string; type: string }>;
               data?: unknown[];
             };
+        if (typeof (rs as { text?: unknown }).text === "function") {
+          const body = (
+            await (rs as { text(): Promise<string> }).text()
+          ).trim();
+          if (!body) {
+            return { data: [], fields: undefined };
+          }
+          raw = JSON.parse(body) as typeof raw;
+        } else {
+          raw = (await rs.json()) as typeof raw;
+        }
         if (Array.isArray(raw)) {
           return { data: raw, fields: undefined };
         }
