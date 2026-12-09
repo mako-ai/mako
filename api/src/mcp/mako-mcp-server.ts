@@ -87,6 +87,11 @@ import {
   recordMcpToolRejection,
   type McpClientInfo,
 } from "./observability";
+import {
+  SEND_FEEDBACK_TOOL_DESCRIPTION,
+  sendFeedbackInputSchema,
+  submitMcpFeedback,
+} from "./feedback";
 
 const logger = loggers.api("mcp-server");
 
@@ -487,6 +492,20 @@ export function buildMakoMcpToolset(
         "unavailable for a workspace role needs a higher role, not a scope.",
     }),
   };
+
+  if (context.userId) {
+    ordered.send_feedback = {
+      description: SEND_FEEDBACK_TOOL_DESCRIPTION,
+      inputSchema: sendFeedbackInputSchema,
+      execute: async (input: z.infer<typeof sendFeedbackInputSchema>) =>
+        submitMcpFeedback(input, {
+          workspaceId: context.workspaceId,
+          userId: context.userId,
+          clientName: context.clientInfo?.name ?? null,
+          clientVersion: context.clientInfo?.version ?? null,
+        }),
+    };
+  }
 
   return ordered;
 }

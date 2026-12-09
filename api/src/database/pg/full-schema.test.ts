@@ -81,6 +81,7 @@ const EXPECTED_TABLES = [
   "mcp_oauth_flows",
   "mcp_servers",
   "mcp_tool_grants",
+  "mcp_feedback",
   // Phase 3: normalized chat (6)
   "chat_attachments",
   "chat_message_part_metadata",
@@ -143,7 +144,7 @@ describe("Full Postgres migration schema with post-backfill FKs", () => {
     await pg.close();
   });
 
-  it("creates all 71 tables with zero stream-event tables and no chat_messages.parts jsonb column", async () => {
+  it("creates all 72 tables with zero stream-event tables and no chat_messages.parts jsonb column", async () => {
     const res = await pg.query<{ table_name: string }>(
       `SELECT table_name
          FROM information_schema.tables
@@ -152,7 +153,7 @@ describe("Full Postgres migration schema with post-backfill FKs", () => {
     );
     const actual = res.rows.map(r => r.table_name).sort();
     expect(actual).toEqual(EXPECTED_TABLES);
-    expect(actual).toHaveLength(71);
+    expect(actual).toHaveLength(72);
     expect(actual).not.toContain("stream_events");
     expect(actual).not.toContain("chat_stream_events");
 
@@ -380,7 +381,7 @@ describe("Full Postgres migration schema with post-backfill FKs", () => {
     expect(postDeleteLlmUsage.rows).toEqual([{ id: usageValidId }]);
   });
 
-  it("sets DEFAULT uuidv7() on all 60 UUID-PK tables and generates valid RFC 9562 UUIDv7 rows", async () => {
+  it("sets DEFAULT uuidv7() on all 61 UUID-PK tables and generates valid RFC 9562 UUIDv7 rows", async () => {
     const defaultsRes = await pg.query<{
       table_name: string;
       column_default: string | null;
@@ -392,7 +393,7 @@ describe("Full Postgres migration schema with post-backfill FKs", () => {
           AND data_type = 'uuid'
         ORDER BY table_name`,
     );
-    expect(defaultsRes.rows).toHaveLength(60);
+    expect(defaultsRes.rows).toHaveLength(61);
     for (const row of defaultsRes.rows) {
       expect(row.column_default, `${row.table_name}.id default`).toMatch(
         /uuidv7\(\)/i,
