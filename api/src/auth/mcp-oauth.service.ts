@@ -16,11 +16,14 @@ import {
   workspaceRepo,
   type McpConnectionSummary,
 } from "../repositories/workspaces";
+import { loggers } from "../logging";
 import {
   INTERNAL_WORKSPACE_API_KEY_SCOPES,
   type WorkspaceApiKeyScope,
   resolveWorkspaceApiKeyScopes,
 } from "./api-key-scopes";
+
+const logger = loggers.auth();
 
 export type { McpConnectionSummary };
 
@@ -286,7 +289,14 @@ export async function refreshAccessToken(input: {
   refreshToken: string;
   clientId: string;
 }): Promise<IssuedTokens> {
+  const refreshTokenHash = sha256(input.refreshToken);
   if (input.clientId === ACP_MCP_CLIENT_ID) {
+    logger.warn("MCP OAuth refresh refused", {
+      client_id: input.clientId,
+      hash8: refreshTokenHash.slice(0, 8),
+      reason: "acp_blocked",
+      exists_under_other_client_id: false,
+    });
     throw new Error("invalid_grant: session-minted tokens cannot be refreshed");
   }
   const accessToken = randomToken(MCP_ACCESS_TOKEN_PREFIX);
@@ -294,7 +304,7 @@ export async function refreshAccessToken(input: {
   const idle = refreshIdleTtlMs();
   const now = new Date();
   const record = await workspaceRepo.rotateMcpRefreshToken({
-    currentRefreshTokenHash: sha256(input.refreshToken),
+    currentRefreshTokenHash: refreshTokenHash,
     clientId: input.clientId,
     newAccessTokenHash: sha256(accessToken),
     newRefreshTokenHash: sha256(refreshToken),
@@ -304,6 +314,29 @@ export async function refreshAccessToken(input: {
     now,
   });
   if (!record) {
+    let reason: "unknown_token" | "client_mismatch" | "expired" =
+      "unknown_token";
+    let existsUnderOtherClientId = false;
+    try {
+      const existing =
+        await workspaceRepo.findMcpTokenByRefreshHash(refreshTokenHash);
+      if (existing) {
+        if (existing.clientId !== input.clientId) {
+          reason = "client_mismatch";
+          existsUnderOtherClientId = true;
+        } else {
+          reason = "expired";
+        }
+      }
+    } catch {
+      /* diagnostic lookup only; never mask invalid_grant */
+    }
+    logger.warn("MCP OAuth refresh refused", {
+      client_id: input.clientId,
+      hash8: refreshTokenHash.slice(0, 8),
+      reason,
+      exists_under_other_client_id: existsUnderOtherClientId,
+    });
     throw new Error("invalid_grant: unknown or expired token");
   }
   return {
