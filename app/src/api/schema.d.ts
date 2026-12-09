@@ -6299,7 +6299,7 @@ export interface components {
             name: string;
             label: string;
             /** @enum {string} */
-            type: "string" | "number" | "boolean" | "password" | "textarea" | "select";
+            type: "string" | "number" | "boolean" | "password" | "textarea" | "select" | "headers";
             required?: boolean;
             default?: unknown;
             helperText?: string;

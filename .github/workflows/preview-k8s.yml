@@ -1,6 +1,6 @@
 name: PR Preview (mako-k8s)
 
-# Ephemeral Kubernetes deploy previews on mako-k8s (runs on self-hosted ARC runners).
+# Ephemeral Kubernetes deploy previews on mako-dev (GitHub-hosted `ubuntu-latest` + scoped `MAKO_DEV_KUBECONFIG`).
 # - Builds & pushes PR image to GHCR (ghcr.io/mako-ai/mako:pr-<N>) with GITHUB_TOKEN
 # - Migration-gated Postgres DB branching from `mako_dev_template`:
 #     * No migrations/schema changed -> reuses shared `mako_dev_shared` (0s, 0 extra disk)
@@ -46,7 +46,7 @@ jobs:
     if: >
       (github.event_name == 'pull_request' && github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository) ||
       (github.event_name == 'workflow_dispatch' && inputs.action == 'deploy')
-    runs-on: mako-k8s
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
         with:
@@ -122,16 +122,43 @@ jobs:
           node-version-file: .nvmrc
           cache: pnpm
 
+      - name: Configure kubeconfig (mako-dev)
+        env:
+          MAKO_DEV_KUBECONFIG: ${{ secrets.MAKO_DEV_KUBECONFIG }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MAKO_DEV_KUBECONFIG}" ]; then
+            echo "::error::MAKO_DEV_KUBECONFIG secret is required for mako-dev previews."
+            exit 1
+          fi
+          mkdir -p "${HOME}/.kube"
+          if echo "${MAKO_DEV_KUBECONFIG}" | grep -q "apiVersion:"; then
+            printf '%s\n' "${MAKO_DEV_KUBECONFIG}" > "${HOME}/.kube/config"
+          else
+            printf '%s' "${MAKO_DEV_KUBECONFIG}" | base64 -d > "${HOME}/.kube/config"
+          fi
+          chmod 600 "${HOME}/.kube/config"
+
       - name: Clone mako_dev_template & run migrations (if PR modifies PG migrations/schema)
         if: steps.vars.outputs.has_migrations == 'true'
         env:
           PR_NUMBER: ${{ steps.vars.outputs.pr_number }}
           PREVIEW_PG_DB: ${{ steps.vars.outputs.preview_pg_db }}
         run: |
+          set -euo pipefail
           PG_ADMIN_URL=$(kubectl get secret mako-preview-shared-secrets -n mako-previews -o jsonpath='{.data.PG_ADMIN_URL}' | base64 -d)
           PG_APP_USER=$(kubectl get secret mako-preview-shared-secrets -n mako-previews -o jsonpath='{.data.PG_APP_USER}' | base64 -d)
           PG_APP_PASS=$(kubectl get secret mako-preview-shared-secrets -n mako-previews -o jsonpath='{.data.PG_APP_PASS}' | base64 -d)
           kubectl get secret mako-pg-ca -n mako-previews -o jsonpath='{.data.ca\.crt}' | base64 -d > /tmp/mako-pg-ca.crt
+
+          echo "127.0.0.1 mako-pg-rw.mako.svc.cluster.local" | sudo tee -a /etc/hosts >/dev/null
+          kubectl port-forward svc/mako-pg-rw -n mako 5432:5432 >/tmp/pg-pf.log 2>&1 &
+          PF_PID=$!
+          trap 'kill "${PF_PID}" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do
+            if (echo >/dev/tcp/127.0.0.1/5432) 2>/dev/null; then break; fi
+            sleep 1
+          done
 
           PG_ADMIN_URL="$PG_ADMIN_URL" PG_APP_USER="$PG_APP_USER" \
             bash scripts/manage-preview-db.sh create "${PR_NUMBER}"
@@ -211,7 +238,7 @@ jobs:
     if: >
       (github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.head.repo.full_name == github.repository) ||
       (github.event_name == 'workflow_dispatch' && inputs.action == 'cleanup')
-    runs-on: mako-k8s
+    runs-on: ubuntu-latest
     steps:
       - name: Install kubectl & psql
         run: |
@@ -224,10 +251,28 @@ jobs:
             sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client
           fi
 
+      - name: Configure kubeconfig (mako-dev)
+        env:
+          MAKO_DEV_KUBECONFIG: ${{ secrets.MAKO_DEV_KUBECONFIG }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MAKO_DEV_KUBECONFIG}" ]; then
+            echo "::error::MAKO_DEV_KUBECONFIG secret is required for mako-dev previews."
+            exit 1
+          fi
+          mkdir -p "${HOME}/.kube"
+          if echo "${MAKO_DEV_KUBECONFIG}" | grep -q "apiVersion:"; then
+            printf '%s\n' "${MAKO_DEV_KUBECONFIG}" > "${HOME}/.kube/config"
+          else
+            printf '%s' "${MAKO_DEV_KUBECONFIG}" | base64 -d > "${HOME}/.kube/config"
+          fi
+          chmod 600 "${HOME}/.kube/config"
+
       - name: Delete PR preview resources & cloned DB (if any)
         env:
           PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
         run: |
+          set -euo pipefail
           if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
             echo "::error::Invalid PR number: ${PR_NUMBER}"
             exit 1
@@ -235,6 +280,14 @@ jobs:
           kubectl delete deploy,svc -n mako-previews -l "mako.ai/pr-number=${PR_NUMBER}" --ignore-not-found
           PG_ADMIN_URL=$(kubectl get secret mako-preview-shared-secrets -n mako-previews -o jsonpath='{.data.PG_ADMIN_URL}' | base64 -d || true)
           if [ -n "$PG_ADMIN_URL" ]; then
+            echo "127.0.0.1 mako-pg-rw.mako.svc.cluster.local" | sudo tee -a /etc/hosts >/dev/null
+            kubectl port-forward svc/mako-pg-rw -n mako 5432:5432 >/tmp/pg-pf.log 2>&1 &
+            PF_PID=$!
+            trap 'kill "${PF_PID}" 2>/dev/null || true' EXIT
+            for _ in $(seq 1 30); do
+              if (echo >/dev/tcp/127.0.0.1/5432) 2>/dev/null; then break; fi
+              sleep 1
+            done
             DB_EXISTS=$(psql "$PG_ADMIN_URL" -tAc "SELECT 1 FROM pg_database WHERE datname = 'mako_pr_${PR_NUMBER}';" || true)
             if [ "$DB_EXISTS" = "1" ]; then
               echo "Dropping isolated preview DB mako_pr_${PR_NUMBER}..."

@@ -275,4 +275,62 @@ assert.equal(
   );
 }
 
+// --- Generic custom HTTP headers -------------------------------------------
+{
+  const storedWithHeaders = {
+    host: "https://clickhouse-lake.example.com",
+    httpHeaders: [
+      { name: "CF-Access-Client-Id", value: "id-123.access", secret: false },
+      { name: "CF-Access-Client-Secret", value: "cf-secret-xyz", secret: true },
+      { name: "Authorization", value: "Bearer super-secret", secret: false },
+      { name: "X-Tenant", value: "es", secret: false },
+    ],
+  };
+  const shown = redactConnectionSecrets(storedWithHeaders);
+  const shownHeaders = shown.httpHeaders as Array<{
+    name: string;
+    value: string;
+    secret?: boolean;
+  }>;
+  assert.equal(shownHeaders[0].value, "id-123.access");
+  assert.equal(shownHeaders[1].value, SECRET_KEPT);
+  // Sensitive header names are always masked even if secret: false was passed.
+  assert.equal(shownHeaders[2].value, SECRET_KEPT);
+  assert.equal(shownHeaders[3].value, "es");
+
+  // Round-trip restores masked header values without clobbering.
+  const roundTrippedHeaders = restoreKeptSecrets(
+    { ...shown, host: "https://trino.example.com" },
+    storedWithHeaders,
+  ).httpHeaders as Array<{ name: string; value: string }>;
+  assert.equal(roundTrippedHeaders[0].value, "id-123.access");
+  assert.equal(roundTrippedHeaders[1].value, "cf-secret-xyz");
+  assert.equal(roundTrippedHeaders[2].value, "Bearer super-secret");
+  assert.equal(roundTrippedHeaders[3].value, "es");
+
+  // Migrating from legacy cf_access_client_secret into httpHeaders preserves the stored secret.
+  const migrated = restoreKeptSecrets(
+    {
+      httpHeaders: [
+        { name: "CF-Access-Client-Id", value: "legacy-id", secret: false },
+        { name: "CF-Access-Client-Secret", value: SECRET_KEPT, secret: true },
+      ],
+    },
+    {
+      cf_access_client_id: "legacy-id",
+      cf_access_client_secret: "legacy-secret-val",
+    },
+  ).httpHeaders as Array<{ name: string; value: string }>;
+  assert.equal(migrated[1].value, "legacy-secret-val");
+
+  // Unresolved sentinels are dropped rather than persisted literally.
+  const dropped = restoreKeptSecrets(
+    {
+      httpHeaders: [{ name: "X-Secret", value: SECRET_KEPT, secret: true }],
+    },
+    {},
+  ).httpHeaders as Array<{ name: string; value: string }>;
+  assert.equal(dropped.length, 0);
+}
+
 console.log("connection-secrets tests passed");

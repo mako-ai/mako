@@ -103,8 +103,15 @@
     {
       "idx": 14,
       "version": "7",
-      "when": 1796824113845,
-      "tag": "0014_mcp_oauth_access_tokens",
+      "when": 1796839219388,
+      "tag": "0014_lakehouse_connection_types",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "7",
+      "when": 1796845570722,
+      "tag": "0015_mcp_oauth_access_tokens",
       "breakpoints": true
     }
   ]

@@ -1,5 +1,5 @@
 {
-  "id": "dee6bafe-a67d-43a5-ab47-8b92cb53ff5b",
+  "id": "84999b56-d02e-4739-a64f-525ae69d31a2",
   "prevId": "84982bdc-53db-41d4-a20e-cda5ec1b661f",
   "version": "7",
   "dialect": "postgresql",
@@ -1347,89 +1347,6 @@
       },
       "isRLSEnabled": false
     },
-    "public.mcp_oauth_access_tokens": {
-      "name": "mcp_oauth_access_tokens",
-      "schema": "",
-      "columns": {
-        "token_hash": {
-          "name": "token_hash",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "grant_id": {
-          "name": "grant_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "expires_at": {
-          "name": "expires_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "idx_mcp_oauth_access_tokens_grant_id": {
-          "name": "idx_mcp_oauth_access_tokens_grant_id",
-          "columns": [
-            {
-              "expression": "grant_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "idx_mcp_oauth_access_tokens_expires_at": {
-          "name": "idx_mcp_oauth_access_tokens_expires_at",
-          "columns": [
-            {
-              "expression": "expires_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "mcp_oauth_access_tokens_grant_id_mcp_oauth_tokens_id_fk": {
-          "name": "mcp_oauth_access_tokens_grant_id_mcp_oauth_tokens_id_fk",
-          "tableFrom": "mcp_oauth_access_tokens",
-          "tableTo": "mcp_oauth_tokens",
-          "columnsFrom": [
-            "grant_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
     "public.mcp_oauth_clients": {
       "name": "mcp_oauth_clients",
       "schema": "",
@@ -1479,21 +1396,6 @@
             }
           ],
           "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "idx_mcp_oauth_clients_name": {
-          "name": "idx_mcp_oauth_clients_name",
-          "columns": [
-            {
-              "expression": "client_name",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -3465,7 +3367,7 @@
       "checkConstraints": {
         "database_connections_type_check": {
           "name": "database_connections_type_check",
-          "value": "\"database_connections\".\"type\" IN ('mongodb', 'postgresql', 'redshift', 'cloudsql-postgres', 'mysql', 'sqlite', 'mssql', 'bigquery', 'clickhouse', 'cloudflare-d1', 'cloudflare-kv')"
+          "value": "\"database_connections\".\"type\" IN ('mongodb', 'postgresql', 'redshift', 'cloudsql-postgres', 'mysql', 'sqlite', 'mssql', 'bigquery', 'clickhouse', 'trino', 'duckdb-iceberg', 'cloudflare-d1', 'cloudflare-kv')"
         }
       },
       "isRLSEnabled": false

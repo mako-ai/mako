@@ -17,10 +17,12 @@ import { clickHouseEngine } from "./drivers/clickhouse/engine";
 import { CloudflareD1DatabaseDriver } from "./drivers/cloudflare-d1/driver";
 import { CloudflareKVDatabaseDriver } from "./drivers/cloudflare-kv/driver";
 import { CloudSQLPostgresDatabaseDriver } from "./drivers/cloudsql-postgres/driver";
+import { DuckDBIcebergDatabaseDriver } from "./drivers/duckdb-iceberg/driver";
 import { mongoEngine } from "./drivers/mongodb/engine";
 import { mssqlEngine } from "./drivers/mssql/engine";
 import { mysqlEngine } from "./drivers/mysql/engine";
 import { postgresEngine } from "./drivers/postgresql/engine";
+import { trinoEngine } from "./drivers/trino/engine";
 import { databaseRegistry } from "./registry";
 
 export function cloudSqlDriver(): CloudSQLPostgresDatabaseDriver {
@@ -44,6 +46,13 @@ export function kvDriver(): CloudflareKVDatabaseDriver {
   );
 }
 
+export function duckdbIcebergDriver(): DuckDBIcebergDatabaseDriver {
+  return databaseRegistry.getOrRegister(
+    "duckdb-iceberg",
+    () => new DuckDBIcebergDatabaseDriver(),
+  );
+}
+
 const ENGINES: Record<string, () => QueryEngine> = {
   bigquery: () => bigQueryEngine,
   postgresql: () => postgresEngine,
@@ -52,9 +61,11 @@ const ENGINES: Record<string, () => QueryEngine> = {
   clickhouse: () => clickHouseEngine,
   mssql: () => mssqlEngine,
   mysql: () => mysqlEngine,
+  trino: () => trinoEngine,
   "cloudsql-postgres": cloudSqlDriver,
   "cloudflare-d1": d1Driver,
   "cloudflare-kv": kvDriver,
+  "duckdb-iceberg": duckdbIcebergDriver,
 };
 
 /** The engine for a connection type; undefined for an unknown one. */
