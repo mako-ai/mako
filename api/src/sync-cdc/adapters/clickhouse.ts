@@ -6,7 +6,11 @@ import type {
 } from "../../database/workspace-schema";
 import { connectionsRepo } from "../../repositories/connections";
 import { databaseConnectionService } from "../../services/database-connection.service";
-import { buildClickHouseClientConfig } from "../../databases/drivers/clickhouse/config";
+import {
+  buildClickHouseClientConfig,
+  escapeClickHouseString,
+  quoteClickHouseIdentifier,
+} from "../../databases/drivers/clickhouse/config";
 import { loggers } from "../../logging";
 import { buildParquetFromBatches } from "../../utils/streaming-parquet-builder";
 import {
@@ -64,9 +68,9 @@ function resolveTargetChType(
 
 const log = loggers.sync("cdc.adapter.clickhouse");
 
-const escId = (id: string) => `\`${id.replace(/`/g, "``")}\``;
+const escId = quoteClickHouseIdentifier;
 
-const escStr = (val: string) => val.replace(/'/g, "''");
+const escStr = escapeClickHouseString;
 
 /**
  * ClickHouse `PARTITION BY` clause for a CDC layout (empty when unpartitioned).

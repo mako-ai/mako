@@ -356,4 +356,52 @@ describe("ClickHouseDatabaseDriver.getChildren", () => {
     ).toEqual([]);
     expect(fake.queries).toHaveLength(2);
   });
+
+  it("escapes backslashes before backticks and quotes in identifiers and catalog filters", async () => {
+    const fake = installFakeEngine(sql => {
+      if (sql.includes("FROM system.tables")) return [];
+      if (sql.startsWith("SHOW TABLES FROM")) {
+        return [{ name: "t\\`name'\\x" }];
+      }
+      if (sql.includes("FROM system.columns")) return [];
+      if (sql.startsWith("DESCRIBE TABLE")) {
+        return [{ name: "id", type: "UInt64" }];
+      }
+      throw new Error(`Unexpected query: ${sql}`);
+    });
+
+    const driver = new ClickHouseDatabaseDriver();
+    const craftedDb = "db\\` OR 1=1'\\";
+    const tables = await driver.getChildren(makeConnection(), {
+      kind: "database",
+      id: craftedDb,
+      metadata: { databaseName: craftedDb },
+    });
+    expect(tables).toHaveLength(1);
+    const columns = await driver.getChildren(makeConnection(), {
+      kind: "table",
+      id: tables[0].id,
+      metadata: tables[0].metadata,
+    });
+    expect(columns).toHaveLength(1);
+
+    expect(fake.queries[0]).toContain(
+      "WHERE database = 'db\\\\` OR 1=1''\\\\'",
+    );
+    expect(fake.queries[1]).toBe("SHOW TABLES FROM `db\\\\`` OR 1=1'\\\\`");
+    expect(fake.queries[2]).toContain(
+      "WHERE database = 'db\\\\` OR 1=1''\\\\'",
+    );
+    expect(fake.queries[2]).toContain("AND table = 't\\\\`name''\\\\x'");
+    expect(fake.queries[3]).toBe(
+      "DESCRIBE TABLE `db\\\\`` OR 1=1'\\\\`.`t\\\\``name'\\\\x`",
+    );
+
+    const rowCountSql = driver.buildRowCountBatchQuery(craftedDb, [
+      "t\\`name'\\x",
+    ]);
+    expect(rowCountSql).toBe(
+      "SELECT name AS table_id, coalesce(total_rows, 0) AS row_count FROM system.tables WHERE database = 'db\\\\` OR 1=1''\\\\' AND name IN ('t\\\\`name''\\\\x')",
+    );
+  });
 });
