@@ -19,6 +19,7 @@ interface D1Connection {
 interface D1QueryResult {
   success: boolean;
   data?: any[];
+  fields?: Array<{ name: string; type: string }>;
   error?: string;
   rowCount?: number;
   meta?: {
@@ -27,6 +28,26 @@ interface D1QueryResult {
     last_row_id: number;
     served_by: string;
   };
+}
+
+function inferD1Fields(rows: unknown[]): Array<{ name: string; type: string }> {
+  if (!rows.length || typeof rows[0] !== "object" || rows[0] === null) {
+    return [];
+  }
+  const names = Object.keys(rows[0] as Record<string, unknown>);
+  return names.map(name => {
+    for (const row of rows) {
+      if (!row || typeof row !== "object") continue;
+      const val = (row as Record<string, unknown>)[name];
+      if (val === null || val === undefined) continue;
+      if (typeof val === "number") {
+        return { name, type: Number.isInteger(val) ? "INTEGER" : "REAL" };
+      }
+      if (typeof val === "boolean") return { name, type: "BOOLEAN" };
+      return { name, type: "TEXT" };
+    }
+    return { name, type: "NULL" };
+  });
 }
 
 interface D1Database {
@@ -224,10 +245,12 @@ export class CloudflareD1DatabaseDriver implements DatabaseDriver {
       const queryResults = result.result || [];
       const firstResult = queryResults[0] || {};
 
+      const rows = firstResult.results || [];
       return {
         success: true,
-        data: firstResult.results || [],
-        rowCount: firstResult.results?.length || 0,
+        data: rows,
+        fields: inferD1Fields(rows),
+        rowCount: rows.length,
         meta: firstResult.meta,
       };
     } catch (error: any) {

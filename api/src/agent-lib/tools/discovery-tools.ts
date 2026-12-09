@@ -63,10 +63,10 @@ const inspectTableSchema = z.object({
 });
 
 /** Resolve the connection's type so discovery can dispatch mongo vs SQL. */
-async function isMongoConnection(
+async function getConnectionType(
   connectionId: string,
   workspaceId: string,
-): Promise<boolean> {
+): Promise<string> {
   ensureValidObjectId(connectionId, "connectionId");
   ensureValidObjectId(workspaceId, "workspaceId");
   const connection = await connectionsRepo.findDatabaseConnectionSummary(
@@ -76,7 +76,14 @@ async function isMongoConnection(
   if (!connection) {
     throw new Error("Database connection not found or access denied");
   }
-  return connection.type === "mongodb";
+  return connection.type;
+}
+
+async function isMongoConnection(
+  connectionId: string,
+  workspaceId: string,
+): Promise<boolean> {
+  return (await getConnectionType(connectionId, workspaceId)) === "mongodb";
 }
 
 export const createUnifiedDiscoveryTools = (
@@ -93,17 +100,34 @@ export const createUnifiedDiscoveryTools = (
       inputSchema: connectionIdSchema,
       execute: async ({ connectionId }) => {
         try {
-          return (await isMongoConnection(connectionId, workspaceId))
-            ? await listMongoDatabasesImpl(
-                connectionId,
-                workspaceId,
-                toolExecutionContext,
-              )
-            : await listSqlDatabasesImpl(
-                connectionId,
-                workspaceId,
-                toolExecutionContext,
-              );
+          const connectionType = await getConnectionType(
+            connectionId,
+            workspaceId,
+          );
+          if (connectionType === "mongodb") {
+            return await listMongoDatabasesImpl(
+              connectionId,
+              workspaceId,
+              toolExecutionContext,
+            );
+          }
+          const databases = await listSqlDatabasesImpl(
+            connectionId,
+            workspaceId,
+            toolExecutionContext,
+          );
+          if (
+            connectionType === "bigquery" &&
+            Array.isArray(databases) &&
+            databases.length === 0
+          ) {
+            return {
+              databases: [],
+              sqlDialect: "bigquery",
+              note: "BigQuery returned 0 datasets. If you expect datasets in this project, the service account may lack bigquery.datasets.get / bigquery.metadataViewer permission (BigQuery hides inaccessible datasets rather than returning 403). You can still query known dataset.table names directly with sql_execute_query.",
+            };
+          }
+          return databases;
         } catch (error) {
           return {
             success: false,
