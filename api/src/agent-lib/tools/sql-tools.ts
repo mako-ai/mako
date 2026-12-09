@@ -15,6 +15,7 @@ import { z } from "zod";
 import { Types } from "mongoose";
 import type { IDatabaseConnection } from "../../database/workspace-schema";
 import { connectionsRepo } from "../../repositories/connections";
+import { quoteClickHouseIdentifier } from "../../databases/drivers/clickhouse/config";
 import { databaseConnectionService } from "../../services/database-connection.service";
 import { queryExecutionService } from "../../services/query-execution.service";
 import { sqlReadOnlyAccessError } from "../../services/read-only-query.service";
@@ -608,12 +609,11 @@ export async function listSqlTablesImpl(
 
       // DataLakeCatalog databases (e.g. Iceberg REST / Polaris) do not populate
       // system.tables, so fall back to SHOW TABLES FROM `db` (matching clickhouse/driver.ts).
-      const safeBacktickDb = databaseName.replace(/`/g, "``");
       const showResult = await databaseConnectionService.executeQuery(
         database as Parameters<
           typeof databaseConnectionService.executeQuery
         >[0],
-        `SHOW TABLES FROM \`${safeBacktickDb}\``,
+        `SHOW TABLES FROM ${quoteClickHouseIdentifier(databaseName)}`,
         { executionId, signal },
       );
       if (!showResult.success) {
@@ -878,9 +878,11 @@ async function inspectTableInner(
     }
   } else if (dialect === "trino") {
     const safeCatalog = databaseName.replace(/"/g, '""');
-    const withoutCatalog = tableName.startsWith(`${databaseName}.`)
-      ? tableName.slice(databaseName.length + 1)
-      : tableName;
+    const withoutCatalog =
+      tableName.startsWith(`${databaseName}.`) &&
+      tableName.indexOf(".", databaseName.length + 1) > 0
+        ? tableName.slice(databaseName.length + 1)
+        : tableName;
     const dot = withoutCatalog.indexOf(".");
     const schemaPart = dot > 0 ? withoutCatalog.slice(0, dot) : "default";
     const tablePart = dot > 0 ? withoutCatalog.slice(dot + 1) : withoutCatalog;
@@ -990,8 +992,8 @@ async function inspectTableInner(
       }),
     );
 
-    const safeBacktickDb = databaseName.replace(/`/g, "``");
-    const safeBacktickTable = tableName.replace(/`/g, "``");
+    const quotedDb = quoteClickHouseIdentifier(databaseName);
+    const quotedTable = quoteClickHouseIdentifier(tableName);
 
     // Fallback for DataLakeCatalog tables (e.g. Iceberg) that do not populate system.columns
     if (columns.length === 0) {
@@ -999,7 +1001,7 @@ async function inspectTableInner(
         database as Parameters<
           typeof databaseConnectionService.executeQuery
         >[0],
-        `DESCRIBE TABLE \`${safeBacktickDb}\`.\`${safeBacktickTable}\``,
+        `DESCRIBE TABLE ${quotedDb}.${quotedTable}`,
         { executionId, signal },
       );
       if (describeResult.success && describeResult.data) {
@@ -1027,10 +1029,10 @@ async function inspectTableInner(
       entityKind = "view";
     }
 
-    // Get samples (backtick-quoted so dotted DataLakeCatalog names like `iceberg_ch.table` work)
+    // Get samples (backtick-quoted via quoteClickHouseIdentifier so dotted DataLakeCatalog names work safely)
     const samplesResult = await databaseConnectionService.executeQuery(
       database as Parameters<typeof databaseConnectionService.executeQuery>[0],
-      `SELECT * FROM \`${safeBacktickDb}\`.\`${safeBacktickTable}\` LIMIT ${MAX_SAMPLE_ROWS}`,
+      `SELECT * FROM ${quotedDb}.${quotedTable} LIMIT ${MAX_SAMPLE_ROWS}`,
       { executionId, signal },
     );
 
