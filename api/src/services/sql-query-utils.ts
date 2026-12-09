@@ -209,12 +209,8 @@ function quoteRulesFor(dialect?: string | null): QuoteRules[] {
   }
 }
 
-function countSemicolonsWith(
-  query: string,
-  rules: QuoteRules,
-): { count: number; lastIndex: number } {
-  let count = 0;
-  let lastIndex = -1;
+function findSemicolonsWith(query: string, rules: QuoteRules): number[] {
+  const indices: number[] = [];
   const len = query.length;
 
   for (let i = 0; i < len; i++) {
@@ -275,12 +271,22 @@ function countSemicolonsWith(
     }
 
     if (ch === ";") {
-      count++;
-      lastIndex = i;
+      indices.push(i);
     }
   }
 
-  return { count, lastIndex };
+  return indices;
+}
+
+function countSemicolonsWith(
+  query: string,
+  rules: QuoteRules,
+): { count: number; lastIndex: number } {
+  const indices = findSemicolonsWith(query, rules);
+  return {
+    count: indices.length,
+    lastIndex: indices.length > 0 ? indices[indices.length - 1] : -1,
+  };
 }
 
 /**
@@ -309,6 +315,34 @@ export function countTopLevelSemicolons(
     readings.find(r => r.count === 1 && r.lastIndex !== end) ??
     readings[0]
   );
+}
+
+/**
+ * Split a SQL string on top-level semicolons (using the same dialect-aware
+ * scanner as `countTopLevelSemicolons`) and return non-empty trimmed statements.
+ */
+export function splitTopLevelSqlStatements(
+  query: string,
+  dialect?: string | null,
+): string[] {
+  const readings = quoteRulesFor(dialect).map(rules =>
+    findSemicolonsWith(query, rules),
+  );
+  const indices =
+    readings.reduce(
+      (best, cur) => (cur.length > best.length ? cur : best),
+      readings[0],
+    ) ?? [];
+  const statements: string[] = [];
+  let start = 0;
+  for (const idx of indices) {
+    const part = query.slice(start, idx).trim();
+    if (part) statements.push(part);
+    start = idx + 1;
+  }
+  const tail = query.slice(start).trim();
+  if (tail) statements.push(tail);
+  return statements;
 }
 
 /**

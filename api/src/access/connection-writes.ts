@@ -25,7 +25,10 @@ import {
   checkPreviewQuerySafety,
   stripLeadingSqlComments,
 } from "../services/query-pagination.service";
-import { countTopLevelSemicolons } from "../services/sql-query-utils";
+import {
+  countTopLevelSemicolons,
+  splitTopLevelSqlStatements,
+} from "../services/sql-query-utils";
 import { findMongoShellWrite } from "../services/mongo-shell-interpreter";
 
 const logger = loggers.db();
@@ -110,6 +113,29 @@ function singleStatement(sql: string, type?: string): boolean {
   const { count, lastIndex } = countTopLevelSemicolons(sql, type);
   return count === 0 || (count === 1 && lastIndex === sql.trimEnd().length - 1);
 }
+
+/**
+ * True when `query` is a multi-statement SQL string whose individual
+ * statements are ALL read-only (e.g. `SELECT 1; SELECT 2;`). Such queries
+ * fail `checkPreviewQuerySafety` solely because of multiple statements, NOT
+ * because they attempt a write — so we surface an explicit multi-statement
+ * error instead of the misleading "Ask an admin to add you in Access" refusal.
+ */
+export function isReadOnlyMultiStatement(
+  type: string,
+  query: unknown,
+): boolean {
+  if (typeof query !== "string") return false;
+  if (type === "mongodb" || type === "cloudflare-kv") return false;
+  const trimmed = stripLeadingSqlComments(query.trim());
+  if (!trimmed || singleStatement(trimmed, type)) return false;
+  const statements = splitTopLevelSqlStatements(query, type);
+  if (statements.length < 2) return false;
+  return statements.every(stmt => !isWrite(type, stmt));
+}
+
+export const MULTI_STATEMENT_NOT_SUPPORTED_ERROR =
+  "MULTI_STATEMENT_NOT_SUPPORTED: Multi-statement SQL queries are not supported; run one statement at a time.";
 
 // ---------------------------------------------------------------------------
 // Where does it write? (only for writers limited to a schema or table)
@@ -399,6 +425,9 @@ export async function checkConnectionWrite(
   }
 
   const decision = decideWrite(database.writers, principal, query);
+  if (!decision.allowed && isReadOnlyMultiStatement(database.type, query)) {
+    return { refused: MULTI_STATEMENT_NOT_SUPPORTED_ERROR };
+  }
   recordWrite(database, principal, query, decision.allowed, decision.target);
   if (decision.allowed) return {};
   return { refused: refusal(decision, database.name) };

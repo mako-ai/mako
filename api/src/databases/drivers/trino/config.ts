@@ -7,7 +7,7 @@ import {
 export const TRINO_DEFAULT_HTTP_PORT = 8080;
 export const TRINO_DEFAULT_HTTPS_PORT = 443;
 export const TRINO_DEFAULT_USERNAME = "mako";
-export const TRINO_DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
+export const TRINO_DEFAULT_REQUEST_TIMEOUT_MS = 300_000;
 export const TRINO_DEFAULT_SOURCE = "mako";
 
 /** Reject CR/LF/NUL in header values to prevent header injection. */
