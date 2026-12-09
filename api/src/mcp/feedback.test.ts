@@ -169,6 +169,54 @@ describe("MCP send_feedback (mcp_feedback table + rate limits)", () => {
     });
   });
 
+  it("enforces per-user rate limit under 20 parallel calls (exactly 5 inserted)", async () => {
+    const baseTime = new Date("2026-12-09T19:00:00Z");
+    const results = await Promise.all(
+      Array.from({ length: 20 }, (_, i) =>
+        submitMcpFeedback(
+          { category: "bug", what_tried: `parallel ${i}` },
+          { workspaceId: wsId, userId: user1Uuid },
+          { db, now: () => baseTime },
+        ),
+      ),
+    );
+
+    const accepted = results.filter(r => r.ok);
+    const rejected = results.filter(r => !r.ok && r.error === "rate_limited");
+    expect(accepted).toHaveLength(MCP_FEEDBACK_USER_LIMIT_PER_MIN);
+    expect(rejected).toHaveLength(20 - MCP_FEEDBACK_USER_LIMIT_PER_MIN);
+
+    const rows = await db.select().from(mcpFeedback);
+    expect(rows).toHaveLength(MCP_FEEDBACK_USER_LIMIT_PER_MIN);
+  });
+
+  it("strips NUL bytes so Postgres UTF-8 insert succeeds", async () => {
+    const res = await submitMcpFeedback(
+      {
+        category: "bug",
+        tool_name: "query\0_metric",
+        what_tried: "Tried\0 with NUL",
+        error_text: "err\0msg",
+        suggestion: "fix\0it",
+      },
+      { workspaceId: wsId, userId: user1Uuid },
+      { db },
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+
+    const [row] = await db
+      .select()
+      .from(mcpFeedback)
+      .where(eq(mcpFeedback.id, res.id));
+    expect(row).toMatchObject({
+      toolName: "query_metric",
+      whatTried: "Tried with NUL",
+      errorText: "errmsg",
+      suggestion: "fixit",
+    });
+  });
+
   it("rejects empty what_tried and overlong fields at schema validation", () => {
     expect(
       sendFeedbackInputSchema.safeParse({ category: "bug", what_tried: "   " })

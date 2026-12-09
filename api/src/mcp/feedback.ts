@@ -113,14 +113,19 @@ export interface SubmitMcpFeedbackDeps {
   now?: () => Date;
 }
 
+function stripNul(raw: string): string {
+  // Postgres UTF-8 rejects NUL bytes (0x00) in text columns.
+  return raw.replace(/\0/g, "");
+}
+
 function capString(
   raw: string | null | undefined,
   maxLen: number,
 ): string | null {
   if (!raw) return null;
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  return trimmed.slice(0, maxLen);
+  const cleaned = stripNul(raw).trim();
+  if (!cleaned) return null;
+  return cleaned.slice(0, maxLen);
 }
 
 export async function submitMcpFeedback(
@@ -146,6 +151,15 @@ export async function submitMcpFeedback(
     };
   }
 
+  const whatTried = capString(input.what_tried, 2000);
+  if (!whatTried) {
+    return {
+      ok: false,
+      error: "invalid_context",
+      message: "what_tried must not be empty.",
+    };
+  }
+
   const db = deps.db ?? getPgDb();
   const now = (deps.now ?? (() => new Date()))();
   const userCutoffIso = new Date(
@@ -154,42 +168,6 @@ export async function submitMcpFeedback(
   const workspaceCutoffIso = new Date(
     now.getTime() - MCP_FEEDBACK_WORKSPACE_WINDOW_MS,
   ).toISOString();
-
-  const [userCountRow] = await db
-    .select({ total: count() })
-    .from(mcpFeedback)
-    .where(
-      and(
-        eq(mcpFeedback.userId, userUuid),
-        gte(mcpFeedback.createdAt, sql`${userCutoffIso}::timestamptz`),
-      ),
-    );
-  if (Number(userCountRow?.total ?? 0) >= MCP_FEEDBACK_USER_LIMIT_PER_MIN) {
-    return {
-      ok: false,
-      error: "rate_limited",
-      retryAfterSeconds: 60,
-      message: `Rate limit exceeded (${MCP_FEEDBACK_USER_LIMIT_PER_MIN} feedback reports per minute per user).`,
-    };
-  }
-
-  const [wsCountRow] = await db
-    .select({ total: count() })
-    .from(mcpFeedback)
-    .where(
-      and(
-        eq(mcpFeedback.workspaceId, workspaceUuid),
-        gte(mcpFeedback.createdAt, sql`${workspaceCutoffIso}::timestamptz`),
-      ),
-    );
-  if (Number(wsCountRow?.total ?? 0) >= MCP_FEEDBACK_WORKSPACE_LIMIT_PER_HOUR) {
-    return {
-      ok: false,
-      error: "rate_limited",
-      retryAfterSeconds: 3600,
-      message: `Rate limit exceeded (${MCP_FEEDBACK_WORKSPACE_LIMIT_PER_HOUR} feedback reports per hour per workspace).`,
-    };
-  }
 
   const clientName = capString(context.clientName, 128);
   const clientVersion = capString(context.clientVersion, 64);
@@ -201,24 +179,78 @@ export async function submitMcpFeedback(
   const errorText = capString(input.error_text, 2000);
   const suggestion = capString(input.suggestion, 1000);
 
-  const [inserted] = await db
-    .insert(mcpFeedback)
-    .values({
-      workspaceId: workspaceUuid,
-      userId: userUuid,
-      category: input.category,
-      toolName,
-      whatTried: input.what_tried.trim().slice(0, 2000),
-      errorText,
-      suggestion,
-      clientName,
-      clientVersion,
-      requestId,
-    })
-    .returning({
-      id: mcpFeedback.id,
-      createdAt: mcpFeedback.createdAt,
-    });
+  const txResult = await db.transaction(async tx => {
+    // Serialize count + insert per workspace across concurrent pods/agents
+    // so parallel bursts cannot bypass the 5/min user or 60/hr workspace caps.
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtext('mcp_feedback'), hashtext(${workspaceUuid}))`,
+    );
+
+    const [userCountRow] = await tx
+      .select({ total: count() })
+      .from(mcpFeedback)
+      .where(
+        and(
+          eq(mcpFeedback.userId, userUuid),
+          gte(mcpFeedback.createdAt, sql`${userCutoffIso}::timestamptz`),
+        ),
+      );
+    if (Number(userCountRow?.total ?? 0) >= MCP_FEEDBACK_USER_LIMIT_PER_MIN) {
+      return {
+        ok: false as const,
+        error: "rate_limited" as const,
+        retryAfterSeconds: 60,
+        message: `Rate limit exceeded (${MCP_FEEDBACK_USER_LIMIT_PER_MIN} feedback reports per minute per user).`,
+      };
+    }
+
+    const [wsCountRow] = await tx
+      .select({ total: count() })
+      .from(mcpFeedback)
+      .where(
+        and(
+          eq(mcpFeedback.workspaceId, workspaceUuid),
+          gte(mcpFeedback.createdAt, sql`${workspaceCutoffIso}::timestamptz`),
+        ),
+      );
+    if (
+      Number(wsCountRow?.total ?? 0) >= MCP_FEEDBACK_WORKSPACE_LIMIT_PER_HOUR
+    ) {
+      return {
+        ok: false as const,
+        error: "rate_limited" as const,
+        retryAfterSeconds: 3600,
+        message: `Rate limit exceeded (${MCP_FEEDBACK_WORKSPACE_LIMIT_PER_HOUR} feedback reports per hour per workspace).`,
+      };
+    }
+
+    const [inserted] = await tx
+      .insert(mcpFeedback)
+      .values({
+        workspaceId: workspaceUuid,
+        userId: userUuid,
+        category: input.category,
+        toolName,
+        whatTried,
+        errorText,
+        suggestion,
+        clientName,
+        clientVersion,
+        requestId,
+      })
+      .returning({
+        id: mcpFeedback.id,
+        createdAt: mcpFeedback.createdAt,
+      });
+
+    return { ok: true as const, inserted };
+  });
+
+  if (!txResult.ok) {
+    return txResult;
+  }
+
+  const { inserted } = txResult;
 
   logger.info("MCP feedback submitted", {
     feedbackId: inserted.id,
