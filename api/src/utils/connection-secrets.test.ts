@@ -237,4 +237,42 @@ assert.equal(
   "clickhouse://mako:typed@db.example.com/analytics",
 );
 
+// --- ClickHouse Cloudflare Access Service Token fields ----------------------
+{
+  const storedCh = {
+    host: "https://clickhouse-lake.example.com",
+    port: 443,
+    username: "lakehouse_reader",
+    password: "ch-password",
+    cf_access_client_id: "0123456789abcdef.access",
+    cf_access_client_secret: "cf-secret-value",
+  };
+  const shownCh = redactConnectionSecrets(storedCh);
+  assert.equal(shownCh.cf_access_client_id, "0123456789abcdef.access");
+  assert.equal(shownCh.cf_access_client_secret, SECRET_KEPT);
+  assert.equal(shownCh.password, SECRET_KEPT);
+
+  // Round-trip restores cf_access_client_secret when editing other fields.
+  const roundTripCh = restoreKeptSecrets(
+    { ...shownCh, database: "polaris_prod" },
+    storedCh,
+  );
+  assert.equal(roundTripCh.cf_access_client_id, "0123456789abcdef.access");
+  assert.equal(roundTripCh.cf_access_client_secret, "cf-secret-value");
+  assert.equal(roundTripCh.password, "ch-password");
+  assert.equal(roundTripCh.database, "polaris_prod");
+
+  // Rotation and deliberate clearing both work.
+  assert.equal(
+    restoreKeptSecrets({ cf_access_client_secret: "rotated-secret" }, storedCh)
+      .cf_access_client_secret,
+    "rotated-secret",
+  );
+  assert.equal(
+    restoreKeptSecrets({ cf_access_client_secret: "" }, storedCh)
+      .cf_access_client_secret,
+    "",
+  );
+}
+
 console.log("connection-secrets tests passed");

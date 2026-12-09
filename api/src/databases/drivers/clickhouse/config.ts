@@ -71,6 +71,68 @@ export function resolveClickHouseWakeTimeoutMs(
 }
 
 /**
+ * Extract an explicit `:port` from the authority of a URL string before
+ * WHATWG `new URL()` strips default ports (`:443` for `https:`, `:80` for `http:`).
+ */
+function extractExplicitPort(urlWithScheme: string): string | undefined {
+  const schemeEnd = urlWithScheme.indexOf("://");
+  if (schemeEnd === -1) return undefined;
+  const afterScheme = urlWithScheme.slice(schemeEnd + 3);
+  const authorityEnd = afterScheme.search(/[/?#]/);
+  const authority =
+    authorityEnd === -1 ? afterScheme : afterScheme.slice(0, authorityEnd);
+  const lastAt = authority.lastIndexOf("@");
+  const hostPort = lastAt === -1 ? authority : authority.slice(lastAt + 1);
+  const portMatch = hostPort.startsWith("[")
+    ? /\]:(\d+)$/.exec(hostPort)
+    : /:(\d+)$/.exec(hostPort);
+  return portMatch?.[1];
+}
+
+function parseValidPort(rawPort: unknown): string | undefined {
+  if (
+    rawPort === null ||
+    rawPort === undefined ||
+    String(rawPort).trim() === ""
+  ) {
+    return undefined;
+  }
+  const value = Number(rawPort);
+  if (Number.isInteger(value) && value > 0 && value <= 65535) {
+    return String(value);
+  }
+  return undefined;
+}
+
+function buildClickHouseHttpHeaders(
+  conn: IDatabaseConnection["connection"],
+): Record<string, string> | undefined {
+  const cfAccessClientId =
+    typeof conn.cf_access_client_id === "string"
+      ? conn.cf_access_client_id.trim()
+      : "";
+  const cfAccessClientSecret =
+    typeof conn.cf_access_client_secret === "string"
+      ? conn.cf_access_client_secret.trim()
+      : "";
+
+  if (!cfAccessClientId && !cfAccessClientSecret) {
+    return undefined;
+  }
+
+  if (!cfAccessClientId || !cfAccessClientSecret) {
+    throw new Error(
+      "Both cf_access_client_id and cf_access_client_secret must be set together",
+    );
+  }
+
+  return {
+    "CF-Access-Client-Id": cfAccessClientId,
+    "CF-Access-Client-Secret": cfAccessClientSecret,
+  };
+}
+
+/**
  * Parse a JDBC-style ClickHouse URL and return connection config
  * Supports formats:
  * - jdbc:clickhouse://host:port?user=default&password=xxx&ssl=true
@@ -95,6 +157,10 @@ export function parseClickHouseConnectionString(connectionString: string): {
     urlToParse = "https://" + urlToParse.slice("clickhouse://".length);
   }
 
+  // Preserve an explicit default port (e.g. `:443` on `https://`) before
+  // WHATWG `new URL()` normalizes it to `""`.
+  const explicitPort = extractExplicitPort(urlToParse);
+
   // Parse the URL
   const parsedUrl = new URL(urlToParse);
 
@@ -118,7 +184,7 @@ export function parseClickHouseConnectionString(connectionString: string): {
   // Build the base URL with protocol
   const protocol = ssl ? "https" : "http";
   const host = parsedUrl.hostname;
-  const port = parsedUrl.port || (ssl ? "8443" : "8123");
+  const port = parsedUrl.port || explicitPort || (ssl ? "8443" : "8123");
 
   return {
     url: `${protocol}://${host}:${port}`,
@@ -143,8 +209,10 @@ export function buildClickHouseClientConfig(
   database: string;
   request_timeout: number;
   keep_alive: { enabled: boolean; idle_socket_ttl: number };
+  http_headers?: Record<string, string>;
 } {
   const conn = database.connection;
+  const httpHeaders = buildClickHouseHttpHeaders(conn);
 
   // Base config with timeout and keep_alive settings
   const baseConfig = {
@@ -153,10 +221,11 @@ export function buildClickHouseClientConfig(
       enabled: true,
       idle_socket_ttl: 2500, // Default: 2.5 seconds
     },
+    ...(httpHeaders ? { http_headers: httpHeaders } : {}),
   };
 
   // If connection string is provided, parse it
-  if (conn.connectionString) {
+  if (conn.connectionString?.trim()) {
     const parsed = parseClickHouseConnectionString(conn.connectionString);
     // In cluster mode the active database is chosen per-query (e.g. from the
     // console picker), so it must take precedence over the connection string.
@@ -167,13 +236,25 @@ export function buildClickHouseClientConfig(
   }
 
   // Build from individual fields
-  let host = conn.host || "http://localhost";
-  if (!host.startsWith("http://") && !host.startsWith("https://")) {
-    host = (conn.ssl ? "https://" : "http://") + host;
+  let rawHost = (conn.host || "http://localhost").trim();
+  if (!rawHost.startsWith("http://") && !rawHost.startsWith("https://")) {
+    rawHost = (conn.ssl ? "https://" : "http://") + rawHost;
   }
 
+  const explicitHostPort = extractExplicitPort(rawHost);
+  const parsedHost = new URL(rawHost);
+  const protocol = parsedHost.protocol === "https:" ? "https" : "http";
+  const port =
+    explicitHostPort ||
+    parseValidPort(conn.port) ||
+    (protocol === "https" ? "443" : "8123");
+  const pathname =
+    parsedHost.pathname && parsedHost.pathname !== "/"
+      ? parsedHost.pathname.replace(/\/+$/, "")
+      : "";
+
   return {
-    url: `${host}:${conn.port || 8123}`,
+    url: `${protocol}://${parsedHost.hostname}:${port}${pathname}`,
     username: conn.username || "default",
     password: conn.password || "",
     database: databaseNameOverride || conn.database || "default",

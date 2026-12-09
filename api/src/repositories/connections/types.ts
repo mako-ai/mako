@@ -63,6 +63,8 @@ export interface DatabaseConnectionConfig {
   authType?: string;
   ipType?: string;
   service_account_json?: string;
+  cf_access_client_id?: string;
+  cf_access_client_secret?: string;
   sshTunnel?: {
     enabled: boolean;
     host?: string;
