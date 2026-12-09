@@ -28,6 +28,28 @@ const INNGEST_ENTITY_FUNCTION_ID = `${INNGEST_APP_ID}-sync-backfill-entity`;
  * get blocked by orphaned children holding the concurrency slot.
  */
 export async function cancelInngestFlowRuns(flowId: string): Promise<boolean> {
+  // Self-hosted Inngest (`inngest start`) does not implement the Cloud-only
+  // `/v1/cancellations` REST API (it panics with 500), and posting our
+  // self-hosted signing key to `https://api.inngest.com/v1/cancellations`
+  // always returns 401 Unauthorized. Skip the Cloud REST call when
+  // INNGEST_BASE_URL points to a non-Cloud server; cancellation still flows
+  // through the `cancelOn` Inngest event (`flow.cancel`).
+  const baseUrl = process.env.INNGEST_BASE_URL?.trim();
+  if (baseUrl) {
+    try {
+      const host = new URL(baseUrl).hostname.toLowerCase();
+      if (host !== "api.inngest.com" && !host.endsWith(".inngest.com")) {
+        log.info(
+          "cancelInngestFlowRuns: skipping Cloud bulk-cancel REST API on self-hosted Inngest",
+          { flowId, inngestBaseUrl: baseUrl },
+        );
+        return false;
+      }
+    } catch {
+      // Malformed URL — fall through to normal handling
+    }
+  }
+
   const signingKey = process.env.INNGEST_SIGNING_KEY;
   if (!signingKey) {
     log.warn(
