@@ -28,6 +28,7 @@ export default defineConfig({
       "src/middleware/csp.test.ts",
       "src/logging/context.test.ts",
       "src/mcp/observability.test.ts",
+      "src/mcp/feedback.test.ts",
       "src/integrations/github/**/*.test.ts",
       "src/routes/dbt.routes.integration.test.ts",
       "src/routes/connector-reveal-secret.test.ts",

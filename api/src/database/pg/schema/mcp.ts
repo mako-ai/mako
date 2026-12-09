@@ -252,6 +252,60 @@ export const mcpToolGrants = pgTable(
   ],
 );
 
+export type McpFeedbackCategory =
+  "bug" | "missing_feature" | "confusing_answer" | "doc_gap" | "other";
+
+export const mcpFeedback = pgTable(
+  "mcp_feedback",
+  {
+    id: uuid("id")
+      .primaryKey()
+      .default(sql`uuidv7()`),
+    workspaceId: uuid("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    category: text("category").$type<McpFeedbackCategory>().notNull(),
+    toolName: text("tool_name"),
+    whatTried: text("what_tried").notNull(),
+    errorText: text("error_text"),
+    suggestion: text("suggestion"),
+    clientName: text("client_name"),
+    clientVersion: text("client_version"),
+    requestId: text("request_id"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  table => [
+    index("idx_mcp_feedback_ws_created").on(table.workspaceId, table.createdAt),
+    index("idx_mcp_feedback_user_created").on(table.userId, table.createdAt),
+    index("idx_mcp_feedback_created").on(table.createdAt),
+    check(
+      "mcp_feedback_category_check",
+      sql`${table.category} IN ('bug', 'missing_feature', 'confusing_answer', 'doc_gap', 'other')`,
+    ),
+    check(
+      "mcp_feedback_what_tried_len_check",
+      sql`char_length(${table.whatTried}) BETWEEN 1 AND 2000`,
+    ),
+    check(
+      "mcp_feedback_tool_name_len_check",
+      sql`${table.toolName} IS NULL OR char_length(${table.toolName}) <= 128`,
+    ),
+    check(
+      "mcp_feedback_error_text_len_check",
+      sql`${table.errorText} IS NULL OR char_length(${table.errorText}) <= 2000`,
+    ),
+    check(
+      "mcp_feedback_suggestion_len_check",
+      sql`${table.suggestion} IS NULL OR char_length(${table.suggestion}) <= 1000`,
+    ),
+  ],
+);
+
 export type McpServerRow = typeof mcpServers.$inferSelect;
 export type NewMcpServerRow = typeof mcpServers.$inferInsert;
 export type McpConnectionConfigRow = typeof mcpConnectionConfigs.$inferSelect;
@@ -261,3 +315,5 @@ export type McpOAuthFlowRow = typeof mcpOauthFlows.$inferSelect;
 export type NewMcpOAuthFlowRow = typeof mcpOauthFlows.$inferInsert;
 export type McpToolGrantRow = typeof mcpToolGrants.$inferSelect;
 export type NewMcpToolGrantRow = typeof mcpToolGrants.$inferInsert;
+export type McpFeedbackRow = typeof mcpFeedback.$inferSelect;
+export type NewMcpFeedbackRow = typeof mcpFeedback.$inferInsert;
