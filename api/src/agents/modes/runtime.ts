@@ -437,10 +437,10 @@ export function computeActiveTools(
     for (const name of names) {
       if (baseSet.has(name)) baseTokens += tokenWeights.get(name) ?? 0;
     }
-    const effectiveTokenBudget =
-      baseTokens >= maxActiveToolTokens
-        ? baseTokens + Math.min(maxActiveToolTokens, 4_000)
-        : maxActiveToolTokens;
+    const effectiveTokenBudget = Math.max(
+      maxActiveToolTokens,
+      baseTokens + Math.min(maxActiveToolTokens, 4_000),
+    );
     for (const name of names) {
       const weight = tokenWeights.get(name) ?? 0;
       if (baseSet.has(name) || tokens + weight <= effectiveTokenBudget) {

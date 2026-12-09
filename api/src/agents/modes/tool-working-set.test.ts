@@ -614,6 +614,36 @@ async function endToEnd() {
     loadedAfterOverBudget.includes("probe_connection"),
     "explicitly loaded tool must not be starved by base exceeding maxActiveToolTokens",
   );
+
+  // Near-budget band: base sits just under maxActiveToolTokens (23,900 vs 24,000)
+  // while a 600-token explicitly loaded tool would cross 24,000 without headroom.
+  const nearBudgetWeights = new Map<string, number>();
+  const nearBudgetBaseWeight = Math.floor(23_900 / sqlBase.length);
+  for (let i = 0; i < sqlBase.length; i++) {
+    nearBudgetWeights.set(
+      sqlBase[i],
+      i === 0
+        ? 23_900 - nearBudgetBaseWeight * (sqlBase.length - 1)
+        : nearBudgetBaseWeight,
+    );
+  }
+  nearBudgetWeights.set("probe_connection", 600);
+  const loadedNearBudget = computeActiveTools(
+    baseModeState(["probe_connection"]),
+    new Set([...sqlBase, "probe_connection"]),
+    undefined,
+    {
+      pagingActive: true,
+      maxActiveTools: 128,
+      maxActiveToolTokens: 24_000,
+      tokenWeights: nearBudgetWeights,
+      preloadedToolNames: [],
+    },
+  );
+  assert.ok(
+    loadedNearBudget.includes("probe_connection"),
+    "explicitly loaded tool must not be starved when base sits just under maxActiveToolTokens (23,900 vs 24,000)",
+  );
 }
 
 // runtime.ts transitively imports the full agent stack (loggers, mongoose

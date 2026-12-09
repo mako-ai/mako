@@ -132,18 +132,36 @@ export const createUnifiedDiscoveryTools = (
               workspaceId,
               toolExecutionContext,
             );
-            return limit ? cols.slice(0, limit) : cols;
+            if (limit) {
+              const page = cols.slice(0, limit);
+              return {
+                tables: page,
+                count: page.length,
+                totalCount: cols.length,
+                truncated: cols.length > limit,
+              };
+            }
+            return cols;
           }
+          const fetchLimit = limit ? limit + 1 : undefined;
           const tables = await listSqlTablesImpl(
             connectionId,
             database,
             workspaceId,
             toolExecutionContext,
-            { schema, limit },
+            { schema, limit: fetchLimit },
           );
-          return limit && tables.length > limit
-            ? tables.slice(0, limit)
-            : tables;
+          if (limit) {
+            const truncated = tables.length > limit;
+            const page = truncated ? tables.slice(0, limit) : tables;
+            return {
+              tables: page,
+              count: page.length,
+              truncated,
+              ...(truncated ? {} : { totalCount: page.length }),
+            };
+          }
+          return tables;
         } catch (error) {
           return {
             success: false,
