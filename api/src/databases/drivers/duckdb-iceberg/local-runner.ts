@@ -117,6 +117,12 @@ export class LocalDuckDBQueryRunner implements DuckDBQueryRunner {
   async execute(
     request: DuckDBRunnerExecuteRequest,
   ): Promise<DuckDBRunnerExecuteResult> {
+    if (process.env.NODE_ENV === "production") {
+      throw new Error(
+        "In-process DuckDB execution is disabled in production. Use DUCKDB_QUERY_PROVIDER=k8s (gVisor worker pods).",
+      );
+    }
+
     if (request.signal?.aborted) {
       return { success: false, error: "Query cancelled" };
     }

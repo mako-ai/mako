@@ -47,17 +47,32 @@ describe("DuckDBIcebergDatabaseDriver", () => {
     expect(driver.formatTableRef(undefined, "orders")).toBe('"orders"');
   });
 
-  it("selects local runner by default and k8s runner when DUCKDB_QUERY_PROVIDER=k8s", () => {
-    delete process.env.DUCKDB_QUERY_PROVIDER;
-    expect(getDuckDBQueryRunner().provider).toBe("local");
+  it("selects local runner by default in dev/test, k8s in production, and refuses local in production", () => {
+    const prevNodeEnv = process.env.NODE_ENV;
+    try {
+      process.env.NODE_ENV = "test";
+      delete process.env.DUCKDB_QUERY_PROVIDER;
+      expect(getDuckDBQueryRunner().provider).toBe("local");
 
-    process.env.DUCKDB_QUERY_PROVIDER = "k8s";
-    expect(getDuckDBQueryRunner().provider).toBe("k8s");
+      process.env.DUCKDB_QUERY_PROVIDER = "k8s";
+      expect(getDuckDBQueryRunner().provider).toBe("k8s");
 
-    process.env.DUCKDB_QUERY_PROVIDER = "invalid";
-    expect(() => getDuckDBQueryRunner()).toThrow(
-      /Invalid DUCKDB_QUERY_PROVIDER/,
-    );
+      process.env.NODE_ENV = "production";
+      delete process.env.DUCKDB_QUERY_PROVIDER;
+      resetDuckDBQueryRunnerForTests();
+      expect(getDuckDBQueryRunner().provider).toBe("k8s");
+
+      process.env.DUCKDB_QUERY_PROVIDER = "local";
+      resetDuckDBQueryRunnerForTests();
+      expect(() => getDuckDBQueryRunner()).toThrow(/disabled in production/i);
+
+      process.env.DUCKDB_QUERY_PROVIDER = "invalid";
+      expect(() => getDuckDBQueryRunner()).toThrow(
+        /Invalid DUCKDB_QUERY_PROVIDER/,
+      );
+    } finally {
+      process.env.NODE_ENV = prevNodeEnv;
+    }
   });
 
   it("lists schemas in getTreeRoot and falls back to SHOW ALL TABLES when duckdb_tables() is empty", async () => {

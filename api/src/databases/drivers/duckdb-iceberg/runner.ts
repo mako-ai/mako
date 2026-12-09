@@ -54,9 +54,23 @@ export interface DuckDBQueryRunner {
 }
 
 export function resolveDuckDBQueryProvider(): DuckDBQueryProviderKind {
+  const isProd = process.env.NODE_ENV === "production";
   const raw = process.env.DUCKDB_QUERY_PROVIDER?.trim().toLowerCase();
-  if (!raw || raw === "local") return "local";
-  if (raw === "k8s") return "k8s";
+
+  if (!raw) {
+    return isProd ? "k8s" : "local";
+  }
+  if (raw === "k8s") {
+    return "k8s";
+  }
+  if (raw === "local") {
+    if (isProd) {
+      throw new Error(
+        "In-process DuckDB execution (DUCKDB_QUERY_PROVIDER=local) is disabled in production to protect API pods from tenant compute/memory load. Use DUCKDB_QUERY_PROVIDER=k8s (gVisor worker pods).",
+      );
+    }
+    return "local";
+  }
   throw new Error(
     `Invalid DUCKDB_QUERY_PROVIDER "${raw}" (expected "local" or "k8s")`,
   );
