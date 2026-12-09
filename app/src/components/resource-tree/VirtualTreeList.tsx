@@ -60,6 +60,13 @@ function findScrollParent(el: HTMLElement | null): HTMLElement | null {
     "[data-overlayscrollbars-viewport]",
   );
   if (overlayViewport) return overlayViewport;
+  // Inside an OverlayScrollbars host whose deferred init hasn't run yet:
+  // overlayscrollbars.css sets `overflow: auto` on `[data-overlayscrollbars-initialize]`
+  // before init, so walking `overflowY` would falsely latch onto the outer host
+  // div (which stops scrolling once init moves scrolling to the inner viewport).
+  if (el?.closest("[data-overlayscrollbars-initialize]")) {
+    return null;
+  }
   let node = el?.parentElement ?? null;
   while (node && node !== document.body) {
     const { overflowY } = window.getComputedStyle(node);
@@ -133,17 +140,40 @@ export const VirtualTreeList = forwardRef<
     setScrollParent(resolved);
     if (resolved) return;
     // Inside an OverlayScrollbars host whose deferred init hasn't run yet:
-    // pick the viewport up once it appears (bounded, then stay unvirtualized).
-    if (!wrapperRef.current?.closest("[data-overlayscrollbars-initialize]")) {
-      return;
-    }
-    let frames = 0;
-    let handle = requestAnimationFrame(function retry() {
+    // watch the host until `[data-overlayscrollbars-viewport]` appears so
+    // Virtuoso binds to the real scroll viewport (never the outer host).
+    const host = wrapperRef.current?.closest(
+      "[data-overlayscrollbars-initialize]",
+    );
+    if (!host) return;
+    let frame = 0;
+    const check = () => {
       const found = findScrollParent(wrapperRef.current);
-      if (found) setScrollParent(found);
-      else if (++frames < 120) handle = requestAnimationFrame(retry);
+      if (found) {
+        setScrollParent(found);
+        observer.disconnect();
+        cancelAnimationFrame(frame);
+        return true;
+      }
+      return false;
+    };
+    const observer = new MutationObserver(() => {
+      check();
     });
-    return () => cancelAnimationFrame(handle);
+    observer.observe(host, {
+      attributes: true,
+      childList: true,
+      subtree: true,
+    });
+    if (!check()) {
+      frame = requestAnimationFrame(() => {
+        check();
+      });
+    }
+    return () => {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+    };
   }, []);
 
   const virtualized = !!scrollParent;
