@@ -373,7 +373,7 @@ it("refused refresh logs client_id, hash8, reason, and exists_under_other_client
     }),
   ).rejects.toThrow("invalid_grant");
 
-  const payloads = warnSpy.mock.calls
+  const payloads = (warnSpy.mock.calls as unknown[][])
     .filter(c => c[0] === "MCP OAuth refresh refused")
     .map(c => c[1] as Record<string, unknown>);
   expect(payloads).toContainEqual({
