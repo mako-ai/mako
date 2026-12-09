@@ -219,4 +219,97 @@ describe("buildClickHouseClientConfig", () => {
       buildClickHouseClientConfig(connection({ host: "http://10.0.0.5" })).url,
     ).toBe("http://10.0.0.5:8123");
   });
+
+  it("passes generic httpHeaders array through to http_headers in individual and connectionString modes", () => {
+    const individual = buildClickHouseClientConfig(
+      connection({
+        host: "https://clickhouse-lake.example.com",
+        port: 443,
+        httpHeaders: [
+          {
+            name: " CF-Access-Client-Id ",
+            value: " token-id.access ",
+            secret: false,
+          },
+          {
+            name: "CF-Access-Client-Secret",
+            value: "token-secret",
+            secret: true,
+          },
+          { name: "Authorization", value: "Bearer abc123", secret: true },
+          { name: "  ", value: "  ", secret: true },
+        ],
+      }),
+    );
+
+    expect(individual.http_headers).toEqual({
+      "CF-Access-Client-Id": "token-id.access",
+      "CF-Access-Client-Secret": "token-secret",
+      Authorization: "Bearer abc123",
+    });
+
+    const connString = buildClickHouseClientConfig(
+      connection({
+        connectionString:
+          "https://lakehouse_reader:secret@clickhouse-lake.example.com:443/default",
+        httpHeaders: [{ name: "X-Custom-Header", value: "custom-val" }],
+      }),
+    );
+
+    expect(connString.http_headers).toEqual({
+      "X-Custom-Header": "custom-val",
+    });
+  });
+
+  it("passes generic httpHeaders record through to http_headers", () => {
+    const config = buildClickHouseClientConfig(
+      connection({
+        host: "https://clickhouse-lake.example.com",
+        port: 443,
+        httpHeaders: {
+          "X-Api-Key": "  my-key  ",
+          "X-Tenant": "acme",
+        },
+      }),
+    );
+
+    expect(config.http_headers).toEqual({
+      "X-Api-Key": "my-key",
+      "X-Tenant": "acme",
+    });
+  });
+
+  it("lets explicit httpHeaders override legacy cf_access_client_* fields case-insensitively", () => {
+    const config = buildClickHouseClientConfig(
+      connection({
+        host: "https://clickhouse-lake.example.com",
+        port: 443,
+        cf_access_client_id: "legacy-id.access",
+        cf_access_client_secret: "legacy-secret",
+        httpHeaders: [
+          {
+            name: "cf-access-client-id",
+            value: "override-id.access",
+            secret: false,
+          },
+          {
+            name: "CF-Access-Client-Secret",
+            value: "override-secret",
+            secret: true,
+          },
+          {
+            name: "X-Extra",
+            value: "extra-value",
+            secret: false,
+          },
+        ],
+      }),
+    );
+
+    expect(config.http_headers).toEqual({
+      "cf-access-client-id": "override-id.access",
+      "CF-Access-Client-Secret": "override-secret",
+      "X-Extra": "extra-value",
+    });
+  });
 });

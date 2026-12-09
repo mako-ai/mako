@@ -62,6 +62,7 @@ import {
   buildMySQLConnectionString,
 } from "../utils/mysql-connection-string";
 import ConnectionWritersPanel from "./ConnectionWritersPanel";
+import HeadersFieldEditor, { type HttpHeaderEntry } from "./HeadersFieldEditor";
 
 /** Set a value at a dot-separated path inside a nested object, creating intermediate objects as needed. */
 function setNested(obj: Record<string, any>, path: string, value: any) {
@@ -425,10 +426,65 @@ const CreateDatabaseDialog: React.FC<CreateDatabaseDialogProps> = ({
               await fetchSchema(typedDb.type);
             }
 
+            const rawConn = (typedDb.connection || {}) as Record<
+              string,
+              unknown
+            >;
+            const nextConnection: Record<string, unknown> = { ...rawConn };
+            const rawHeaders = rawConn.httpHeaders;
+            if (
+              rawHeaders &&
+              typeof rawHeaders === "object" &&
+              !Array.isArray(rawHeaders)
+            ) {
+              nextConnection.httpHeaders = Object.entries(
+                rawHeaders as Record<string, unknown>,
+              )
+                .filter(([, v]) => typeof v === "string")
+                .map(([name, value]) => ({
+                  name,
+                  value: value as string,
+                  secret: true,
+                }));
+            }
+
+            const hasHttpHeaders =
+              Array.isArray(nextConnection.httpHeaders) &&
+              nextConnection.httpHeaders.length > 0;
+            const legacyId =
+              typeof rawConn.cf_access_client_id === "string"
+                ? rawConn.cf_access_client_id
+                : "";
+            const legacySecret =
+              typeof rawConn.cf_access_client_secret === "string"
+                ? rawConn.cf_access_client_secret
+                : "";
+
+            if (!hasHttpHeaders && (legacyId || legacySecret)) {
+              const synthesized: HttpHeaderEntry[] = [];
+              if (legacyId) {
+                synthesized.push({
+                  name: "CF-Access-Client-Id",
+                  value: legacyId,
+                  secret: false,
+                });
+              }
+              if (legacySecret) {
+                synthesized.push({
+                  name: "CF-Access-Client-Secret",
+                  value: legacySecret,
+                  secret: true,
+                });
+              }
+              nextConnection.httpHeaders = synthesized;
+              delete nextConnection.cf_access_client_id;
+              delete nextConnection.cf_access_client_secret;
+            }
+
             reset({
               name: typedDb.name,
               type: typedDb.type,
-              connection: typedDb.connection || {},
+              connection: nextConnection,
             });
           }
         })
@@ -648,7 +704,9 @@ const CreateDatabaseDialog: React.FC<CreateDatabaseDialogProps> = ({
             ? f.default
             : f.type === "boolean"
               ? false
-              : "";
+              : f.type === "headers"
+                ? []
+                : "";
         setNested(defaults, f.name, val);
       });
     }
@@ -1142,6 +1200,28 @@ const CreateDatabaseDialog: React.FC<CreateDatabaseDialogProps> = ({
                                     )
                                   )}
                                 </FormControl>
+                              );
+                            case "headers":
+                              return (
+                                <Controller
+                                  key={field.name}
+                                  control={control}
+                                  name={fieldName}
+                                  rules={requiredRule}
+                                  render={({ field: ctrlField }) => (
+                                    <HeadersFieldEditor
+                                      value={
+                                        Array.isArray(ctrlField.value)
+                                          ? (ctrlField.value as HttpHeaderEntry[])
+                                          : []
+                                      }
+                                      onChange={ctrlField.onChange}
+                                      label={field.label}
+                                      helperText={field.helperText}
+                                      error={fieldError}
+                                    />
+                                  )}
+                                />
                               );
                             case "string":
                             default:

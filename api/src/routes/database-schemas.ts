@@ -30,6 +30,7 @@ const FieldSchemaSchema = z
       "password",
       "textarea",
       "select",
+      "headers",
     ]),
     required: z.boolean().optional(),
     default: z.any().optional(),
@@ -60,7 +61,13 @@ const DatabaseTypeSchema = z
 // Each database type exposes a simple schema describing the connection fields
 
 type FieldType =
-  "string" | "number" | "boolean" | "password" | "textarea" | "select";
+  | "string"
+  | "number"
+  | "boolean"
+  | "password"
+  | "textarea"
+  | "select"
+  | "headers";
 
 interface FieldSchema {
   name: string;
@@ -217,23 +224,14 @@ const DATABASE_SCHEMAS: Record<string, DatabaseSchemaResponse> = {
         advanced: true,
       },
       {
-        name: "cf_access_client_id",
-        label: "Cloudflare Access Client ID (optional)",
-        type: "string",
-        required: false,
-        placeholder: "<token-id>.access",
-        helperText:
-          "Sent as CF-Access-Client-Id header for ClickHouse servers behind Cloudflare Access.",
-        advanced: true,
-      },
-      {
-        name: "cf_access_client_secret",
-        label: "Cloudflare Access Client Secret (optional)",
-        type: "password",
+        name: "httpHeaders",
+        label: "Custom HTTP Headers",
+        type: "headers",
         required: false,
         helperText:
-          "Sent as CF-Access-Client-Secret header (stored encrypted, write-only).",
+          "Extra HTTP headers sent with every request (e.g. Cloudflare Access service tokens, proxy auth, API keys). Secret values are stored encrypted and write-only.",
         advanced: true,
+        group: "HTTP Headers",
       },
     ],
   },
@@ -717,6 +715,194 @@ const DATABASE_SCHEMAS: Record<string, DatabaseSchemaResponse> = {
         placeholder: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
         helperText:
           "Leave empty to list all KV namespaces in your account, or specify a namespace ID to connect directly",
+      },
+    ],
+  },
+  trino: {
+    fields: [
+      {
+        name: "host",
+        label: "Host or URL",
+        type: "string",
+        required: true,
+        placeholder: "https://trino.example.com",
+        helperText:
+          "Trino coordinator host or full URL (e.g. https://trino.example.com)",
+      },
+      {
+        name: "port",
+        label: "Port",
+        type: "number",
+        required: false,
+        default: 8080,
+        helperText:
+          "Defaults to 8080 (HTTP) or 443 (when SSL/HTTPS is enabled)",
+      },
+      {
+        name: "ssl",
+        label: "Use SSL/TLS",
+        type: "boolean",
+        default: false,
+      },
+      {
+        name: "username",
+        label: "Username",
+        type: "string",
+        required: false,
+        default: "mako",
+        helperText: "Sent as X-Trino-User (defaults to 'mako')",
+      },
+      {
+        name: "password",
+        label: "Password",
+        type: "password",
+        required: false,
+        helperText:
+          "Optional password for HTTP Basic auth (skipped if an Authorization header is set below)",
+      },
+      {
+        name: "catalog",
+        label: "Catalog",
+        type: "string",
+        required: false,
+        placeholder: "polaris_prod",
+        helperText:
+          "Optional default catalog; leave empty to browse all catalogs",
+      },
+      {
+        name: "schema",
+        label: "Schema",
+        type: "string",
+        required: false,
+        placeholder: "default",
+        helperText: "Optional default schema (sent as X-Trino-Schema)",
+      },
+      {
+        name: "sessionProperties",
+        label: "Session Properties",
+        type: "textarea",
+        required: false,
+        rows: 2,
+        placeholder: "query_max_run_time=5m\njoin_distribution_type=AUTOMATIC",
+        helperText:
+          "Optional Trino session properties as comma- or newline-separated key=value pairs (X-Trino-Session)",
+        advanced: true,
+      },
+      {
+        name: "requestTimeoutMs",
+        label: "Request Timeout (ms)",
+        type: "number",
+        required: false,
+        placeholder: "120000",
+        helperText:
+          "Maximum query duration before cancelling (default 120000 ms)",
+        advanced: true,
+      },
+      {
+        name: "httpHeaders",
+        label: "Custom HTTP Headers",
+        type: "headers",
+        required: false,
+        helperText:
+          "Extra HTTP headers sent with every request (e.g. Cloudflare Access service tokens, Bearer tokens, proxy auth). Secret values are stored encrypted and write-only.",
+        advanced: true,
+        group: "HTTP Headers",
+      },
+    ],
+  },
+  "duckdb-iceberg": {
+    fields: [
+      {
+        name: "catalogUrl",
+        label: "Iceberg REST Catalog URL",
+        type: "string",
+        required: true,
+        placeholder: "https://polaris.example.com/api/catalog",
+        helperText:
+          "Base URL of any Iceberg REST Catalog (Apache Polaris, Unity Catalog, AWS Glue Iceberg REST, Tabular)",
+      },
+      {
+        name: "warehouse",
+        label: "Warehouse",
+        type: "string",
+        required: true,
+        placeholder: "polaris_prod",
+        helperText:
+          "Warehouse identifier configured in the Iceberg REST Catalog",
+      },
+      {
+        name: "authMethod",
+        label: "Authentication Method",
+        type: "select",
+        required: true,
+        default: "oauth2",
+        options: [
+          { label: "OAuth2 Client Credentials", value: "oauth2" },
+          { label: "Bearer Token", value: "bearer" },
+          { label: "None", value: "none" },
+        ],
+      },
+      {
+        name: "clientId",
+        label: "OAuth2 Client ID",
+        type: "string",
+        required: true,
+        visibleWhen: { field: "authMethod", equals: "oauth2" },
+      },
+      {
+        name: "clientSecret",
+        label: "OAuth2 Client Secret",
+        type: "password",
+        required: true,
+        visibleWhen: { field: "authMethod", equals: "oauth2" },
+      },
+      {
+        name: "oauth2ServerUri",
+        label: "OAuth2 Token Endpoint",
+        type: "string",
+        required: false,
+        advanced: true,
+        group: "OAuth2",
+        placeholder: "Defaults to <catalogUrl>/v1/oauth/tokens",
+        visibleWhen: { field: "authMethod", equals: "oauth2" },
+      },
+      {
+        name: "oauth2Scope",
+        label: "OAuth2 Scope",
+        type: "string",
+        required: false,
+        advanced: true,
+        group: "OAuth2",
+        placeholder: "PRINCIPAL_ROLE:ALL",
+        visibleWhen: { field: "authMethod", equals: "oauth2" },
+      },
+      {
+        name: "token",
+        label: "Bearer Token",
+        type: "password",
+        required: true,
+        visibleWhen: { field: "authMethod", equals: "bearer" },
+      },
+      {
+        name: "httpHeaders",
+        label: "Custom HTTP Headers",
+        type: "headers",
+        required: false,
+        advanced: true,
+        group: "HTTP Headers",
+        helperText:
+          "Sent on every catalog & storage HTTP request (e.g. Cloudflare Access service tokens, proxy auth). Secret values are stored encrypted and write-only.",
+      },
+      {
+        name: "memoryLimitMb",
+        label: "Memory Limit (MB)",
+        type: "number",
+        required: false,
+        advanced: true,
+        group: "Performance",
+        placeholder: "2048",
+        helperText:
+          "DuckDB memory_limit in MB on the gVisor worker pod (default 2048)",
       },
     ],
   },

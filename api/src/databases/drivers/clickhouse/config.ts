@@ -1,4 +1,5 @@
 import type { IDatabaseConnection } from "../../../database/workspace-schema";
+import { resolveConnectionHttpHeaders } from "../../http-headers";
 
 export const CLICKHOUSE_REQUEST_TIMEOUT_MS = 120_000; // cold starts
 export const CLICKHOUSE_MAX_RETRIES = 3;
@@ -107,29 +108,7 @@ function parseValidPort(rawPort: unknown): string | undefined {
 function buildClickHouseHttpHeaders(
   conn: IDatabaseConnection["connection"],
 ): Record<string, string> | undefined {
-  const cfAccessClientId =
-    typeof conn.cf_access_client_id === "string"
-      ? conn.cf_access_client_id.trim()
-      : "";
-  const cfAccessClientSecret =
-    typeof conn.cf_access_client_secret === "string"
-      ? conn.cf_access_client_secret.trim()
-      : "";
-
-  if (!cfAccessClientId && !cfAccessClientSecret) {
-    return undefined;
-  }
-
-  if (!cfAccessClientId || !cfAccessClientSecret) {
-    throw new Error(
-      "Both cf_access_client_id and cf_access_client_secret must be set together",
-    );
-  }
-
-  return {
-    "CF-Access-Client-Id": cfAccessClientId,
-    "CF-Access-Client-Secret": cfAccessClientSecret,
-  };
+  return resolveConnectionHttpHeaders(conn);
 }
 
 /**
