@@ -12,8 +12,8 @@ import { databaseConnectionService } from "../../../services/database-connection
 import { MYSQL_SYSTEM_DATABASES_SET } from "../../../databases/drivers/mysql/driver";
 import {
   type SqlDialect,
-  ALL_SQL_TYPES,
-  ALL_SUPPORTED_TYPES,
+  isSqlType,
+  isSupportedType,
   getDialect,
   getSqlDialectOrNull,
   ensureValidObjectId,
@@ -81,16 +81,14 @@ async function fetchDatabase(
     throw new Error("Database connection not found or access denied");
   }
 
-  const allowedTypes = options.includeNoSQL
-    ? ALL_SUPPORTED_TYPES
+  const isAllowed = options.includeNoSQL
+    ? isSupportedType
     : options.sqlOnly
-      ? ALL_SQL_TYPES
-      : ALL_SUPPORTED_TYPES;
+      ? isSqlType
+      : isSupportedType;
 
-  if (!allowedTypes.has(database.type)) {
-    throw new Error(
-      `Unsupported database type: ${database.type}. Expected: ${Array.from(allowedTypes).join(", ")}`,
-    );
+  if (!isAllowed(database.type)) {
+    throw new Error(`Unsupported database type: ${database.type}`);
   }
 
   return database;
@@ -119,15 +117,15 @@ export async function listConnectionsImpl(
 ): Promise<ConnectionInfo[]> {
   ensureValidObjectId(workspaceId, "workspaceId");
 
-  const allowedTypes = options.includeNoSQL
-    ? ALL_SUPPORTED_TYPES
+  const isAllowed = options.includeNoSQL
+    ? isSupportedType
     : options.sqlOnly
-      ? ALL_SQL_TYPES
-      : ALL_SUPPORTED_TYPES;
+      ? isSqlType
+      : isSupportedType;
 
   const databases = (
     await connectionsRepo.listDatabaseConnections(workspaceId)
-  ).filter(db => allowedTypes.has(db.type));
+  ).filter(db => isAllowed(db.type));
 
   return databases.map(db => {
     const connection: Record<string, unknown> =

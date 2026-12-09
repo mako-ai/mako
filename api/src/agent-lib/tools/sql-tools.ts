@@ -37,7 +37,7 @@ import {
   withAgentTimeout,
 } from "./shared/truncation";
 import {
-  ALL_SQL_TYPES,
+  isSqlType,
   getDialect,
   ensureValidObjectId,
   escapePostgresLiteral,
@@ -123,7 +123,7 @@ const fetchSqlDatabase = async (connectionId: string, workspaceId: string) => {
     throw new Error("Database connection not found or access denied");
   }
 
-  if (!ALL_SQL_TYPES.has(database.type)) {
+  if (!isSqlType(database.type)) {
     throw new Error(
       `This tool only supports SQL database connections (PostgreSQL, MySQL, BigQuery, ClickHouse, Trino, DuckDB, SQLite, D1). Got: ${database.type}`,
     );
@@ -187,7 +187,7 @@ async function listSqlConnectionsImpl(workspaceId: string) {
 
   const databases = (
     await connectionsRepo.listDatabaseConnections(workspaceId)
-  ).filter(db => ALL_SQL_TYPES.has(db.type));
+  ).filter(db => isSqlType(db.type));
 
   return databases.map(db => {
     const connection: Record<string, unknown> =

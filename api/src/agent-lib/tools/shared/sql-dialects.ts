@@ -6,9 +6,13 @@
  */
 
 import { Types } from "mongoose";
+import { databaseRegistry } from "../../../databases/registry";
 
 /**
- * SQL dialect types supported by the system
+ * Known specialized SQL dialect names. Any other database driver registered in
+ * `databaseRegistry` with `consoleLanguage === "sql"` is also accepted
+ * dynamically using its driver type as the dialect name, so adding a new SQL
+ * driver never breaks agent/MCP tools or preview pagination.
  */
 export type SqlDialect =
   | "postgresql"
@@ -18,7 +22,8 @@ export type SqlDialect =
   | "clickhouse"
   | "trino"
   | "duckdb"
-  | "mssql";
+  | "mssql"
+  | (string & {});
 
 /**
  * Database type to dialect mapping
@@ -53,24 +58,25 @@ export const ALL_SQL_TYPES = new Set([
  */
 export const ALL_SUPPORTED_TYPES = new Set([...ALL_SQL_TYPES, "mongodb"]);
 
+function isRegisteredSqlDriver(type: string): boolean {
+  const driver = databaseRegistry.getDriver(type);
+  return driver?.getMetadata().consoleLanguage === "sql";
+}
+
 /**
  * Get the SQL dialect for a database type
  * @throws Error if the type is not a supported SQL type
  */
 export function getDialect(type: string): SqlDialect {
-  if (SQL_TYPES.postgres.has(type)) return "postgresql";
-  if (SQL_TYPES.mysql.has(type)) return "mysql";
-  if (SQL_TYPES.bigquery.has(type)) return "bigquery";
-  if (SQL_TYPES.sqlite.has(type)) return "sqlite";
-  if (SQL_TYPES.clickhouse.has(type)) return "clickhouse";
-  if (SQL_TYPES.trino.has(type)) return "trino";
-  if (SQL_TYPES.duckdb.has(type)) return "duckdb";
-  if (SQL_TYPES.mssql.has(type)) return "mssql";
+  const dialect = getSqlDialectOrNull(type);
+  if (dialect) return dialect;
   throw new Error(`Unknown SQL type: ${type}`);
 }
 
 /**
- * Get the SQL dialect for a database type, or null if not SQL
+ * Get the SQL dialect for a database type, or null if not SQL.
+ * Checks known dialect mappings first, then falls back to `databaseRegistry`
+ * so any registered SQL driver works without updating a hardcoded allowlist.
  */
 export function getSqlDialectOrNull(type: string): SqlDialect | null {
   if (SQL_TYPES.postgres.has(type)) return "postgresql";
@@ -81,6 +87,7 @@ export function getSqlDialectOrNull(type: string): SqlDialect | null {
   if (SQL_TYPES.trino.has(type)) return "trino";
   if (SQL_TYPES.duckdb.has(type)) return "duckdb";
   if (SQL_TYPES.mssql.has(type)) return "mssql";
+  if (isRegisteredSqlDriver(type)) return type;
   return null;
 }
 
@@ -88,14 +95,14 @@ export function getSqlDialectOrNull(type: string): SqlDialect | null {
  * Check if a database type is a SQL database
  */
 export function isSqlType(type: string): boolean {
-  return ALL_SQL_TYPES.has(type);
+  return ALL_SQL_TYPES.has(type) || isRegisteredSqlDriver(type);
 }
 
 /**
  * Check if a database type is supported (SQL or MongoDB)
  */
 export function isSupportedType(type: string): boolean {
-  return ALL_SUPPORTED_TYPES.has(type);
+  return ALL_SUPPORTED_TYPES.has(type) || isRegisteredSqlDriver(type);
 }
 
 // =============================================================================
