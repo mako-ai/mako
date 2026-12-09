@@ -52,7 +52,33 @@ export const createWebTools = (
         );
         try {
           throwIfAborted(signal);
-          const fetched = await safeFetch(url, { signal });
+          let fetched = await safeFetch(url, { signal });
+          // Follow HTML `<meta http-equiv="refresh" content="0; url=...">`
+          // redirect stubs (e.g. static docs sites like duckdb.org) up to 2 hops,
+          // always routing through safeFetch to preserve SSRF guards.
+          for (let hop = 0; hop < 2; hop++) {
+            if (
+              !fetched.contentType.toLowerCase().includes("text/html") ||
+              fetched.body.length > 8_192
+            ) {
+              break;
+            }
+            const html = fetched.body.toString("utf8");
+            const metaMatch = html.match(
+              /<meta\s+[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*content\s*=\s*["'][^"']*url\s*=\s*([^"'\s>]+)[^"']*["']/i,
+            );
+            const target = metaMatch?.[1]?.trim();
+            if (!target) break;
+            let resolved: string;
+            try {
+              resolved = new URL(target, fetched.url).toString();
+            } catch {
+              break;
+            }
+            if (resolved === fetched.url) break;
+            throwIfAborted(signal);
+            fetched = await safeFetch(resolved, { signal });
+          }
           throwIfAborted(signal);
           const extracted = await extractReadable(
             fetched.body,

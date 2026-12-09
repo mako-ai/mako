@@ -253,6 +253,25 @@ export async function inspectMongoCollectionImpl(
 
         const sampleDocuments = Array.isArray(result.data) ? result.data : [];
 
+        // Distinguish a genuinely empty collection from a nonexistent one so
+        // callers never mistake a typo or wrong database for an empty table.
+        if (sampleDocuments.length === 0) {
+          const connection = await databaseConnectionService.getConnection(
+            database as unknown as Parameters<
+              typeof databaseConnectionService.getConnection
+            >[0],
+          );
+          const matching = await connection
+            .db(databaseName)
+            .listCollections({ name: collectionName })
+            .toArray();
+          if (matching.length === 0) {
+            throw new Error(
+              `Collection '${collectionName}' not found in database '${databaseName}'.`,
+            );
+          }
+        }
+
         const fieldTypeMap: Record<string, Set<string>> = {};
         for (const doc of sampleDocuments) {
           for (const [field, value] of Object.entries(doc)) {

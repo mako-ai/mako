@@ -37,6 +37,19 @@ const connectionIdSchema = z.object({
 const connectionAndDbSchema = z.object({
   connectionId: z.string().describe("The connection ID"),
   database: z.string().describe("The database/dataset name"),
+  schema: z
+    .string()
+    .optional()
+    .describe(
+      "Optional schema filter (e.g. 'public' for Postgres). By default Postgres excludes internal pg_catalog/information_schema/_timescaledb_* schemas.",
+    ),
+  limit: z
+    .number()
+    .int()
+    .positive()
+    .max(5000)
+    .optional()
+    .describe("Optional maximum number of tables to return."),
 });
 
 const inspectTableSchema = z.object({
@@ -110,21 +123,45 @@ export const createUnifiedDiscoveryTools = (
         "Postgres names may be schema-prefixed ('analytics.events'). For " +
         "Cloudflare D1 pass the UUID from list_databases 'id' as database.",
       inputSchema: connectionAndDbSchema,
-      execute: async ({ connectionId, database }) => {
+      execute: async ({ connectionId, database, schema, limit }) => {
         try {
-          return (await isMongoConnection(connectionId, workspaceId))
-            ? await listMongoCollectionsImpl(
-                connectionId,
-                database,
-                workspaceId,
-                toolExecutionContext,
-              )
-            : await listSqlTablesImpl(
-                connectionId,
-                database,
-                workspaceId,
-                toolExecutionContext,
-              );
+          if (await isMongoConnection(connectionId, workspaceId)) {
+            const cols = await listMongoCollectionsImpl(
+              connectionId,
+              database,
+              workspaceId,
+              toolExecutionContext,
+            );
+            if (limit) {
+              const page = cols.slice(0, limit);
+              return {
+                tables: page,
+                count: page.length,
+                totalCount: cols.length,
+                truncated: cols.length > limit,
+              };
+            }
+            return cols;
+          }
+          const fetchLimit = limit ? limit + 1 : undefined;
+          const tables = await listSqlTablesImpl(
+            connectionId,
+            database,
+            workspaceId,
+            toolExecutionContext,
+            { schema, limit: fetchLimit },
+          );
+          if (limit) {
+            const truncated = tables.length > limit;
+            const page = truncated ? tables.slice(0, limit) : tables;
+            return {
+              tables: page,
+              count: page.length,
+              truncated,
+              ...(truncated ? {} : { totalCount: page.length }),
+            };
+          }
+          return tables;
         } catch (error) {
           return {
             success: false,
