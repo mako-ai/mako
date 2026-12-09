@@ -89,6 +89,18 @@ return <OrdersTable rows={data ?? []} />;
 
 A binding can pin a workspace [dbt project](/transforms/) via `-- dbt_project: <id>` front matter for environment-aware schemas.
 
+### Refresh tiers
+
+Each binding has a refresh tier that controls how eagerly Mako rebuilds it in the background: `critical`, `standard` (the default) or `low`. Declare it per binding with `-- tier: critical | standard | low` front matter, or set an app-wide default with `refreshTier` (alias `refresh_tier`) in `mako.json`. The binding's own tier wins over the app default, which wins over `standard`. Values are case-insensitive and an invalid value is ignored, so it never breaks a build. Changing a tier does not invalidate the binding's artifact.
+
+- **`standard`** — rebuilt on its `-- schedule:` cron, as before.
+- **`critical`** — also watched by a freshness alarm (below).
+- **`low`** — skipped by the 15-minute background scheduler. Mako refreshes it in the background when someone opens the app, at most once per cooldown (`APPS_LOW_TIER_ON_OPEN_COOLDOWN_MINUTES`, default `60`). A binding whose last attempt, failed or not, was under 5 minutes ago is not queued again, so a broken query is not re-run on every page load.
+
+Every BigQuery job a binding runs carries a `mako_tier` label (alongside `mako_app_id`, `mako_binding` and `mako_workspace`), so cost by tier can be read from `INFORMATION_SCHEMA.JOBS`.
+
+**Critical freshness alarm.** Every 15 minutes Mako checks each `critical` scheduled binding. A binding is stale when its artifact is older than `max(APPS_CRITICAL_FRESHNESS_MAX_AGE_MINUTES, cron cadence + APPS_CRITICAL_FRESHNESS_GRACE_MINUTES)` (defaults `75` and `35` minutes), or, for a binding with a valid cron, when it missed its most recent scheduled run by more than the grace. So a business-hours cron such as `45 7-19 * * *` does not alert overnight. The alarm also catches a run that never began: once `APPS_CRITICAL_FRESHNESS_START_GRACE_MINUTES` (default `15`) have passed since a scheduled run, a binding whose latest run errored alerts immediately, and a binding that never started alerts as `not_started` (a dead scheduler or stuck queue). The `not_started` check needs Valkey (`REDIS_URL`) and is skipped for an app while any of its due bindings has started, since bindings are staggered. Without Valkey only the finish-deadline check applies. Stale bindings are logged as `Critical app binding stale` and, if `APPS_FRESHNESS_ALERT_WEBHOOK_URL` is set, posted to that webhook (5 s timeout), at most once per binding per `APPS_FRESHNESS_ALERT_COOLDOWN_MINUTES` (default `60`). The cooldown is shared across API replicas through Valkey, and falls back to per-process memory when Valkey is unset.
+
 ## House Style: `@makoai/app-sdk/ui`
 
 Importing the SDK injects Mako's theme tokens (stone palette, warm `--canvas`, `--brand`, `--positive` / `--warning` / `--negative`, `--chart-1`…`--chart-5`; light and dark). Style with those names and the app follows the house palette for free. To re-theme, override a single token in your own stylesheet rather than pasting the whole token block.
