@@ -908,7 +908,8 @@ async function inspectTableInner(
         name: String(row.column_name ?? ""),
         types: [String(row.data_type ?? "unknown")],
         nullable: String(row.is_nullable ?? "").toUpperCase() === "YES",
-        defaultValue: row.column_default as string | undefined,
+        defaultValue:
+          row.column_default != null ? String(row.column_default) : undefined,
       }),
     );
 
@@ -954,8 +955,10 @@ async function inspectTableInner(
           row.null !== undefined
             ? String(row.null).toUpperCase() === "YES"
             : Boolean(row.is_nullable ?? true),
-        defaultValue: (row.default ?? row.column_default ?? undefined) as
-          string | undefined,
+        defaultValue:
+          (row.default ?? row.column_default) != null
+            ? String(row.default ?? row.column_default)
+            : undefined,
       }),
     );
 
@@ -1173,11 +1176,35 @@ async function inspectTableInner(
     (warehouseDescriptions
       ? await warehouseDescriptions().catch(() => null)
       : null);
+  let canonicalEntityName = tableName;
+  if (dialect === "trino") {
+    const withoutCatalog =
+      tableName.startsWith(`${databaseName}.`) &&
+      tableName.indexOf(".", databaseName.length + 1) > 0
+        ? tableName.slice(databaseName.length + 1)
+        : tableName;
+    canonicalEntityName = withoutCatalog.includes(".")
+      ? `${databaseName}.${withoutCatalog}`
+      : `${databaseName}.default.${withoutCatalog}`;
+  } else if (dialect === "duckdb") {
+    const normalizedSchema = databaseName.startsWith("lake.")
+      ? databaseName.slice("lake.".length)
+      : databaseName;
+    let normalizedTable = tableName;
+    if (normalizedTable.startsWith(`lake.${normalizedSchema}.`)) {
+      normalizedTable = normalizedTable.slice(
+        `lake.${normalizedSchema}.`.length,
+      );
+    } else if (normalizedTable.startsWith(`${normalizedSchema}.`)) {
+      normalizedTable = normalizedTable.slice(`${normalizedSchema}.`.length);
+    }
+    canonicalEntityName = `lake.${normalizedSchema}.${normalizedTable}`;
+  }
   return withDescriptions(
     {
       sqlDialect: dialect,
       entityKind,
-      entityName: tableName,
+      entityName: canonicalEntityName,
       database: databaseName,
       fields: columns,
       samples: sampleTable.table,
@@ -1320,7 +1347,14 @@ export async function resolveSqlQueryTarget(
   }
 
   let options: SqlQueryTarget["options"] = {};
-  if ((dialect === "postgresql" || dialect === "mysql") && databaseName) {
+  if (
+    (dialect === "postgresql" ||
+      dialect === "mysql" ||
+      dialect === "clickhouse" ||
+      dialect === "trino" ||
+      dialect === "duckdb") &&
+    databaseName
+  ) {
     options = { databaseName };
   } else if (dialect === "sqlite" && databaseName) {
     options = { databaseId: databaseName };

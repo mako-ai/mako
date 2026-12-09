@@ -240,15 +240,38 @@ export class ClickHouseEngine implements QueryEngine {
     query: DatabaseQuery,
     options?: QueryExecuteOptions,
   ): Promise<QueryResult> {
-    // JSONEachRow: json() is the row array.
+    // JSON format returns `{ meta: [{ name, type }], data: [...] }` so callers
+    // get column types alongside rows (matching Trino and DuckDB). Fall back
+    // cleanly if a test stub returns a bare row array (JSONEachRow shape).
     const result = await this.runQuery(
       database,
       query,
       options,
-      async rs => (await rs.json()) as unknown[],
+      async rs => {
+        const raw = (await rs.json()) as
+          | unknown[]
+          | {
+              meta?: Array<{ name: string; type: string }>;
+              data?: unknown[];
+            };
+        if (Array.isArray(raw)) {
+          return { data: raw, fields: undefined };
+        }
+        const data = Array.isArray(raw?.data) ? raw.data : [];
+        const fields = Array.isArray(raw?.meta)
+          ? raw.meta.map(col => ({ name: col.name, type: col.type }))
+          : undefined;
+        return { data, fields };
+      },
+      "JSON",
     );
     if (!result.success) return result;
-    return { success: true, data: result.value, rowCount: result.value.length };
+    return {
+      success: true,
+      data: result.value.data,
+      rowCount: result.value.data.length,
+      ...(result.value.fields ? { fields: result.value.fields } : {}),
+    };
   }
 
   /**
@@ -298,6 +321,7 @@ export class ClickHouseEngine implements QueryEngine {
     query: DatabaseQuery,
     options: QueryExecuteOptions | undefined,
     read: (resultSet: ClickHouseResultSet) => Promise<T>,
+    format: "JSON" | "JSONEachRow" = "JSONEachRow",
   ): Promise<{ success: true; value: T } | { success: false; error: string }> {
     const executionId = options?.executionId;
     const signal = options?.signal;
@@ -349,7 +373,7 @@ export class ClickHouseEngine implements QueryEngine {
         // query_id makes the query cancellable (KILL QUERY).
         const resultSet = await client.query({
           query: query as string,
-          format: "JSONEachRow",
+          format,
           query_id: queryId,
           clickhouse_settings: {
             // Allow query to be cancelled
