@@ -23,6 +23,7 @@ import {
   mintMcpAccessTokenForUser,
   refreshAccessToken,
   registerOAuthClient,
+  resetMcpRefreshGraceCacheForTests,
   revokeMcpConnection,
   revokeMcpGrantsForMember,
   validateMcpAccessToken,
@@ -44,6 +45,7 @@ beforeAll(async () => {
 beforeEach(async () => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+  resetMcpRefreshGraceCacheForTests();
   await pgh.reset();
   USER_UUID = (await ensureTestUser(pgh.db, { id: "user" })).id;
   WS = (await ensureTestWorkspace(pgh.db)).id;
@@ -119,7 +121,8 @@ it.each(["Mako CLI", "External MCP client"])(
     );
     expect(stored?.id).toEqual(original?.id);
     expect(stored?.createdAt).toEqual(original?.createdAt);
-    // The consumed token is dead.
+    // Once the 60 s concurrent-refresh grace window passes, the consumed token is dead.
+    vi.setSystemTime(new Date(Date.now() + 61_000));
     await expect(
       refreshAccessToken({
         clientId: grant.clientId,
@@ -223,24 +226,29 @@ it("a wrong client or failed rotation leaves the original grant usable", async (
   ).resolves.toHaveProperty("accessToken");
 });
 
-it("only one concurrent caller may consume a refresh token", async () => {
-  const grant = await authorize();
-  const attempts = await Promise.allSettled(
-    Array.from({ length: 2 }, () =>
-      refreshAccessToken({
-        clientId: grant.clientId,
-        refreshToken: grant.refreshToken,
-      }),
-    ),
-  );
-  expect(attempts.filter(result => result.status === "fulfilled")).toHaveLength(
-    1,
-  );
-  expect(attempts.filter(result => result.status === "rejected")).toHaveLength(
-    1,
-  );
-  const [{ n }] = await pgh.db.select({ n: count() }).from(mcpOAuthTokens);
-  expect(n).toBe(1);
+it("only one concurrent caller may consume a refresh token when grace is disabled", async () => {
+  vi.stubEnv("MCP_REFRESH_GRACE_SECONDS", "0");
+  try {
+    const grant = await authorize();
+    const attempts = await Promise.allSettled(
+      Array.from({ length: 2 }, () =>
+        refreshAccessToken({
+          clientId: grant.clientId,
+          refreshToken: grant.refreshToken,
+        }),
+      ),
+    );
+    expect(
+      attempts.filter(result => result.status === "fulfilled"),
+    ).toHaveLength(1);
+    expect(
+      attempts.filter(result => result.status === "rejected"),
+    ).toHaveLength(1);
+    const [{ n }] = await pgh.db.select({ n: count() }).from(mcpOAuthTokens);
+    expect(n).toBe(1);
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });
 
 it("persistent grants stay live while expired ones and ACP grants keep their dates", async () => {
@@ -358,4 +366,114 @@ it("workspaceService.removeMember revokes the member's MCP grants and API keys",
   expect((await workspaceRepo.listApiKeys(WS)).map(k => k.name)).toEqual([
     "theirs",
   ]);
+});
+
+it("18 parallel refreshes on the same refresh token all receive the same rotated pair", async () => {
+  const grant = await authorize();
+  const results = await Promise.all(
+    Array.from({ length: 18 }, () =>
+      refreshAccessToken({
+        clientId: grant.clientId,
+        refreshToken: grant.refreshToken,
+      }),
+    ),
+  );
+
+  expect(results).toHaveLength(18);
+  const first = results[0];
+  expect(first.accessToken).not.toBe(grant.accessToken);
+  expect(first.refreshToken).not.toBe(grant.refreshToken);
+  for (const r of results) {
+    expect(r.accessToken).toBe(first.accessToken);
+    expect(r.refreshToken).toBe(first.refreshToken);
+  }
+  expect(await validateMcpAccessToken(first.accessToken)).not.toBeNull();
+
+  // The rotated refresh token can advance cleanly to generation 3.
+  const gen3 = await refreshAccessToken({
+    clientId: grant.clientId,
+    refreshToken: first.refreshToken,
+  });
+  expect(gen3.accessToken).not.toBe(first.accessToken);
+  expect(await validateMcpAccessToken(gen3.accessToken)).not.toBeNull();
+});
+
+it("grace window accepts 1 generation back for same client only, and rejects 2+ generations and revoked grants", async () => {
+  const grant = await authorize();
+  const other = await authorize();
+
+  // Rotate gen 1 -> gen 2
+  const gen2 = await refreshAccessToken({
+    clientId: grant.clientId,
+    refreshToken: grant.refreshToken,
+  });
+
+  // Wrong clientId presenting gen 1 is rejected even inside grace window.
+  await expect(
+    refreshAccessToken({
+      clientId: other.clientId,
+      refreshToken: grant.refreshToken,
+    }),
+  ).rejects.toThrow("invalid_grant");
+
+  // Same clientId presenting gen 1 inside grace window receives gen 2.
+  const replay = await refreshAccessToken({
+    clientId: grant.clientId,
+    refreshToken: grant.refreshToken,
+  });
+  expect(replay.accessToken).toBe(gen2.accessToken);
+  expect(replay.refreshToken).toBe(gen2.refreshToken);
+
+  // Rotate gen 2 -> gen 3: gen 1 is now 2 generations back and must fail immediately.
+  const gen3 = await refreshAccessToken({
+    clientId: grant.clientId,
+    refreshToken: gen2.refreshToken,
+  });
+  await expect(
+    refreshAccessToken({
+      clientId: grant.clientId,
+      refreshToken: grant.refreshToken,
+    }),
+  ).rejects.toThrow("invalid_grant");
+
+  // Revoking the grant immediately invalidates gen 2 even inside the 60 s grace window.
+  await revokeMcpConnection({
+    workspaceId: WS,
+    clientId: grant.clientId,
+    userId: USER_UUID,
+  });
+  await expect(
+    refreshAccessToken({
+      clientId: grant.clientId,
+      refreshToken: gen2.refreshToken,
+    }),
+  ).rejects.toThrow("invalid_grant");
+  expect(await validateMcpAccessToken(gen3.accessToken)).toBeNull();
+});
+
+it("rejects previous refresh token once the 60 s grace window elapses", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-12-09T13:00:00Z"));
+  const grant = await authorize();
+  const gen2 = await refreshAccessToken({
+    clientId: grant.clientId,
+    refreshToken: grant.refreshToken,
+  });
+
+  // At +59 s: still inside grace window.
+  vi.setSystemTime(new Date("2026-12-09T13:00:59Z"));
+  const stillOk = await refreshAccessToken({
+    clientId: grant.clientId,
+    refreshToken: grant.refreshToken,
+  });
+  expect(stillOk.accessToken).toBe(gen2.accessToken);
+
+  // At +61 s: past 60 s grace window -> rejected with invalid_grant.
+  vi.setSystemTime(new Date("2026-12-09T13:01:01Z"));
+  await expect(
+    refreshAccessToken({
+      clientId: grant.clientId,
+      refreshToken: grant.refreshToken,
+    }),
+  ).rejects.toThrow("invalid_grant");
 });

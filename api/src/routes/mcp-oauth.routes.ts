@@ -21,6 +21,7 @@ import { sessionManager } from "../auth/session";
 import {
   ACP_MCP_CLIENT_ID,
   MCP_OAUTH_SCOPES,
+  McpOAuthGrantError,
   createAuthorizationCode,
   exchangeAuthorizationCode,
   getOAuthClient,
@@ -539,13 +540,26 @@ mcpOAuthRoutes.post("/token", async c => {
       400,
     );
   } catch (error) {
+    if (error instanceof McpOAuthGrantError) {
+      return c.json(
+        {
+          error: "invalid_grant",
+          error_description: error.message,
+        },
+        400,
+      );
+    }
+    logger.error("MCP OAuth token endpoint failed", {
+      grantType,
+      clientId,
+      error: error instanceof Error ? error.message : String(error),
+    });
     return c.json(
       {
-        error: "invalid_grant",
-        error_description:
-          error instanceof Error ? error.message : "token exchange failed",
+        error: "temporarily_unavailable",
+        error_description: "Temporary token service error; please retry",
       },
-      400,
+      503,
     );
   }
 });

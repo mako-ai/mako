@@ -11,7 +11,11 @@
  * beyond what was consented, and refresh tokens expire after an idle period.
  */
 import * as crypto from "crypto";
+import Redis from "ioredis";
 
+import { loggers } from "../logging";
+import { BoundedMap } from "../utils/bounded-map";
+import { BASE_REDIS_OPTIONS } from "../utils/redis";
 import {
   workspaceRepo,
   type McpConnectionSummary,
@@ -33,6 +37,183 @@ const ACCESS_TOKEN_TTL_MS = 8 * 60 * 60 * 1000;
 // Session-minted Desktop ACP grants expire 30 days after minting, fixed.
 const ACP_GRANT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_REFRESH_GRACE_SECONDS = 60;
+const GRACE_CACHE_MAX_ENTRIES = 10_000;
+const GRACE_RACE_RETRY_DELAYS_MS = [50, 50, 50];
+
+const logger = loggers.auth();
+
+/**
+ * OAuth 2.1 `invalid_grant` error (caller's code or refresh token is invalid,
+ * expired, revoked, or mismatched). Routes map this to HTTP 400 `invalid_grant`,
+ * while unexpected infrastructure errors (e.g. transient DB failures during a
+ * rollout) map to HTTP 503 `temporarily_unavailable` so clients retry instead
+ * of deleting their stored credentials.
+ */
+export class McpOAuthGrantError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "McpOAuthGrantError";
+  }
+}
+
+/**
+ * Bounded grace window for concurrent multi-process refresh on the same
+ * `(clientId, refreshToken)` (e.g. multiple IDE/CLI tabs sharing one token
+ * file). Within this window, replaying the previous refresh token (1 generation
+ * back only, same client only, while the rotated token is still live and
+ * unrevoked in Postgres) returns the already-rotated pair instead of stranding
+ * sibling processes with `invalid_grant`.
+ *
+ * `MCP_REFRESH_GRACE_SECONDS` overrides the 60 s default; `0` disables grace.
+ */
+export function refreshGraceTtlMs(): number {
+  const raw = process.env.MCP_REFRESH_GRACE_SECONDS;
+  const seconds =
+    raw === undefined || raw === ""
+      ? DEFAULT_REFRESH_GRACE_SECONDS
+      : Number(raw);
+  if (!Number.isFinite(seconds) || seconds < 0) {
+    return DEFAULT_REFRESH_GRACE_SECONDS * 1000;
+  }
+  return Math.floor(seconds * 1000);
+}
+
+interface RefreshGraceCache {
+  get(key: string): Promise<string | null>;
+  set(key: string, value: string, ttlSeconds: number): Promise<void>;
+}
+
+function createMemoryRefreshGraceCache(): RefreshGraceCache {
+  const map = new BoundedMap<string, { value: string; expiresAt: number }>({
+    maxEntries: GRACE_CACHE_MAX_ENTRIES,
+  });
+  return {
+    async get(key) {
+      const entry = map.get(key);
+      if (!entry) return null;
+      if (Date.now() >= entry.expiresAt) {
+        map.delete(key);
+        return null;
+      }
+      return entry.value;
+    },
+    async set(key, value, ttlSeconds) {
+      map.set(key, { value, expiresAt: Date.now() + ttlSeconds * 1000 });
+    },
+  };
+}
+
+function createRedisRefreshGraceCache(url: string): RefreshGraceCache {
+  const redis = new Redis(url, {
+    ...BASE_REDIS_OPTIONS,
+    maxRetriesPerRequest: 1,
+    enableOfflineQueue: false,
+    connectTimeout: 2000,
+  });
+  redis.on("error", error =>
+    logger.warn("MCP OAuth refresh grace redis error", {
+      error: error instanceof Error ? error.message : String(error),
+    }),
+  );
+  const fallback = createMemoryRefreshGraceCache();
+  return {
+    async get(key) {
+      try {
+        return await redis.get(key);
+      } catch {
+        return fallback.get(key);
+      }
+    },
+    async set(key, value, ttlSeconds) {
+      try {
+        await redis.set(key, value, "EX", ttlSeconds);
+      } catch {
+        await fallback.set(key, value, ttlSeconds);
+      }
+    },
+  };
+}
+
+let sharedGraceCache: RefreshGraceCache | null = null;
+function getRefreshGraceCache(): RefreshGraceCache {
+  if (!sharedGraceCache) {
+    sharedGraceCache = process.env.REDIS_URL
+      ? createRedisRefreshGraceCache(process.env.REDIS_URL)
+      : createMemoryRefreshGraceCache();
+  }
+  return sharedGraceCache;
+}
+
+/** Test seam: drop the singleton grace cache so each test starts clean. */
+export function resetMcpRefreshGraceCacheForTests(): void {
+  sharedGraceCache = null;
+}
+
+interface CachedRotatedGrant {
+  accessToken: string;
+  refreshToken: string;
+  graceUntilMs: number;
+}
+
+function graceCacheKey(clientId: string, oldRefreshToken: string): string {
+  return `mcp:oauth:refresh-grace:${sha256(`${clientId}:${oldRefreshToken}`)}`;
+}
+
+/**
+ * Encrypt the rotated token pair with `sha256(oldRefreshToken)` as the
+ * AES-256-GCM key and `clientId` as AAD. Even a full Valkey dump cannot
+ * recover the rotated tokens without already possessing `oldRefreshToken`.
+ */
+function sealGracePayload(
+  clientId: string,
+  oldRefreshToken: string,
+  payload: CachedRotatedGrant,
+): string {
+  const key = crypto.createHash("sha256").update(oldRefreshToken).digest();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  cipher.setAAD(Buffer.from(clientId, "utf8"));
+  const ciphertext = Buffer.concat([
+    cipher.update(JSON.stringify(payload), "utf8"),
+    cipher.final(),
+  ]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString("base64url")}.${tag.toString("base64url")}.${ciphertext.toString("base64url")}`;
+}
+
+function openGracePayload(
+  clientId: string,
+  oldRefreshToken: string,
+  sealed: string,
+): CachedRotatedGrant | null {
+  const parts = sealed.split(".");
+  if (parts.length !== 3) return null;
+  try {
+    const key = crypto.createHash("sha256").update(oldRefreshToken).digest();
+    const iv = Buffer.from(parts[0], "base64url");
+    const tag = Buffer.from(parts[1], "base64url");
+    const ciphertext = Buffer.from(parts[2], "base64url");
+    const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAAD(Buffer.from(clientId, "utf8"));
+    decipher.setAuthTag(tag);
+    const plain = Buffer.concat([
+      decipher.update(ciphertext),
+      decipher.final(),
+    ]).toString("utf8");
+    const parsed = JSON.parse(plain) as Partial<CachedRotatedGrant>;
+    if (
+      typeof parsed.accessToken !== "string" ||
+      typeof parsed.refreshToken !== "string" ||
+      typeof parsed.graceUntilMs !== "number"
+    ) {
+      return null;
+    }
+    return parsed as CachedRotatedGrant;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Idle lifetime of a browser-authorized refresh token, SLIDING: every refresh
@@ -263,16 +444,18 @@ export async function exchangeAuthorizationCode(input: {
   // Atomically claim the code so a replayed request can never win the race.
   const record = await workspaceRepo.redeemMcpCodeOnce(sha256(input.code));
   if (!record) {
-    throw new Error("invalid_grant: unknown or expired code");
+    throw new McpOAuthGrantError("invalid_grant: unknown or expired code");
   }
   if (record.clientId !== input.clientId) {
-    throw new Error("invalid_grant: code was issued to a different client");
+    throw new McpOAuthGrantError(
+      "invalid_grant: code was issued to a different client",
+    );
   }
   if (input.redirectUri && record.redirectUri !== input.redirectUri) {
-    throw new Error("invalid_grant: redirect_uri mismatch");
+    throw new McpOAuthGrantError("invalid_grant: redirect_uri mismatch");
   }
   if (!verifyPkce(input.codeVerifier, record.codeChallenge)) {
-    throw new Error("invalid_grant: PKCE verification failed");
+    throw new McpOAuthGrantError("invalid_grant: PKCE verification failed");
   }
   return issueTokens({
     clientId: record.clientId,
@@ -287,11 +470,14 @@ export async function refreshAccessToken(input: {
   clientId: string;
 }): Promise<IssuedTokens> {
   if (input.clientId === ACP_MCP_CLIENT_ID) {
-    throw new Error("invalid_grant: session-minted tokens cannot be refreshed");
+    throw new McpOAuthGrantError(
+      "invalid_grant: session-minted tokens cannot be refreshed",
+    );
   }
   const accessToken = randomToken(MCP_ACCESS_TOKEN_PREFIX);
   const refreshToken = randomToken(MCP_REFRESH_TOKEN_PREFIX);
   const idle = refreshIdleTtlMs();
+  const graceMs = refreshGraceTtlMs();
   const now = new Date();
   const record = await workspaceRepo.rotateMcpRefreshToken({
     currentRefreshTokenHash: sha256(input.refreshToken),
@@ -303,16 +489,72 @@ export async function refreshAccessToken(input: {
     stripScopes: INTERNAL_WORKSPACE_API_KEY_SCOPES,
     now,
   });
-  if (!record) {
-    throw new Error("invalid_grant: unknown or expired token");
+  if (record) {
+    if (graceMs > 0) {
+      const sealed = sealGracePayload(input.clientId, input.refreshToken, {
+        accessToken,
+        refreshToken,
+        graceUntilMs: now.getTime() + graceMs,
+      });
+      await getRefreshGraceCache().set(
+        graceCacheKey(input.clientId, input.refreshToken),
+        sealed,
+        Math.max(1, Math.ceil(graceMs / 1000)),
+      );
+    }
+    return {
+      accessToken,
+      refreshToken,
+      expiresInSeconds: Math.floor(ACCESS_TOKEN_TTL_MS / 1000),
+      scopes: record.scopes,
+      agentSessionId: record.agentSessionId,
+    };
   }
-  return {
-    accessToken,
-    refreshToken,
-    expiresInSeconds: Math.floor(ACCESS_TOKEN_TTL_MS / 1000),
-    scopes: record.scopes,
-    agentSessionId: record.agentSessionId,
-  };
+
+  // Concurrent multi-process refresh grace: if another process sharing this
+  // credential rotated `input.refreshToken` within `graceMs`, return the
+  // already-rotated pair — strictly 1 generation back, same clientId, and only
+  // while that rotated token is still live and unrevoked in Postgres.
+  if (graceMs > 0) {
+    const cache = getRefreshGraceCache();
+    const key = graceCacheKey(input.clientId, input.refreshToken);
+    let sealed = await cache.get(key);
+    for (const delayMs of GRACE_RACE_RETRY_DELAYS_MS) {
+      if (sealed) break;
+      await new Promise(resolve => setTimeout(resolve, delayMs));
+      sealed = await cache.get(key);
+    }
+    if (sealed) {
+      const cached = openGracePayload(
+        input.clientId,
+        input.refreshToken,
+        sealed,
+      );
+      const checkNow = new Date();
+      if (cached && checkNow.getTime() < cached.graceUntilMs) {
+        const live = await workspaceRepo.findValidMcpTokenByAccessHash(
+          sha256(cached.accessToken),
+          checkNow,
+        );
+        if (live && live.clientId === input.clientId) {
+          return {
+            accessToken: cached.accessToken,
+            refreshToken: cached.refreshToken,
+            expiresInSeconds: Math.max(
+              1,
+              Math.floor(
+                (live.accessExpiresAt.getTime() - checkNow.getTime()) / 1000,
+              ),
+            ),
+            scopes: live.scopes,
+            agentSessionId: live.agentSessionId,
+          };
+        }
+      }
+    }
+  }
+
+  throw new McpOAuthGrantError("invalid_grant: unknown or expired token");
 }
 
 export async function listMcpConnections(
