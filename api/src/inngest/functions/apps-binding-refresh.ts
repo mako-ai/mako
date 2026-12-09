@@ -108,6 +108,8 @@ export interface MaterializeEventData {
   release?: number;
   /** The one retry of a scheduled build the warehouse ran out of resources on. */
   resourceRetry?: boolean;
+  /** The one delayed re-check of a scheduled build skipped as upstream_unchanged. */
+  freshnessRecheck?: boolean;
   /** Why this background refresh was queued (`open_refresh` for `low` tier). */
   trigger?: "schedule" | "open_refresh";
 }
@@ -374,6 +376,63 @@ async function afterPublishRebuildFailed(
 export const RESOURCE_RETRY_DELAY_MS = 10 * 60 * 1000;
 
 /**
+ * Wait before the one delayed re-check of a scheduled build skipped because
+ * upstream BigQuery tables had not changed yet (e.g. a late upstream dbt run).
+ */
+export const FRESHNESS_RECHECK_DELAY_MS = 60 * 60 * 1000;
+
+/**
+ * Queue a single delayed freshness re-check only when the binding's next
+ * scheduled cron occurrence is further away than `FRESHNESS_RECHECK_DELAY_MS`
+ * (e.g. daily or multi-hour bindings). Frequent bindings (<= 60m) will already
+ * re-check on their next cron tick.
+ */
+export function shouldQueueFreshnessRecheck(
+  binding: Pick<AppBinding, "schedule" | "timezone">,
+  data: Pick<MaterializeEventData, "freshnessRecheck" | "trigger">,
+  now: Date = new Date(),
+): boolean {
+  if (data.freshnessRecheck || data.trigger === "open_refresh") return false;
+  if (!binding.schedule) return false;
+  try {
+    const nextRun = nextCronRunAt(binding.schedule, {
+      timezone: binding.timezone,
+      from: now,
+    });
+    return nextRun.getTime() - now.getTime() > FRESHNESS_RECHECK_DELAY_MS;
+  } catch {
+    return false;
+  }
+}
+
+async function queueFreshnessRecheck(
+  data: MaterializeEventData,
+): Promise<void> {
+  const now = Date.now();
+  try {
+    await inngest.send({
+      id: `binding-freshness-recheck-${data.key}-${Math.floor(now / 60_000)}`,
+      name: APPS_BINDING_MATERIALIZE_EVENT,
+      data: {
+        workspaceId: data.workspaceId,
+        projectId: data.projectId,
+        binding: data.binding,
+        key: data.key,
+        freshnessRecheck: true,
+        ...(data.trigger ? { trigger: data.trigger } : {}),
+      } satisfies MaterializeEventData,
+      ts: now + FRESHNESS_RECHECK_DELAY_MS,
+    });
+  } catch (sendError) {
+    log.warn("Could not queue a binding freshness re-check", {
+      projectId: data.projectId,
+      binding: data.binding,
+      error: sendError instanceof Error ? sendError.message : String(sendError),
+    });
+  }
+}
+
+/**
  * A scheduled build failed on warehouse memory, slots or time. Queue it once
  * more in 10 minutes. Without this the binding waits for its next cron run,
  * up to a day of stale data. The retry itself never queues another.
@@ -454,6 +513,14 @@ async function isResourceRetryMoot(
 }
 
 /**
+ * Is a delayed freshness re-check moot? Only when a build or error landed
+ * after the `upstream_unchanged` skip that queued it.
+ */
+function isFreshnessRecheckMoot(state: AppBindingStateDoc | null): boolean {
+  return state?.history?.[0]?.status !== "skipped";
+}
+
+/**
  * One binding build from an event. A scheduled event is judged by the
  * binding's scheduler state and artifact. An after-publish event is judged by
  * the artifact's write time, because scheduler state is per binding name and a
@@ -506,9 +573,11 @@ export async function runBindingMaterializeEvent(
             name,
             data.workspaceId || undefined,
           )
-        : isOpenRefresh
-          ? false
-          : await isScheduledBuildMoot(projectId, binding, bindingState);
+        : data.freshnessRecheck
+          ? isFreshnessRecheckMoot(bindingState)
+          : isOpenRefresh
+            ? false
+            : await isScheduledBuildMoot(projectId, binding, bindingState);
     if (moot) return { skipped: "not-due" };
     // Smart-refresh no-op gate for scheduled builds (never skips afterPublish
     // or resourceRetry): if every upstream BigQuery base table is unchanged
@@ -543,6 +612,9 @@ export async function runBindingMaterializeEvent(
             },
             project.workspaceId.toString(),
           );
+          if (shouldQueueFreshnessRecheck(binding, data)) {
+            await queueFreshnessRecheck(data);
+          }
           return { skipped: "upstream_unchanged" };
         }
       } catch (freshnessError) {

@@ -69,6 +69,7 @@ import { currentQueryLabels } from "../../services/bigquery-labels";
 import {
   AFTER_PUBLISH_MAX_ATTEMPTS,
   APPS_BINDING_MATERIALIZE_EVENT,
+  FRESHNESS_RECHECK_DELAY_MS,
   RESOURCE_RETRY_DELAY_MS,
   requestBindingRefreshes,
   runBindingMaterializeEvent,
@@ -330,6 +331,119 @@ describe("runBindingMaterializeEvent", () => {
       rowCount: 7,
     });
     expect(materializeAppBinding).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("delayed freshness re-check on upstream_unchanged skip", () => {
+  const upstreamUnchanged = {
+    skip: true,
+    reason: "upstream_unchanged",
+    artifactKey: "apps/bindings/warehouse/abc123.parquet",
+    maxLastModifiedAt: new Date("2026-12-08T06:30:16Z"),
+    lastMaterializedAt: new Date("2026-12-08T06:54:32Z"),
+    tables: ["realadvisor-prod.dbt_prod.fct_requalification_base_daily"],
+  };
+
+  it("queues one 60-minute re-check for a daily binding skipped as upstream_unchanged", async () => {
+    state.binding = {
+      name: "sales",
+      connectionId: "warehouse",
+      schedule: "45 6 * * *",
+      timezone: "UTC",
+    };
+    state.freshness = upstreamUnchanged;
+
+    await expect(runBindingMaterializeEvent(scheduled)).resolves.toEqual({
+      skipped: "upstream_unchanged",
+    });
+
+    expect(inngest.send).toHaveBeenCalledTimes(1);
+    const recheck = vi.mocked(inngest.send).mock.calls[0][0] as {
+      id: string;
+      name: string;
+      ts: number;
+      data: Record<string, unknown>;
+    };
+    expect(recheck.name).toBe(APPS_BINDING_MATERIALIZE_EVENT);
+    expect(recheck.id).toMatch(/^binding-freshness-recheck-app:sales-/);
+    expect(recheck.data).toEqual({ ...scheduled, freshnessRecheck: true });
+    expect(recheck.ts).toBeGreaterThanOrEqual(
+      Date.now() + FRESHNESS_RECHECK_DELAY_MS - 1_000,
+    );
+  });
+
+  it("does not queue a re-check when the next cron tick is within 60 minutes", async () => {
+    state.binding = {
+      name: "sales",
+      connectionId: "warehouse",
+      schedule: "55 * * * *",
+      timezone: "UTC",
+    };
+    state.freshness = upstreamUnchanged;
+
+    await expect(runBindingMaterializeEvent(scheduled)).resolves.toEqual({
+      skipped: "upstream_unchanged",
+    });
+    expect(inngest.send).not.toHaveBeenCalled();
+  });
+
+  it("does not queue a re-check for open_refresh triggers", async () => {
+    state.binding = {
+      name: "sales",
+      connectionId: "warehouse",
+      schedule: "45 6 * * *",
+      timezone: "UTC",
+    };
+    state.freshness = upstreamUnchanged;
+
+    await expect(
+      runBindingMaterializeEvent({ ...scheduled, trigger: "open_refresh" }),
+    ).resolves.toEqual({ skipped: "upstream_unchanged" });
+    expect(inngest.send).not.toHaveBeenCalled();
+  });
+
+  it("materializes on the re-check when upstream tables have since updated", async () => {
+    state.binding = {
+      name: "sales",
+      connectionId: "warehouse",
+      schedule: "45 6 * * *",
+      timezone: "UTC",
+    };
+    state.bindingState = { history: [{ at: new Date(), status: "skipped" }] };
+    state.freshness = { skip: false, reason: "upstream_changed" };
+
+    await expect(
+      runBindingMaterializeEvent({ ...scheduled, freshnessRecheck: true }),
+    ).resolves.toEqual({ ok: true, rowCount: 7 });
+    expect(materializeAppBinding).toHaveBeenCalledTimes(1);
+    expect(inngest.send).not.toHaveBeenCalled();
+  });
+
+  it("does not loop when upstream is still unchanged on the re-check", async () => {
+    state.binding = {
+      name: "sales",
+      connectionId: "warehouse",
+      schedule: "45 6 * * *",
+      timezone: "UTC",
+    };
+    state.bindingState = { history: [{ at: new Date(), status: "skipped" }] };
+    state.freshness = upstreamUnchanged;
+
+    await expect(
+      runBindingMaterializeEvent({ ...scheduled, freshnessRecheck: true }),
+    ).resolves.toEqual({ skipped: "upstream_unchanged" });
+    expect(materializeAppBinding).not.toHaveBeenCalled();
+    expect(inngest.send).not.toHaveBeenCalled();
+  });
+
+  it("stands down on the re-check when a build landed in the meantime", async () => {
+    state.bindingState = { history: [{ at: new Date(), status: "ready" }] };
+
+    await expect(
+      runBindingMaterializeEvent({ ...scheduled, freshnessRecheck: true }),
+    ).resolves.toEqual({ skipped: "not-due" });
+    expect(checkBindingFreshness).not.toHaveBeenCalled();
+    expect(materializeAppBinding).not.toHaveBeenCalled();
   });
 });
 
