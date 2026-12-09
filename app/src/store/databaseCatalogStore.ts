@@ -49,6 +49,22 @@ interface CatalogState {
   ) => Promise<DatabaseSchemaResponse | null>;
 }
 
+export const DATABASE_CATALOG_STORE_VERSION = 4;
+
+export function migrateDatabaseCatalogState(
+  persisted: unknown,
+  version: number,
+): Pick<CatalogState, "types" | "schemas"> {
+  if (version < DATABASE_CATALOG_STORE_VERSION) {
+    return { types: null, schemas: {} };
+  }
+  const state = (persisted ?? {}) as Partial<CatalogState>;
+  return {
+    types: state.types ?? null,
+    schemas: state.schemas ?? {},
+  };
+}
+
 export const useDatabaseCatalogStore = create<CatalogState>()(
   persist(
     immer((set, get) => ({
@@ -106,6 +122,16 @@ export const useDatabaseCatalogStore = create<CatalogState>()(
         return null;
       },
     })),
-    { name: "database-catalog-store", version: 3 },
+    {
+      name: "database-catalog-store",
+      // v4: invalidate schemas cached before #1632 added Cloudflare Access
+      // advanced fields to the ClickHouse connection schema.
+      version: DATABASE_CATALOG_STORE_VERSION,
+      // Explicit migrate (zustand otherwise logs an error and drops state on
+      // a version bump).
+      migrate: (persisted, version) =>
+        migrateDatabaseCatalogState(persisted, version) as never,
+      partialize: state => ({ types: state.types, schemas: state.schemas }),
+    },
   ),
 );
