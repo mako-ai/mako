@@ -488,6 +488,7 @@ async function main(): Promise<void> {
     fetch: app.fetch,
     port,
   });
+  httpServer = server;
   // Hono handles ordinary HTTP; a WebSocket upgrade has to be caught on the
   // raw server. This one carries the Apps interactive terminal — bytes
   // between a browser and a PTY in the sandbox. Nothing of the tenant's runs
@@ -547,6 +548,7 @@ async function main(): Promise<void> {
 }
 
 let isShuttingDown = false;
+let httpServer: ReturnType<typeof serve> | null = null;
 
 function terminateProcess(signal: NodeJS.Signals, exitCode: number): void {
   process.exitCode = exitCode;
@@ -588,6 +590,35 @@ async function gracefulShutdown(
 
   let exitCode = forcedExitCode ?? 0;
   try {
+    // Stop accepting new HTTP requests and drain in-flight handlers (e.g.
+    // Inngest webhooks) before closing MongoDB/Postgres so active requests
+    // don't fail with MongoNotConnectedError during rolling deploys.
+    if (httpServer) {
+      logger.info("Draining HTTP server before closing database connections");
+      const srv = httpServer;
+      httpServer = null;
+      await new Promise<void>(resolve => {
+        const timer = setTimeout(() => {
+          logger.warn(
+            "HTTP server drain timeout reached (25s), proceeding with shutdown",
+          );
+          resolve();
+        }, 25_000);
+        timer.unref?.();
+        srv.close(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+        if (
+          "closeIdleConnections" in srv &&
+          typeof srv.closeIdleConnections === "function"
+        ) {
+          srv.closeIdleConnections();
+        }
+      });
+      logger.info("HTTP server drained");
+    }
+
     // Abort any in-flight dbt subprocesses and release their project lane
     // locks while Mongo/Postgres pools are still open, so queued runs don't
     // stall for the 60-minute sweeper timeout during rollouts.
