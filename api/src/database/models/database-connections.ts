@@ -104,6 +104,8 @@ export interface IDatabaseConnection extends Document {
     authSource?: string;
     replicaSet?: string;
     ssl?: boolean;
+    sslCa?: string; // Optional PEM CA certificate (enables rejectUnauthorized: true)
+    sslServername?: string; // Optional TLS SNI / SAN hostname override (verify-full when dialling IP)
     // Cloud SQL Postgres
     instanceConnectionName?: string; // e.g., "my-project:region:instance"
     instance_connection_name?: string; // snake_case variant supported
