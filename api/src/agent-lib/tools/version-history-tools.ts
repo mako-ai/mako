@@ -147,10 +147,16 @@ export const createVersionHistoryTools = (workspaceId: string) => ({
             workspaceId,
             entityId,
           );
-          if (!consoleDoc || !consoleDoc.path) {
+          if (!consoleDoc) {
             return {
               success: false as const,
-              error: `Console ${entityId} not found or has no git path`,
+              error: `Console ${entityId} not found`,
+            };
+          }
+          if (!consoleDoc.path) {
+            return {
+              success: false as const,
+              error: `Console ${entityId} is an unsaved draft and has no git version snapshots yet (save it to a folder first).`,
             };
           }
           const file = await consoleFileVersions(

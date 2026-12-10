@@ -566,6 +566,29 @@ export async function captureScreenshot(
       target.element,
       featureRects,
     );
+    if (quality.likelyBlank) {
+      const resourceEntries = getResourceEntriesSince(resourcesStarted);
+      const memoryAfter = getMemorySnapshot();
+      return {
+        success: false,
+        renderer: "modern-screenshot",
+        target: {
+          requested: target.requestedTarget,
+          resolved: target.resolvedTarget,
+          selector: target.selector,
+          ...domSummary,
+        },
+        scale,
+        importMs: Number(capture.importMs.toFixed(1)),
+        renderMs: Number(capture.renderMs.toFixed(1)),
+        totalMs: Number((now() - totalStarted).toFixed(1)),
+        outputBytes,
+        memoryDeltaBytes: memoryDeltaBytes(memoryBefore, memoryAfter),
+        resourceTiming: summarizeResources(resourceEntries),
+        quality,
+        error: `Captured screenshot is blank (score=${quality.score}, nonWhiteRatio=${quality.nonWhiteRatio}, renderedRegions=${quality.svgCanvasRegions.likelyRenderedCount}/${quality.svgCanvasRegions.expectedCount}). Retry with target="active_tab" or a narrower CSS selector.`,
+      };
+    }
     const filename = buildScreenshotFilename({
       renderer: "modern-screenshot",
       resolvedTarget: target.resolvedTarget,

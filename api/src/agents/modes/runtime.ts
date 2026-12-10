@@ -425,25 +425,30 @@ export function computeActiveTools(
   }
 
   // Token budget: applied to the tail as well, so one bloated connector
-  // schema cannot crowd out the product's own tools. If `base` itself already
-  // exceeds `maxActiveToolTokens`, guarantee headroom for explicitly
-  // `load_tools`-activated tools so `load_tools` can never silently starve.
+  // schema cannot crowd out the product's own tools. Explicitly
+  // `load_tools`-activated tools get dedicated headroom above `baseTokens` so
+  // enabling another mode (e.g. `enable_mode("app")`) or passive preloaded
+  // tools can never silently evict tools the caller just loaded.
   const { tokenWeights, maxActiveToolTokens } = options;
   if (tokenWeights && maxActiveToolTokens) {
     const kept: string[] = [];
     let tokens = 0;
     const baseSet = new Set(base);
+    const loadedSet = new Set(modeState.loadedToolNames);
     let baseTokens = 0;
     for (const name of names) {
       if (baseSet.has(name)) baseTokens += tokenWeights.get(name) ?? 0;
     }
-    const effectiveTokenBudget = Math.max(
+    // Dedicated headroom for explicitly loaded tools only; passive preloaded
+    // and MCP tools remain strictly bounded by `maxActiveToolTokens`.
+    const loadedTokenBudget = Math.max(
       maxActiveToolTokens,
-      baseTokens + Math.min(maxActiveToolTokens, 4_000),
+      baseTokens + Math.min(maxActiveToolTokens, 12_000),
     );
     for (const name of names) {
       const weight = tokenWeights.get(name) ?? 0;
-      if (baseSet.has(name) || tokens + weight <= effectiveTokenBudget) {
+      const cap = loadedSet.has(name) ? loadedTokenBudget : maxActiveToolTokens;
+      if (baseSet.has(name) || tokens + weight <= cap) {
         kept.push(name);
         tokens += weight;
       }

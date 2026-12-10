@@ -644,6 +644,56 @@ async function endToEnd() {
     loadedNearBudget.includes("probe_connection"),
     "explicitly loaded tool must not be starved when base sits just under maxActiveToolTokens (23,900 vs 24,000)",
   );
+
+  // Enabling app mode (pushing baseTokens > 24,000) must not evict a batch of
+  // 7 explicitly loaded tools (~4,900 tokens total), while passive preloaded
+  // tools stay strictly bounded by maxActiveToolTokens.
+  const multiLoaded = [
+    "probe_connection",
+    "call_connection",
+    "inspect_connection",
+    "sql_list_connections",
+    "mongo_list_connections",
+    "list_skills",
+    "search_skills",
+  ];
+  const appAndQueryBase = toolNamesForModes(new Set(["query", "app"]));
+  const multiWeights = new Map<string, number>();
+  for (const name of appAndQueryBase) {
+    multiWeights.set(name, 500); // >> 24,000 total
+  }
+  for (const name of multiLoaded) {
+    multiWeights.set(name, 700); // 4,900 total (> old 4,000 headroom)
+  }
+  multiWeights.set("passive_preloaded_tool", 300);
+  const afterEnableApp = computeActiveTools(
+    {
+      enabledModes: new Set(["query", "app"]),
+      planSubmitted: false,
+      planApproved: false,
+      approvedCapabilityGrants: new Set(),
+      loadedToolNames: multiLoaded,
+    },
+    new Set([...appAndQueryBase, ...multiLoaded, "passive_preloaded_tool"]),
+    undefined,
+    {
+      pagingActive: true,
+      maxActiveTools: 128,
+      maxActiveToolTokens: 24_000,
+      tokenWeights: multiWeights,
+      preloadedToolNames: ["passive_preloaded_tool"],
+    },
+  );
+  for (const name of multiLoaded) {
+    assert.ok(
+      afterEnableApp.includes(name),
+      `loaded tool ${name} must survive enable_mode("app")`,
+    );
+  }
+  assert.ok(
+    !afterEnableApp.includes("passive_preloaded_tool"),
+    "passive preloaded tool must not consume dedicated load_tools headroom",
+  );
 }
 
 // runtime.ts transitively imports the full agent stack (loggers, mongoose

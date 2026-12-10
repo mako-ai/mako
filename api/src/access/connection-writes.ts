@@ -137,6 +137,21 @@ export function isReadOnlyMultiStatement(
 export const MULTI_STATEMENT_NOT_SUPPORTED_ERROR =
   "MULTI_STATEMENT_NOT_SUPPORTED: Multi-statement SQL queries are not supported; run one statement at a time.";
 
+/**
+ * True when a SQL query contains only whitespace and/or comments (e.g.
+ * `-- just a comment`), with no executable statement. Such queries cannot
+ * write anything and should fail with an explicit empty-query error rather
+ * than falling through to write-authorization refusal.
+ */
+export function isEmptySqlQuery(type: string, query: unknown): boolean {
+  if (typeof query !== "string") return false;
+  if (type === "mongodb" || type === "cloudflare-kv") return false;
+  return stripLeadingSqlComments(query.trim()) === "";
+}
+
+export const EMPTY_SQL_QUERY_ERROR =
+  "EMPTY_SQL_QUERY: Query contains only comments or whitespace and no executable SQL statement.";
+
 // ---------------------------------------------------------------------------
 // Where does it write? (only for writers limited to a schema or table)
 // ---------------------------------------------------------------------------
@@ -406,6 +421,9 @@ export async function checkConnectionWrite(
 ): Promise<WriteCheck> {
   if (options.readOnly || options.writeChecked) return {};
   if (!database._id || !database.workspaceId) return {}; // a connection being tested
+  if (isEmptySqlQuery(database.type, query)) {
+    return { refused: EMPTY_SQL_QUERY_ERROR };
+  }
   const principal = actingPrincipal(options.actor);
   const write = isWrite(database.type, query);
   if (!principal) {
