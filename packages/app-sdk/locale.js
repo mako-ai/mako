@@ -22,7 +22,7 @@ const en = {
     lastDays: n => (n === 1 ? "Today" : `Last ${n} days`), mtd: "Month to date", qtd: "Quarter to date", ytd: "Year to date", allTime: "All time",
   },
   filterBar: { filters: "Filters", reset: "Reset", resetTitle: "Back to the default filters", done: "Done" },
-  filter: { all: "All", none: "None", many: n => `${n} selected`, only: "Only", search: "Search", noMatch: "No match", groupAll: label => `All ${label}` },
+  filter: { all: "All", none: "None", many: n => `${n} selected`, only: "Only", clear: "Clear", search: "Search", noMatch: "No match", groupAll: label => `All ${label}` },
   combobox: { placeholder: "Select...", search: "Search...", empty: "No results found." },
   refresh: {
     button: "Refresh data", running: (done, total) => `Refreshing ${done}/${total}…`, partial: (ok, total) => `${ok}/${total} refreshed`, doneAt: at => `Refreshed ${at}`,
@@ -50,7 +50,7 @@ const fr = {
     lastDays: n => (n === 1 ? "Aujourd'hui" : `${n} derniers jours`), mtd: "Ce mois-ci", qtd: "Ce trimestre", ytd: "Cette année", allTime: "Toute la période",
   },
   filterBar: { filters: "Filtres", reset: "Réinitialiser", resetTitle: "Revenir aux filtres par défaut", done: "Terminé" },
-  filter: { all: "Tous", none: "Aucun", many: n => `${n} sélectionnés`, only: "Seulement", search: "Rechercher", noMatch: "Aucun résultat", groupAll: label => `${label} (tout)` },
+  filter: { all: "Tous", none: "Aucun", many: n => `${n} sélectionnés`, only: "Seulement", clear: "Effacer", search: "Rechercher", noMatch: "Aucun résultat", groupAll: label => `${label} (tout)` },
   combobox: { placeholder: "Choisir…", search: "Rechercher…", empty: "Aucun résultat." },
   refresh: {
     button: "Actualiser", running: (done, total) => `Actualisation ${done}/${total}…`, partial: (ok, total) => `${ok}/${total} actualisées`, doneAt: at => `Actualisé à ${at}`,
@@ -87,7 +87,7 @@ const de = {
     lastDays: n => (n === 1 ? "Heute" : `Letzte ${n} Tage`), mtd: "Dieser Monat", qtd: "Dieses Quartal", ytd: "Dieses Jahr", allTime: "Gesamter Zeitraum",
   },
   filterBar: { filters: "Filter", reset: "Zurücksetzen", resetTitle: "Zurück zu den Standardfiltern", done: "Fertig" },
-  filter: { all: "Alle", none: "Keine", many: n => `${n} ausgewählt`, only: "Nur", search: "Suchen", noMatch: "Keine Treffer", groupAll: label => `${label} (alle)` },
+  filter: { all: "Alle", none: "Keine", many: n => `${n} ausgewählt`, only: "Nur", clear: "Leeren", search: "Suchen", noMatch: "Keine Treffer", groupAll: label => `${label} (alle)` },
   combobox: { placeholder: "Auswählen…", search: "Suchen…", empty: "Keine Ergebnisse." },
   refresh: {
     button: "Aktualisieren", running: (done, total) => `Aktualisiere ${done}/${total}…`, partial: (ok, total) => `${ok}/${total} aktualisiert`, doneAt: at => `Aktualisiert ${at}`,
@@ -124,7 +124,7 @@ const it = {
     lastDays: n => (n === 1 ? "Oggi" : `Ultimi ${n} giorni`), mtd: "Questo mese", qtd: "Questo trimestre", ytd: "Quest'anno", allTime: "Tutto il periodo",
   },
   filterBar: { filters: "Filtri", reset: "Reimposta", resetTitle: "Torna ai filtri predefiniti", done: "Fatto" },
-  filter: { all: "Tutti", none: "Nessuno", many: n => `${n} selezionati`, only: "Solo", search: "Cerca", noMatch: "Nessun risultato", groupAll: label => `${label} (tutti)` },
+  filter: { all: "Tutti", none: "Nessuno", many: n => `${n} selezionati`, only: "Solo", clear: "Cancella", search: "Cerca", noMatch: "Nessun risultato", groupAll: label => `${label} (tutti)` },
   combobox: { placeholder: "Seleziona…", search: "Cerca…", empty: "Nessun risultato." },
   refresh: {
     button: "Aggiorna", running: (done, total) => `Aggiornamento ${done}/${total}…`, partial: (ok, total) => `${ok}/${total} aggiornate`, doneAt: at => `Aggiornato alle ${at}`,
@@ -161,7 +161,7 @@ const es = {
     lastDays: n => (n === 1 ? "Hoy" : `Últimos ${n} días`), mtd: "Este mes", qtd: "Este trimestre", ytd: "Este año", allTime: "Todo el periodo",
   },
   filterBar: { filters: "Filtros", reset: "Restablecer", resetTitle: "Volver a los filtros por defecto", done: "Listo" },
-  filter: { all: "Todos", none: "Ninguno", many: n => `${n} seleccionados`, only: "Solo", search: "Buscar", noMatch: "Sin resultados", groupAll: label => `${label} (todo)` },
+  filter: { all: "Todos", none: "Ninguno", many: n => `${n} seleccionados`, only: "Solo", clear: "Limpiar", search: "Buscar", noMatch: "Sin resultados", groupAll: label => `${label} (todo)` },
   combobox: { placeholder: "Seleccionar…", search: "Buscar…", empty: "Sin resultados." },
   refresh: {
     button: "Actualizar", running: (done, total) => `Actualizando ${done}/${total}…`, partial: (ok, total) => `${ok}/${total} actualizadas`, doneAt: at => `Actualizado a las ${at}`,
@@ -198,7 +198,7 @@ const pl = {
     lastDays: n => (n === 1 ? "Dzisiaj" : `Ostatnie ${n} dni`), mtd: "Ten miesiąc", qtd: "Ten kwartał", ytd: "Ten rok", allTime: "Cały okres",
   },
   filterBar: { filters: "Filtry", reset: "Resetuj", resetTitle: "Przywróć domyślne filtry", done: "Gotowe" },
-  filter: { all: "Wszystkie", none: "Brak", many: n => `Wybrano: ${n}`, only: "Tylko", search: "Szukaj", noMatch: "Brak wyników", groupAll: label => `${label} (wszystko)` },
+  filter: { all: "Wszystkie", none: "Brak", many: n => `Wybrano: ${n}`, only: "Tylko", clear: "Wyczyść", search: "Szukaj", noMatch: "Brak wyników", groupAll: label => `${label} (wszystko)` },
   combobox: { placeholder: "Wybierz…", search: "Szukaj…", empty: "Brak wyników." },
   refresh: {
     button: "Odśwież", running: (done, total) => `Odświeżanie ${done}/${total}…`, partial: (ok, total) => `Odświeżono ${ok}/${total}`, doneAt: at => `Odświeżono ${at}`,
@@ -235,7 +235,7 @@ const pt = {
     lastDays: n => (n === 1 ? "Hoje" : `Últimos ${n} dias`), mtd: "Este mês", qtd: "Este trimestre", ytd: "Este ano", allTime: "Todo o período",
   },
   filterBar: { filters: "Filtros", reset: "Repor", resetTitle: "Voltar aos filtros predefinidos", done: "Concluído" },
-  filter: { all: "Todos", none: "Nenhum", many: n => `${n} selecionados`, only: "Apenas", search: "Procurar", noMatch: "Sem resultados", groupAll: label => `${label} (tudo)` },
+  filter: { all: "Todos", none: "Nenhum", many: n => `${n} selecionados`, only: "Apenas", clear: "Limpar", search: "Procurar", noMatch: "Sem resultados", groupAll: label => `${label} (tudo)` },
   combobox: { placeholder: "Selecionar…", search: "Procurar…", empty: "Sem resultados." },
   refresh: {
     button: "Atualizar", running: (done, total) => `A atualizar ${done}/${total}…`, partial: (ok, total) => `${ok}/${total} atualizadas`, doneAt: at => `Atualizado às ${at}`,

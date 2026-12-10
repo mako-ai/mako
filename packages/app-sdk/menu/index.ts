@@ -8,3 +8,11 @@ export { Checkbox } from "./checkbox";
 export { cn } from "./utils";
 export { FilterMenu, FilterMenuItems } from "./filter-menu";
 export type { FilterMenuItemsProps, FilterMenuOption, FilterMenuProps } from "./filter-menu";
+export { FilterGroupMenu } from "./filter-group-menu";
+export type {
+  FilterGroupCustomItem,
+  FilterGroupItem,
+  FilterGroupItemBase,
+  FilterGroupMenuProps,
+  FilterGroupOptionsItem,
+} from "./filter-group-menu";

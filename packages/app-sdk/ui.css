@@ -451,6 +451,22 @@ body.mk-dt-col-resizing { cursor: col-resize; user-select: none; }
 .mk-fm-row:hover .mk-fm-only, .mk-fm-row:focus .mk-fm-only, .mk-fm-row[data-highlighted] .mk-fm-only { visibility: visible; }
 /* The phone Filters menu: a group row that opens in place (drill) keeps its chevron at the end. */
 .mk-fm-drill { padding-right: 4px; }
+/* FilterGroupMenu (@makoai/app-sdk/menu, 2.33): multi-dimension hover-submenu group dropdown. */
+.mk-fgm-trigger .mk-fgm-value { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
+.mk-fgm-count {
+  flex: none; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px;
+  background: var(--brand, var(--primary)); color: #fff; font-size: 11px; font-weight: 600;
+  line-height: 18px; text-align: center; font-variant-numeric: tabular-nums;
+}
+.mk-fgm-heading { font-size: 11px; font-weight: 500; text-transform: uppercase; letter-spacing: .04em; color: var(--muted-foreground); }
+.mk-fgm-row { min-width: 0; }
+/* Override shadcn DropdownMenuSubTrigger's ml-auto on its trailing chevron so the value sits flush right next to it. */
+.mk-fgm-row > svg:last-child { margin-left: 0; }
+.mk-fgm-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mk-fgm-val {
+  flex: none; margin-left: 4px; max-width: 180px; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; text-align: right; color: var(--muted-foreground);
+}
 @media (max-width: 640px) {
   .mk-ms-trigger { height: 38px; }
   .mk-ms-opt { padding: 10px 8px; }
