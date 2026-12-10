@@ -21,7 +21,7 @@ test("menu: the dropdown-menu is stock shadcn, with the cn import as its only ch
 
 test("menu: ui.css styles every mk- class the menu renders", () => {
   const css = readFileSync(new URL("./ui.css", import.meta.url), "utf8");
-  const used = new Set(["filter-menu.tsx", "checkbox.tsx", "dropdown-menu.tsx"].flatMap(f => src(f).match(/\bmk-[a-z-]+/g) ?? []));
+  const used = new Set(["filter-menu.tsx", "filter-group-menu.tsx", "checkbox.tsx", "dropdown-menu.tsx"].flatMap(f => src(f).match(/\bmk-[a-z-]+/g) ?? []));
   for (const cls of used) assert.ok(css.includes(`.${cls}`), `ui.css has .${cls}`);
 });
 
@@ -221,5 +221,145 @@ test("FilterMenu: the trigger reads All, the one pick, the picked parts, and kee
   assert.equal(text(), "Humans + Bots: GPTBot");
   await render(["PT"]);
   assert.equal(text(), "PT", "a value the options don't list reads as itself, never as All");
+  await React.act(() => root.unmount());
+});
+
+test("FilterGroupMenu: grouped hover submenus, level-1 tri-state checkboxes, hover Clear, defaults, disabled & custom rows", async t => {
+  const env = await setup(t);
+  if (!env) return;
+  const { React, client, win, menu, h } = env;
+  const ENGINES = [
+    { value: "titan-bm", label: "Theseus BM" },
+    { value: "titan-run", label: "Titan Cloud Run" },
+  ];
+  const state = { traffic: ["humans"], engine: [], range: "48h" };
+
+  function App({ locale }) {
+    const [traffic, setTraffic] = React.useState(state.traffic);
+    const [engine, setEngine] = React.useState(state.engine);
+    const [range, setRange] = React.useState(state.range);
+    state.traffic = traffic;
+    state.engine = engine;
+    state.range = range;
+    return h(menu.FilterGroupMenu, {
+      label: "Request",
+      allLabel: "All requests",
+      locale,
+      items: [
+        {
+          id: "traffic",
+          label: "Traffic",
+          allLabel: "All traffic",
+          options: TRAFFIC,
+          selected: traffic,
+          defaults: ["humans"],
+          onChange: setTraffic,
+        },
+        {
+          id: "engine",
+          label: "Engine",
+          allLabel: "All engines",
+          options: ENGINES,
+          selected: engine,
+          onChange: setEngine,
+        },
+        {
+          id: "page",
+          label: "Page",
+          allLabel: "All pages",
+          options: [{ value: "/leads", label: "/leads" }],
+          selected: [],
+          disabled: true,
+          title: "Not in Worker data",
+          onChange: () => {},
+        },
+        {
+          id: "range",
+          label: "Range",
+          value: range === "48h" ? "48 hours" : "7 days",
+          changed: range !== "48h",
+          narrows: false,
+          renderItems: () =>
+            h(
+              menu.DropdownMenuRadioGroup,
+              { value: range, onValueChange: setRange },
+              h(menu.DropdownMenuRadioItem, { value: "48h" }, "48 hours"),
+              h(menu.DropdownMenuRadioItem, { value: "7d" }, "7 days"),
+            ),
+        },
+      ],
+    });
+  }
+
+  const root = client.createRoot(win.document.getElementById("root"));
+  await React.act(() => root.render(h(App, {})));
+
+  // Trigger shows narrowed value ("Humans") but changed count is 0 because Traffic is at its default.
+  const trigger = () => win.document.querySelector(".mk-fgm-trigger");
+  assert.equal(trigger().querySelector(".mk-fgm-value").textContent, "Humans");
+  assert.equal(trigger().querySelector(".mk-fgm-count"), null, "default selection does not show changed badge");
+  assert.match(trigger().getAttribute("title"), /Traffic: Humans/);
+  assert.match(trigger().getAttribute("title"), /Engine: All engines/);
+
+  // Open the menu via Radix trigger pointer/keyboard interaction.
+  await React.act(() => {
+    trigger().focus();
+    trigger().dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  });
+  await React.act(async () => {});
+
+  const subRow = name =>
+    [...win.document.querySelectorAll(".mk-fgm-row")].find(r => r.querySelector(".mk-fgm-name")?.textContent === name);
+
+  // Heading renders and every row has its flush-right muted value.
+  assert.equal(win.document.querySelector(".mk-fgm-heading")?.textContent, "Request");
+  assert.equal(subRow("Traffic").querySelector(".mk-fgm-val").textContent, "Humans");
+  assert.equal(subRow("Engine").querySelector(".mk-fgm-val").textContent, "All engines");
+  assert.equal(subRow("Range").querySelector(".mk-fgm-val").textContent, "48 hours");
+
+  // Level-1 checkboxes: Traffic is narrowed (mixed), Engine is All (true), Range (custom, no onClear) has no checkbox.
+  assert.equal(subRow("Traffic").querySelector('[role="checkbox"]').getAttribute("aria-checked"), "mixed");
+  assert.equal(subRow("Engine").querySelector('[role="checkbox"]').getAttribute("aria-checked"), "true");
+  assert.equal(subRow("Range").querySelector('[role="checkbox"]'), null);
+  assert.equal(subRow("Page").getAttribute("aria-disabled"), "true");
+
+  // Open Engine submenu via ArrowRight and click Only on "Theseus BM".
+  await React.act(() => {
+    subRow("Engine").focus();
+    subRow("Engine").dispatchEvent(new win.KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+  });
+  await React.act(async () => {});
+  const bmRow = [...win.document.querySelectorAll('[role="menuitemcheckbox"]')].find(
+    r => r.textContent.replace(/Only$/, "").trim() === "Theseus BM",
+  );
+  assert.ok(bmRow, "Engine submenu rendered FilterMenuItems");
+  await React.act(() => bmRow.querySelector(".mk-fm-only").click());
+
+  assert.deepEqual(state.engine, ["titan-bm"]);
+  assert.equal(trigger().querySelector(".mk-fgm-value").textContent, "Humans · Theseus BM");
+  assert.equal(trigger().querySelector(".mk-fgm-count")?.textContent, "1");
+  assert.equal(subRow("Engine").querySelector('[role="checkbox"]').getAttribute("aria-checked"), "mixed");
+  assert.equal(subRow("Engine").querySelector(".mk-fm-only")?.textContent, "Clear");
+
+  // Clicking Clear resets Engine back to All.
+  await React.act(() => subRow("Engine").querySelector(".mk-fm-only").click());
+  assert.deepEqual(state.engine, []);
+  assert.equal(trigger().querySelector(".mk-fgm-count"), null);
+  assert.equal(subRow("Engine").querySelector('[role="checkbox"]').getAttribute("aria-checked"), "true");
+
+  // Clicking Traffic's indeterminate checkbox resets Traffic to All ([]), which differs from default ["humans"] -> badge 1.
+  await React.act(() => subRow("Traffic").querySelector('[role="checkbox"]').click());
+  assert.deepEqual(state.traffic, []);
+  assert.equal(trigger().querySelector(".mk-fgm-count")?.textContent, "1");
+  // Clicking Clear on Traffic restores its default ["humans"].
+  await React.act(() => subRow("Traffic").querySelector(".mk-fm-only").click());
+  assert.deepEqual(state.traffic, ["humans"]);
+  assert.equal(trigger().querySelector(".mk-fgm-count"), null);
+
+  // Locale support: French renders "Effacer".
+  await React.act(() => root.render(h(App, { locale: "fr-CH" })));
+  await React.act(() => subRow("Traffic").querySelector('[role="checkbox"]').click());
+  assert.equal(subRow("Traffic").querySelector(".mk-fm-only")?.textContent, "Effacer");
+
   await React.act(() => root.unmount());
 });

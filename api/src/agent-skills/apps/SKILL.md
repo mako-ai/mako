@@ -409,8 +409,9 @@ warm `--canvas`, `#527df2` `--brand`, `--positive`/`--warning`/`--negative`,
 every workspace app was re-forking: `PageHeader`, `Card`, `KpiRow` /
 `KpiTile`, `Button`, `StatusDot`, `MultiSelect` (flat filters; owns the tri-state All rule
 and one-open-at-a-time, so never wrap it; `FilterItems` for composite menus);
-`@makoai/app-sdk/menu` for trees with hover submenus (`FilterMenu`,
-`FilterMenuItems`); stock shadcn from `@makoai/app-sdk/components` (2.21,
+`@makoai/app-sdk/menu` for trees and grouped filter menus with hover submenus
+(`FilterMenu`, `FilterGroupMenu`, `FilterMenuItems`); stock shadcn from
+`@makoai/app-sdk/components` (2.21,
 never a `src/components/ui/` copy); `formatTime` / `formatDate` /
 `toDayKey` for times (2.21), `FreshnessBadge`
 (data age per source), `RefreshAllButton` (rebuild every binding, with a

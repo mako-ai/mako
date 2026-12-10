@@ -539,16 +539,28 @@ Pure helpers for app-side menus: `multiSelectState(value, optionValues)`,
 
 Stock shadcn/ui `DropdownMenu` (every part, hover submenus included) and
 `Checkbox` (new-york, as shipped; the Checkbox adds the indeterminate dash),
-plus the `FilterMenu` built on them. Never copy these into an app: a
-missing part or prop is an SDK pull request.
+plus the `FilterMenu` and `FilterGroupMenu` (2.33) built on them. Never copy
+these into an app: a missing part or prop is an SDK pull request.
 
 ```tsx
-import { FilterMenu, FilterMenuItems } from "@makoai/app-sdk/menu";
+import { FilterGroupMenu, FilterMenu, FilterMenuItems } from "@makoai/app-sdk/menu";
 import { filterFromParam, filterToParam } from "@makoai/app-sdk/ui";
 
 const traffic = filterFromParam(TRAFFIC, params.get("traffic"));
 <FilterMenu label="Traffic" allLabel="All traffic" options={TRAFFIC}
   selected={traffic} onChange={v => setParam("traffic", filterToParam(TRAFFIC, v))} />
+
+// Multiple dimensions folded into one toolbar menu (2.33):
+<FilterGroupMenu
+  label="Request"
+  allLabel="All requests"
+  align="end"
+  items={[
+    { label: "Engine", allLabel: "All engines", options: ENGINE_TREE, selected: engine, onChange: setEngine },
+    { label: "Operation", allLabel: "All operations", options: ops, selected: op, onChange: setOp },
+    { label: "Range", value: "48 hours", changed: range !== "48h", renderItems: () => <RangeItems ... /> },
+  ]}
+/>
 ```
 
 - A group opens as a hover submenu (or with →) that starts with
@@ -556,7 +568,13 @@ const traffic = filterFromParam(TRAFFIC, params.get("traffic"));
 - Every row has an "Only" action on hover. Rows carry no hover text: a
   filter's definitions belong in its label's info note.
 - The All rule and the "None" draft are `MultiSelect`'s (above).
-- `FilterMenuItems` is the rows alone, for an app's own toolbar menu. On a
+- `FilterGroupMenu` (2.33) combines several dimensions into one trigger with a
+  joined summary and active-count pill. Each option-backed row renders a
+  tri-state checkbox (`✓` All / `−` narrowed), flush-right muted value next to
+  its submenu caret, hover `Clear`, and `FilterMenuItems` in its hover submenu.
+  Pass `renderItems` for non-checkbox submenus (e.g. radio groups or range
+  pickers) and `defaults` when a filter's default is not All.
+- `FilterMenuItems` is the rows alone, for custom menus or a phone sheet. On a
   phone, `drill={{ open: node => … }}` opens a group in place and
   `root={node}` lists that group's rows.
 
@@ -831,8 +849,9 @@ The components and their `labels` keys:
   "nov. 2026" in fr-CH and "16.–22. Nov 2026" in de-CH.
 - **FilterBar** (`FilterBarLabels`): `filters` (chip, sheet title, aria-label),
   `reset`, `resetTitle`, `done`.
-- **MultiSelect, FilterItems** (`/ui`) and **FilterMenu, FilterMenuItems**
-  (`/menu`) (`FilterLabels`): `all`, `none`, `many(n)`, `only`, `search`,
+- **MultiSelect, FilterItems** (`/ui`) and **FilterMenu, FilterMenuItems,
+  FilterGroupMenu** (`/menu`) (`FilterLabels`): `all`, `none`, `many(n)`,
+  `only`, `clear` (2.33, FilterGroupMenu's hover clear action), `search`,
   `noMatch`, `groupAll(label)` ("Bots (tout)", FilterMenu's group row).
   `allLabel` is optional on FilterMenu now.
 - **Combobox** (`ComboboxLabels`): `placeholder`, `search`, `empty`.

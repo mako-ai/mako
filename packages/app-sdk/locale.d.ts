@@ -66,6 +66,8 @@ export interface FilterLabels {
   many: (n: number) => string;
   /** The hover action that picks one row alone. Default "Only". */
   only: string;
+  /** FilterGroupMenu: hover action that clears a narrowed dimension row. Default "Clear". */
+  clear: string;
   /** The search input's placeholder and name. Default "Search". */
   search: string;
   /** Shown when no row matches. Default "No match". */

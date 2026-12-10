@@ -189,10 +189,14 @@ own All logic, and don't override `.mk-ms-*` classes to change its trigger.
   `FilterMenu` from `@makoai/app-sdk/menu`. It is the apps' former
   NestedFilterMenu on stock shadcn `DropdownMenu`: a group opens as a hover
   submenu that starts with "All <group>", each row has an "Only" action,
-  and the All rule is the one above. In an app's own toolbar menu (several
-  filters in one dropdown, the phone Filters menu) render
-  `FilterMenuItems` in each submenu; `drill` / `root` open a group in place
-  on a phone. Never copy a NestedFilterMenu, a DropdownMenu or a Checkbox
+  and the All rule is the one above. To fold several dimensions into one
+  toolbar dropdown (e.g. `Request`, `Caller`, `Response`), use
+  `FilterGroupMenu` from `@makoai/app-sdk/menu` (2.33): each row gets a
+  tri-state checkbox, flush-right muted value, hover `Clear`, and a hover
+  submenu backed by `FilterMenuItems` (or custom `renderItems`). For custom
+  menus or a phone sheet, render `FilterMenuItems` directly (`drill` / `root`
+  open a group in place on a phone). Never copy a NestedFilterMenu, a
+  combined toolbar `DropdownMenuSub` wrapper, a DropdownMenu or a Checkbox
   into an app. `filterToParam` / `filterFromParam` / `filterText` /
   `filterLeaves` (from `/ui`) replace `nestedfilter.ts`. The app's CSS
   needs `@source "../node_modules/@makoai/app-sdk/menu";` so Tailwind
