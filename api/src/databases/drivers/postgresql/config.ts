@@ -43,12 +43,16 @@ export function buildPostgreSQLConfig(
   // If connection string is provided, use it directly
   if (conn.connectionString) {
     let connectionString = conn.connectionString;
+    const hasSslCa =
+      typeof conn.sslCa === "string" && conn.sslCa.trim().length > 0;
 
-    // If a target database is specified, we need to modify the connection string
-    if (targetDatabase) {
+    // Modify target database and/or strip sslmode when sslCa is set (pg-connection-string
+    // otherwise lets sslmode in the URI override our explicit ssl { ca, rejectUnauthorized } object).
+    if (targetDatabase || hasSslCa) {
       try {
         const url = new URL(connectionString);
-        url.pathname = `/${targetDatabase}`;
+        if (targetDatabase) url.pathname = `/${targetDatabase}`;
+        if (hasSslCa) url.searchParams.delete("sslmode");
         connectionString = url.toString();
       } catch {
         // If URL parsing fails, just use the original connection string

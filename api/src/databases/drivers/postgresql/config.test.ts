@@ -85,7 +85,8 @@ describe("buildPostgreSQLConfig SSL/TLS options", () => {
 
     const uriWithCa = buildPostgreSQLConfig(
       makeConn({
-        connectionString: "postgresql://u:p@1.2.3.4:5434/realadvisor",
+        connectionString:
+          "postgresql://u:p@1.2.3.4:5434/realadvisor?sslmode=no-verify&application_name=mako",
         ssl: true,
         sslCa: FAKE_CA,
         sslServername: "crm-db.theseus-bm.realadvisor.com",
@@ -96,6 +97,11 @@ describe("buildPostgreSQLConfig SSL/TLS options", () => {
       rejectUnauthorized: true,
       servername: "crm-db.theseus-bm.realadvisor.com",
     });
+    expect("connectionString" in uriWithCa).toBe(true);
+    if ("connectionString" in uriWithCa) {
+      expect(uriWithCa.connectionString).not.toContain("sslmode=");
+      expect(uriWithCa.connectionString).toContain("application_name=mako");
+    }
   });
 
   it("keeps sslCa and sslServername unredacted while masking password in connection-secrets round-trip", () => {
