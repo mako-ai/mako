@@ -283,6 +283,25 @@ const DATABASE_SCHEMAS: Record<string, DatabaseSchemaResponse> = {
         required: false,
       },
       { name: "ssl", label: "Use SSL/TLS", type: "boolean", default: false },
+      {
+        name: "sslCa",
+        label: "CA Certificate (PEM)",
+        type: "textarea",
+        required: false,
+        placeholder:
+          "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----",
+        helperText:
+          "Optional PEM CA certificate. When set, verifies the server certificate chain (rejectUnauthorized: true).",
+      },
+      {
+        name: "sslServername",
+        label: "TLS Server Name (SNI)",
+        type: "string",
+        required: false,
+        placeholder: "db.internal.example.com",
+        helperText:
+          "Optional TLS hostname for SNI and SAN certificate verification when connecting by IP.",
+      },
     ],
   },
   redshift: {
@@ -599,6 +618,25 @@ const DATABASE_SCHEMAS: Record<string, DatabaseSchemaResponse> = {
       { name: "username", label: "Username", type: "string", required: true },
       { name: "password", label: "Password", type: "password", required: true },
       { name: "ssl", label: "Use SSL/TLS", type: "boolean", default: false },
+      {
+        name: "sslCa",
+        label: "CA Certificate (PEM)",
+        type: "textarea",
+        required: false,
+        placeholder:
+          "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----",
+        helperText:
+          "Optional PEM CA certificate. When set, verifies the server certificate chain (rejectUnauthorized: true).",
+      },
+      {
+        name: "sslServername",
+        label: "TLS Server Name (SNI)",
+        type: "string",
+        required: false,
+        placeholder: "db.internal.example.com",
+        helperText:
+          "Optional TLS hostname for SNI and SAN certificate verification when connecting by IP.",
+      },
     ],
   },
   bigquery: {

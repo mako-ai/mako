@@ -5,6 +5,26 @@ export const POSTGRES_QUERY_TIMEOUT_MS = 120_000;
 export const POSTGRES_MAX_RETRIES = 3;
 export const POSTGRES_RETRY_BASE_DELAY_MS = 1000;
 
+function buildPostgreSQLSslConfig(
+  conn: IDatabaseConnection["connection"],
+  defaultFalse: boolean,
+) {
+  const sslCa = typeof conn.sslCa === "string" ? conn.sslCa.trim() : "";
+  const sslServername =
+    typeof conn.sslServername === "string" ? conn.sslServername.trim() : "";
+  if (sslCa) {
+    return {
+      ca: sslCa,
+      rejectUnauthorized: true,
+      ...(sslServername ? { servername: sslServername } : {}),
+    };
+  }
+  if (conn.ssl) {
+    return { rejectUnauthorized: false };
+  }
+  return defaultFalse ? false : undefined;
+}
+
 /**
  * Build PostgreSQL pool/client configuration with timeout settings
  * Supports both connection string and individual fields
@@ -37,7 +57,7 @@ export function buildPostgreSQLConfig(
 
     return {
       connectionString,
-      ssl: conn.ssl ? { rejectUnauthorized: false } : undefined,
+      ssl: buildPostgreSQLSslConfig(conn, false),
       ...baseConfig,
     };
   }
@@ -50,7 +70,7 @@ export function buildPostgreSQLConfig(
     database: targetDatabase || conn.database,
     user: conn.username,
     password: conn.password,
-    ssl: conn.ssl ? { rejectUnauthorized: false } : false,
+    ssl: buildPostgreSQLSslConfig(conn, true),
     ...baseConfig,
   };
 }
