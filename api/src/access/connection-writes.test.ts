@@ -4,11 +4,13 @@
  */
 import assert from "node:assert/strict";
 import {
+  EMPTY_SQL_QUERY_ERROR,
   MULTI_STATEMENT_NOT_SUPPORTED_ERROR,
   actingPrincipal,
   asSystem,
   checkConnectionWrite,
   inReadOnlyTransaction,
+  isEmptySqlQuery,
   isReadOnlyMultiStatement,
   isWriteRefusal,
   ownResult,
@@ -374,6 +376,16 @@ async function unidentified() {
       "SELECT 1 AS a; DELETE FROM finance.invoices;",
     );
     assert.equal(isWriteRefusal(multiWrite.refused), true);
+
+    assert.equal(isEmptySqlQuery("clickhouse", "-- just a comment"), true);
+    assert.equal(isEmptySqlQuery("clickhouse", "/* only block */"), true);
+    assert.equal(isEmptySqlQuery("clickhouse", "/* c */ SELECT 1"), false);
+    const commentOnly = await checkConnectionWrite(
+      trinoConnection,
+      "-- just a comment",
+    );
+    assert.equal(commentOnly.refused, EMPTY_SQL_QUERY_ERROR);
+    assert.equal(isWriteRefusal(commentOnly.refused), false);
   });
 }
 

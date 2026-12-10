@@ -56,8 +56,7 @@ export interface PollRunArtifact {
 
 /** What a single read of the latest run yields. */
 export type ReadRunResult =
-  | { ok: true; lastRun?: PollRunArtifact | null }
-  | { ok: false; error: string };
+  { ok: true; lastRun?: PollRunArtifact | null } | { ok: false; error: string };
 
 export interface PollRunStatusOptions {
   /** Re-reads the authoritative latest run each iteration. */
@@ -143,15 +142,20 @@ export async function pollRunStatus(
       };
     }
 
-    // A newer run on the same console supersedes the one being polled.
-    if (
-      executionId &&
-      lastRun.executionId &&
-      lastRun.executionId !== executionId
-    ) {
+    // A newer run on the same console supersedes the one being polled — or the
+    // caller passed an unknown/bogus executionId that does not match lastRun.
+    if (executionId && lastRun.executionId !== executionId) {
+      if (!lastRun.executionId) {
+        return {
+          success: false,
+          status: "not_found",
+          error: `Execution "${executionId}" not found for this console.`,
+        };
+      }
       return {
-        success: true,
+        success: false,
         status: "superseded",
+        error: `Execution "${executionId}" does not match the latest run on this console (${lastRun.executionId}); it was either superseded or never existed.`,
         message:
           "A newer run has started on this console; the execution you polled is no longer the latest. Re-run or check the latest run instead.",
         latestExecutionId: lastRun.executionId,
