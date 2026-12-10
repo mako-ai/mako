@@ -128,6 +128,65 @@ function isLoadError(r: LoadResult): r is { error: string } {
   return (r as { error?: string }).error !== undefined;
 }
 
+/**
+ * Validate line-range arguments for `modify_console` BEFORE calling
+ * `applyModification`, so out-of-bounds, reversed, or negative ranges return an
+ * explicit error instead of silently appending, overwriting the wrong line, or
+ * dropping an insert.
+ */
+export function validateConsoleModificationRange(
+  currentContent: string,
+  params: {
+    action: string;
+    startLine?: number;
+    endLine?: number;
+    position?: number;
+  },
+): string | null {
+  const { action, startLine, endLine, position } = params;
+  const totalLines =
+    currentContent === "" ? 0 : currentContent.split("\n").length;
+
+  if (action === "patch") {
+    if (
+      typeof startLine !== "number" ||
+      typeof endLine !== "number" ||
+      !Number.isInteger(startLine) ||
+      !Number.isInteger(endLine)
+    ) {
+      return "startLine and endLine must be integers for patch action.";
+    }
+    if (startLine < 1 || endLine < 1) {
+      return `Invalid patch range (${startLine}..${endLine}): line numbers are 1-indexed and must be >= 1.`;
+    }
+    if (startLine > endLine) {
+      return `Invalid patch range: startLine (${startLine}) must be <= endLine (${endLine}).`;
+    }
+    if (totalLines === 0) {
+      return "Cannot patch an empty console. Use action='replace' or action='insert' with position=1.";
+    }
+    if (startLine > totalLines || endLine > totalLines) {
+      return `Patch range ${startLine}..${endLine} is out of bounds for this ${totalLines}-line console (valid range: 1..${totalLines}).`;
+    }
+  }
+
+  if (action === "insert") {
+    const maxPos = totalLines === 0 ? 1 : totalLines;
+    if (
+      typeof position !== "number" ||
+      !Number.isInteger(position) ||
+      position < 1 ||
+      position > maxPos
+    ) {
+      const hint =
+        totalLines > 0 ? "; use action='append' to add to the end" : "";
+      return `Insert position ${position} is out of bounds for this ${totalLines}-line console (valid range: 1..${maxPos}${hint}).`;
+    }
+  }
+
+  return null;
+}
+
 /** Format content with right-aligned line-number prefixes ("  1| code"). */
 function withLineNumbers(rawContent: string): {
   content: string;
@@ -342,59 +401,12 @@ export function createServerConsoleTools({
               }
 
               const currentContent = doc.code || "";
-              const totalLines =
-                currentContent === "" ? 0 : currentContent.split("\n").length;
-              if (action === "patch") {
-                if (
-                  typeof startLine !== "number" ||
-                  typeof endLine !== "number" ||
-                  !Number.isInteger(startLine) ||
-                  !Number.isInteger(endLine)
-                ) {
-                  return {
-                    success: false,
-                    error:
-                      "startLine and endLine must be integers for patch action.",
-                  };
-                }
-                if (startLine < 1 || endLine < 1) {
-                  return {
-                    success: false,
-                    error: `Invalid patch range (${startLine}..${endLine}): line numbers are 1-indexed and must be >= 1.`,
-                  };
-                }
-                if (startLine > endLine) {
-                  return {
-                    success: false,
-                    error: `Invalid patch range: startLine (${startLine}) must be <= endLine (${endLine}).`,
-                  };
-                }
-                if (totalLines === 0) {
-                  return {
-                    success: false,
-                    error:
-                      "Cannot patch an empty console. Use action='replace' or action='insert' with position=1.",
-                  };
-                }
-                if (startLine > totalLines || endLine > totalLines) {
-                  return {
-                    success: false,
-                    error: `Patch range ${startLine}..${endLine} is out of bounds for this ${totalLines}-line console (valid range: 1..${totalLines}).`,
-                  };
-                }
-              }
-              if (action === "insert") {
-                if (
-                  typeof position !== "number" ||
-                  !Number.isInteger(position) ||
-                  position < 1 ||
-                  position > totalLines + 1
-                ) {
-                  return {
-                    success: false,
-                    error: `Insert position ${position} is out of bounds for this ${totalLines}-line console (valid range: 1..${totalLines + 1}).`,
-                  };
-                }
+              const rangeError = validateConsoleModificationRange(
+                currentContent,
+                { action, startLine, endLine, position },
+              );
+              if (rangeError) {
+                return { success: false, error: rangeError };
               }
               const newContent = applyModification(
                 currentContent,
