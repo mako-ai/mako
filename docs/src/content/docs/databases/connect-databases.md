@@ -14,6 +14,8 @@ Mako connects to your databases directly — no data leaves your infrastructure.
 | **MongoDB**              | MongoDB protocol     | MongoDB queries |
 | **BigQuery**             | Google Cloud API     | SQL             |
 | **ClickHouse**           | HTTP / native        | SQL             |
+| **Trino**                | HTTP(S)              | SQL             |
+| **DuckDB (Iceberg)**     | Iceberg REST catalog | SQL             |
 | **Amazon Redshift**      | TCP (port 5439)      | SQL             |
 | **Cloud SQL (Postgres)** | Cloud SQL Auth Proxy | SQL             |
 | **Cloudflare D1**        | Cloudflare API       | SQL             |
@@ -102,6 +104,12 @@ postgresql://user:password@host:5432/database
 
 Works with any Postgres-compatible database (Supabase, Neon, etc.). SSL connections are supported.
 
+**TLS options:**
+
+- **Use SSL/TLS** (`ssl`): encrypts the connection but does not verify the server certificate.
+- **CA Certificate (PEM)** (`sslCa`, optional): when set, Mako verifies the server certificate chain against this CA (`rejectUnauthorized: true`). Any `sslmode` in a connection string is ignored in this case.
+- **TLS Server Name (SNI)** (`sslServername`, optional): hostname used for SNI and SAN certificate verification, for example when connecting by IP address to a database whose certificate is issued for a DNS name.
+
 ### MySQL
 
 Standard connection string format:
@@ -152,7 +160,15 @@ Requires a Google Cloud service account with BigQuery access. Upload the service
 
 ### ClickHouse
 
-Connects over HTTP. Default port is `8123` (HTTP) or `9000` (native). Cloud-hosted ClickHouse (e.g. ClickHouse Cloud) is supported.
+Connects over HTTP. Default port is `8123` (HTTP) or `9000` (native). Cloud-hosted ClickHouse (e.g. ClickHouse Cloud) is supported. A connection can also carry custom HTTP headers (for example Cloudflare Access `CF-Access-Client-Id` / `CF-Access-Client-Secret` when the server sits behind Cloudflare Access); header values are stored encrypted and never shown again after saving. The schema browser lists `DataLakeCatalog` databases (such as Iceberg REST catalogs) and their tables.
+
+### Trino
+
+Connects over HTTP(S) with a host (or full URL), port, username (default `mako`) and optional password. Set a default `catalog` and `schema` if you want unqualified table names to resolve, and add session properties or custom HTTP headers if your cluster needs them. Queries time out after 5 minutes by default (`requestTimeoutMs`). One statement per query.
+
+### DuckDB (Iceberg)
+
+Queries an Apache Iceberg REST catalog (Polaris, Unity Catalog, AWS Glue Iceberg REST, Tabular and similar) with DuckDB. You provide the catalog URL, the warehouse name and an auth method: `oauth2` (client ID, secret, optional token endpoint and scope), `bearer` token, or `none`; custom HTTP headers are supported. The catalog is attached as `lake`. Queries run in an isolated gVisor pod on Kubernetes (see [Deployment](/deployment/#duckdb-iceberg-worker)), with a 5-minute query timeout and a 10,000-row result cap by default.
 
 ### Amazon Redshift
 

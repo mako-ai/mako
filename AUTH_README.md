@@ -493,7 +493,10 @@ would fall through to the SPA fallback and poison client discovery.
 ### Token model
 
 - Opaque tokens, stored as SHA-256 hashes: access `mcpat_*` (8 h TTL),
-  refresh `mcprt_*` (rotated on every refresh, with a SLIDING idle expiry:
+  refresh `mcprt_*` (rotated on every refresh unless
+  `MCP_OAUTH_NON_ROTATING_REFRESH=true`, which keeps the refresh token stable
+  and mints an independent access token per refresh, up to 64 live per grant;
+  SLIDING idle expiry:
   30 days by default, `MCP_REFRESH_TOKEN_IDLE_DAYS` to change it, `0` for
   none). A client in regular use never re-signs in; a grant left unused for
   the whole window lapses, so a leaked refresh token is not a permanent
