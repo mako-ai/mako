@@ -269,7 +269,7 @@ export async function createProject(input: {
     slug,
     path: appPath,
     description: input.description,
-    access: "private",
+    access: target.scope === "workspace" ? "workspace" : "private",
     // The requester owns the app from its first moment (resource-acl reads
     // owner_id, then createdBy). No requester means no owner: a sentinel in
     // createdBy would read as a fake owner and hide the row from backfills.

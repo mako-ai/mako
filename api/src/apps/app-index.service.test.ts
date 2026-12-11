@@ -1527,6 +1527,10 @@ describe("createProject", () => {
       folder: { scope: "workspace", folderSegments: ["Sales", "CH"] },
     });
     expect(project.path).toBe("apps/Sales/CH/hello");
+    expect(project.access).toBe("workspace");
+    expect((await resolveProjectRef(WS, project._id.toString()))?.access).toBe(
+      "workspace",
+    );
     const m = parseAppManifest(
       await fileAt("apps/Sales/CH/hello/mako.json"),
       "hello",
