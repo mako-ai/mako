@@ -110,6 +110,8 @@ Set these in Cloud Run's environment configuration (`deploy.sh` generates the se
 | `APPS_ORIGIN_FRAME_ANCESTORS`  | Optional    | Space-separated extra origins allowed to frame app hosts besides `CLIENT_URL` |
 | `APPS_BOX_IDLE_MINUTES`        | Optional    | Minutes without real use before an app sandbox is paused (default `10`). `APPS_BOX_IDLE_SWEEP=off` turns the pause sweep off |
 | `APPS_BOX_REAPER`              | Optional    | Deletes a person's sandbox session whose boxes are all paused and unused for `APPS_BOX_PAUSED_RETENTION_DAYS` (default `14`): `off` (default), `dryrun` (logs the plan), or `on`. Unsaved work goes to a `mako-presave/...` branch first |
+| `MCP_OAUTH_NON_ROTATING_REFRESH` | Optional  | `true` keeps an MCP OAuth refresh token stable across refreshes (each refresh still mints a fresh access token and slides the idle expiry) so several processes sharing one token file never strand each other. Off by default; turn it on only after every API pod runs the build that includes the `mcp_oauth_access_tokens` table. `MCP_REFRESH_TOKEN_IDLE_DAYS` (default `30`, `0` = never expire) sets the idle window |
+| `DUCKDB_K8S_*`                 | Optional    | DuckDB (Iceberg) worker pods (see below) |
 | `WORKFLOWS_AUTOSCALE`          | Optional    | `on` lets Mako set each workspace's workflow worker pod count (0–5) on GKE. Off by default. See [Workflows](/workflows/#settings) |
 
 ### API Protection
@@ -246,6 +248,26 @@ artifacts, delete stale artifacts, and generate signed read URLs.
 - Preview environments should use a unique prefix such as
   `dashboard-artifacts/pr-123` so all previews can safely share the same
   bucket.
+
+### DuckDB (Iceberg) worker
+
+[DuckDB (Iceberg)](/databases/connect-databases/#duckdb-iceberg) connections run each query in a short-lived gVisor pod built from `deploy/duckdb/Dockerfile` (image published by the `duckdb-worker-image` workflow). The API creates and cleans up the pods through the Kubernetes API; pods are removed after an idle period or a hard age limit.
+
+| Variable | Default | Purpose |
+| -------- | ------- | ------- |
+| `DUCKDB_K8S_NAMESPACE` | `mako-duckdb` | Namespace for worker pods |
+| `DUCKDB_K8S_IMAGE` | unset | Worker image |
+| `DUCKDB_K8S_RUNTIME_CLASS` | `gvisor` | Pod runtime class |
+| `DUCKDB_K8S_NODE_SELECTOR` | built-in selector | Node selector for worker pods |
+| `DUCKDB_K8S_IMAGE_PULL_SECRET` | `gcp-gar-pull` | Image pull secret |
+| `DUCKDB_K8S_AUTH_SECRET` | unset | Shared secret between the API and workers |
+| `DUCKDB_K8S_READY_TIMEOUT_MS` | `60000` | Wait for a pod to become ready |
+| `DUCKDB_K8S_IDLE_TTL_MS` | `900000` (15 min) | Idle time before a pod is removed |
+| `DUCKDB_K8S_MAX_AGE_SECONDS` | `21600` (6 h) | Hard lifetime of a pod |
+| `DUCKDB_K8S_DUCKDB_MEMORY_LIMIT_MB` / `DUCKDB_K8S_DUCKDB_THREADS` | `2048` / `2` | DuckDB limits inside the pod |
+| `DUCKDB_K8S_CPU_REQUEST` / `_CPU_LIMIT` / `_MEMORY_REQUEST` / `_MEMORY_LIMIT` | `500m` / `2` / `512Mi` / `3Gi` | Pod resources |
+
+For local development outside production, set `DUCKDB_WORKER_URL` (and `DUCKDB_WORKER_AUTH_TOKEN`) to point at a standalone worker instead.
 
 ## Billing (Optional)
 
