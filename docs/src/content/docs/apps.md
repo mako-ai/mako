@@ -107,6 +107,7 @@ import { PageHeader, Card, KpiRow, KpiTile, Button, StatusDot,
 - `TableTooltip` / `tableTooltip` / `tooltipSeriesRows` (SDK 2.10+) — the house chart tooltip, a table. From SDK 2.15 `tooltipSeriesRows` keeps every series in legend order, and `tooltipCell` shows a zero as a muted "0" ("0%") and a missing value as a muted "–", so the tooltip never changes height. `hideEmpty: true` restores the old dropping of empty rows.
 - `FreshnessBadge` — presentational: the app decides what "fresh" means and passes a `tone`, a `headline` and per-source rows.
 - `RefreshAllButton` — rebuilds every binding (`refreshBinding`) a few at a time, with a progress modal. Feed it the binding names through a build-time `__APP_BINDING_NAMES__` define in `vite.config.ts` (the scaffold sets this up).
+- `TimePicker` (SDK 2.32+) — composable time-range and cohort picker on its own subpath, `@makoai/app-sdk/components/time-picker` (not in the `/components` barrel, so apps that skip it never load `react-day-picker`). Props pick the shortcuts rail, period units, `includeTime` for HH:MM inputs, `min`/`max` bounds and `navigation` arrows. It supersedes `PeriodPicker`; the SDK README has the full prop list and examples.
 
 Native `<select>` elements get a token-coloured inset chevron from `ui.css` (SDK 2.11.1+), so they match the `MultiSelect` trigger on macOS; a select with `appearance-none` in its classes draws its own arrow and is left alone.
 
