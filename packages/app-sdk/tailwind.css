@@ -59,6 +59,33 @@
   [data-slot] table { border-collapse: collapse; }
 }
 
+/* SelectTrigger inside FilterBar: match MultiSelect (.mk-ms-trigger) in height,
+   surface, border, weight, and hover across light and dark themes, while keeping
+   stock shadcn Select untouched outside FilterBar. Unlayered so it outranks
+   SelectTrigger's utility classes (data-[size=default]:h-9, dark:bg-input/30,
+   border-input). */
+[data-slot="filter-bar"] [data-slot="select-trigger"] {
+  height: 32px;
+  padding-block: 0;
+  background-color: var(--background);
+  border-color: var(--border);
+  font-weight: 500;
+}
+[data-slot="filter-bar"] [data-slot="select-trigger"]:hover:not(:disabled) {
+  background-color: var(--accent);
+}
+[data-slot="filter-bar"] [data-slot="select-trigger"]:focus-visible {
+  border-color: var(--ring);
+}
+[data-slot="filter-bar"] [data-slot="select-trigger"][aria-invalid="true"] {
+  border-color: var(--destructive);
+}
+@media (max-width: 640px) {
+  [data-slot="filter-bar"] [data-slot="select-trigger"] {
+    height: 38px;
+  }
+}
+
 /* FilterField in the phone sheet (2.30): the field already stretches its
    direct child; the trigger inside it stretches too, whatever wraps it
    (MultiSelect's .mk-ms, a Select, a FilterMenu). One rule here, none per
