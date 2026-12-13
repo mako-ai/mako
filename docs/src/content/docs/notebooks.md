@@ -65,6 +65,15 @@ NOTEBOOK_KERNEL_API_URL=http://host.docker.internal:8080
 
 Deployed environments auto-detect the GKE provider instead; no static config needed.
 
+### Kubernetes kernels
+
+On Kubernetes the API runs kernels in one of two modes:
+
+- **Per-session isolated pods** (the default when `KERNEL_PROVIDER=k8s`, `KERNEL_KUBE_MODE=in-cluster`, or `KERNEL_IMAGE` is set): each notebook session gets its own pod, run under the `gvisor` runtime class with a non-root, read-only-root-filesystem security context, and deleted when the session ends. Tenants never share a kernel container. The reaper also removes idle or terminated session pods.
+- **Legacy warm pool** (`KERNEL_PROVIDER=gke` without `KERNEL_IMAGE`): a ready pod is claimed from the `kernel-pool` Deployment, which scales up from zero when cold.
+
+The API authenticates to Kubernetes with its in-cluster ServiceAccount (automatic when `KERNEL_GKE_ENDPOINT` is unset and a pod token is mounted, or forced with `KERNEL_KUBE_MODE=in-cluster`), or with GKE ADC (`KERNEL_GKE_ENDPOINT` + `KERNEL_GKE_CA_CERT`). Related settings: `KERNEL_NAMESPACE` (default `mako-notebooks`), `KERNEL_IMAGE`, `KERNEL_RUNTIME_CLASS` (default `gvisor`; `none` disables it), `KERNEL_NODE_SELECTOR` (`key=value,...`, default `mako.ai/pool=kernels`), `KERNEL_IMAGE_PULL_SECRET` (default `gcp-gar-pull` in-cluster) and `KERNEL_ACQUIRE_TIMEOUT_MS` (default 180000). Workflow workers use the same pattern: `WORKFLOW_KUBE_MODE=in-cluster|gke`.
+
 ### API Surface
 
 | Route | Purpose |

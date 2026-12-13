@@ -109,6 +109,8 @@ A **job** is a saved list of dbt commands (`build`, `test`, `seed`, `snapshot`, 
 
 Every execution produces a **run** record with per-node status, timing, and logs. Runs can be **cancelled** while in flight or **retried**. dbt's standard artifacts are captured and downloadable per run:
 
+When the API restarts mid-run (a rolling deploy sends `SIGTERM`), active runs are aborted, their lane locks are released and Mako makes a best-effort attempt to cancel the warehouse jobs. **Scheduled** runs and manual runs on the committed tree are then requeued automatically as a new run with the same parameters, delivered by Inngest after a 30-second delay so the replacement pod is up. A run chain is requeued at most twice, so a crash-looping pod cannot cause a retry storm. Agent runs, working-tree drafts and laptop-overlay runs are not requeued, because a caller is tied to the original run.
+
 | Artifact | Contents |
 | -------- | -------- |
 | `manifest` | Full project graph (nodes, refs, sources) |

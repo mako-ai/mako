@@ -76,7 +76,7 @@ config runs it, and CI's "API tests (tsx + vitest)" job runs all of them.
 ### Data Operations
 
 ```bash
-pnpm docker:up             # Start the local notebook Python kernel sidecar (docker-compose up -d; dev DB is hosted Atlas)
+pnpm docker:up             # Start the local stack (docker compose up -d): Postgres, MongoDB rs0, Valkey, Inngest, notebook kernel. Zero-cloud env: cp .env.local.example .env
 pnpm docker:down           # Stop all services
 pnpm docker:logs           # View service logs
 pnpm docker:rebuild        # Rebuild and restart containers

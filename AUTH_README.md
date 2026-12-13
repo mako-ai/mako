@@ -394,8 +394,9 @@ Browser → GET /api/auth/oauth-receive (on preview)
 
 - **CSRF protection**: The CSRF nonce is stored in an httpOnly cookie on the production domain and validated on callback.
 - **Origin validation**: All redirect targets are validated against a domain allowlist (`*.mako.co`), localhost, and the `TRUSTED_ORIGINS` env var.
-- **State integrity**: The OAuth state parameter is HMAC-signed with `SESSION_SECRET`/`ENCRYPTION_KEY` to prevent tampering with the caller origin.
+- **State integrity**: The OAuth state parameter is HMAC-signed with `OAUTH_HANDOFF_SECRET` (preferred; falls back to `SESSION_SECRET`, then `ENCRYPTION_KEY`) to prevent tampering with the caller origin.
 - **Transfer token security**: The session is transmitted via a short-lived (60s) HMAC-signed token, not the raw session ID.
+- **Production never receives**: `GET /api/auth/oauth-receive` returns 404 on the production deployment; only preview/dev deployments accept transfer tokens. Set the same `OAUTH_HANDOFF_SECRET` on production and previews.
 - **Backward compatible**: When `PRODUCTION_URL` is unset, the system behaves exactly as before (single-deployment mode).
 
 ### Key Files
