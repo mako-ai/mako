@@ -406,7 +406,9 @@ function emulate(dataset, method, rawUrl, body) {
       });
     }
     const parseUtc = raw =>
-      new Date(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw) ? raw : `${raw}Z`).getTime();
+      new Date(
+        /(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw) ? raw : `${raw}Z`,
+      ).getTime();
     const all = (dataset.events ?? []).filter(ev => {
       if (ev.object_type !== query.object_type) {
         return false;
