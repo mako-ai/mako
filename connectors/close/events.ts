@@ -177,11 +177,14 @@ export async function* readCustomObjectEvents(
       action,
       _limit: limit,
     };
-    // Close `/event/` cursor calls take the other filters EXCEPT `date_updated__*`.
+    // Live-verified on Close CH: pass `date_updated__gte` on cursor pages too
+    // so multi-page incremental polls stop cleanly at `since` instead of
+    // walking the full 30-day event log.
+    if (options.since) {
+      params.date_updated__gte = options.since.toISOString();
+    }
     if (cursor) {
       params._cursor = cursor;
-    } else if (options.since) {
-      params.date_updated__gte = options.since.toISOString();
     }
 
     const response = await options.api.get<CloseEventPageResponse>(
@@ -284,11 +287,14 @@ export async function* readDeleteEvents(
       action: "deleted",
       _limit: limit,
     };
-    // Close `/event/` cursor calls take the other filters EXCEPT `date_updated__*`.
+    // Live-verified on Close CH: pass `date_updated__gte` on cursor pages too
+    // so multi-page incremental polls stop cleanly at `since` instead of
+    // walking the full 30-day event log.
+    if (options.since) {
+      params.date_updated__gte = options.since.toISOString();
+    }
     if (cursor) {
       params._cursor = cursor;
-    } else if (options.since) {
-      params.date_updated__gte = options.since.toISOString();
     }
 
     const response = await options.api.get<CloseEventPageResponse>(

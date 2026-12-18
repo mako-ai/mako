@@ -580,7 +580,7 @@ void test("leads: delete-tombstone polling via /event/?action=deleted reaches wa
   );
 });
 
-void test("events: multi-page cursor_next omits date_updated__gte on page 2+, caps _limit<=50, parses naive UTC", async () => {
+void test("events: multi-page cursor_next keeps date_updated__gte on page 2+, caps _limit<=50, parses naive UTC", async () => {
   const seenUrls: string[] = [];
   const srv = http.createServer((req, res) => {
     const url = req.url ?? "/";
@@ -590,7 +590,7 @@ void test("events: multi-page cursor_next omits date_updated__gte on page 2+, ca
       const limit = Number(parsed.searchParams.get("_limit"));
       const cursor = parsed.searchParams.get("_cursor");
       const hasSince = parsed.searchParams.has("date_updated__gte");
-      if (limit > 50 || (cursor && hasSince)) {
+      if (limit > 50 || (cursor && !hasSince)) {
         res.writeHead(400, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: "Close /event/ contract violated" }));
         return;
@@ -669,7 +669,9 @@ void test("events: multi-page cursor_next omits date_updated__gte on page 2+, ca
       res.end(JSON.stringify({ data: [], cursor_next: null }));
       return;
     }
-    const m = /^\/api\/v1\/custom_object\/(cobj_p[12])\/$/.exec(parsed.pathname);
+    const m = /^\/api\/v1\/custom_object\/(cobj_p[12])\/$/.exec(
+      parsed.pathname,
+    );
     if (m) {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ id: m[1], name: `Obj ${m[1]}` }));
@@ -750,12 +752,12 @@ void test("events: multi-page cursor_next omits date_updated__gte on page 2+, ca
     );
     assert.equal(dResumed[0]._mako_deleted_at, "2026-12-15T11:00:00.000Z");
 
-    // Verify every /event/ call used _limit=50 and cursor calls omitted date_updated__gte.
+    // Verify every /event/ call used _limit=50 and cursor calls kept date_updated__gte.
     const evUrls = seenUrls.filter(u => u.startsWith("/api/v1/event/"));
     assert.ok(evUrls.every(u => u.includes("_limit=50")));
     const cursorUrls = evUrls.filter(u => u.includes("_cursor="));
     assert.equal(cursorUrls.length, 2);
-    assert.ok(cursorUrls.every(u => !u.includes("date_updated__gte")));
+    assert.ok(cursorUrls.every(u => u.includes("date_updated__gte")));
   } finally {
     await new Promise(resolve => srv.close(resolve));
   }
