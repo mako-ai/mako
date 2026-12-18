@@ -20,7 +20,7 @@ import { normalizeClosePayload } from "./records.ts";
 
 type Row = Record<string, unknown>;
 
-export const EVENT_PAGE_SIZE = 100;
+export const EVENT_PAGE_SIZE = 50;
 
 /**
  * Close's `GET /event/` requires BOTH `object_type` and `action` together
@@ -59,10 +59,16 @@ export function eventPageSize(value: unknown): number {
     : EVENT_PAGE_SIZE;
 }
 
+const TZ_SUFFIX = /(?:Z|[+-]\d{2}:?\d{2})$/i;
+
 function eventTimestamp(event: CloseEventEntry): string {
   const candidate = event.date_updated || event.date_created;
   if (typeof candidate === "string" && candidate) {
-    const parsed = new Date(candidate);
+    // Live Close `/event/` timestamps are naive UTC (e.g. "2019-01-15T12:48:23.395000")
+    // with no timezone suffix. Append "Z" so non-UTC hosts never parse as local time.
+    const trimmed = candidate.trim();
+    const iso = TZ_SUFFIX.test(trimmed) ? trimmed : `${trimmed}Z`;
+    const parsed = new Date(iso);
     if (!Number.isNaN(parsed.getTime())) return parsed.toISOString();
   }
   return new Date().toISOString();
@@ -86,9 +92,11 @@ function buildTombstone(
   entity: string,
   objectId: string,
   event: CloseEventEntry,
+  includePreviousData = true,
 ): Row {
   const eventTs = eventTimestamp(event);
   const rawPrev =
+    includePreviousData &&
     event.previous_data &&
     typeof event.previous_data === "object" &&
     !Array.isArray(event.previous_data)
@@ -169,11 +177,11 @@ export async function* readCustomObjectEvents(
       action,
       _limit: limit,
     };
-    if (options.since) {
-      params.date_updated__gte = options.since.toISOString();
-    }
+    // Close `/event/` cursor calls take the other filters EXCEPT `date_updated__*`.
     if (cursor) {
       params._cursor = cursor;
+    } else if (options.since) {
+      params.date_updated__gte = options.since.toISOString();
     }
 
     const response = await options.api.get<CloseEventPageResponse>(
@@ -207,7 +215,11 @@ export async function* readCustomObjectEvents(
         records.push(normalized);
       } catch (error) {
         if (error instanceof CloseHttpError && error.status === 404) {
-          records.push(buildTombstone("custom_objects", objectId, event));
+          // On a 404 during a created/updated fetch, `event.previous_data`
+          // holds pre-edit values, so emit a minimal tombstone without it.
+          records.push(
+            buildTombstone("custom_objects", objectId, event, false),
+          );
           continue;
         }
         throw error;
@@ -248,15 +260,17 @@ export interface ReadDeleteEventsOptions {
   api: CloseClient;
   entity: string;
   objectType: string;
-  since: Date;
+  since?: Date;
   pageSize: number;
   pause: () => Promise<void>;
   startCursor?: string;
 }
 
 /**
- * Poll `GET /event/?object_type=<objectType>&action=deleted&date_updated__gte=<since>`
- * to emit soft-delete tombstones for Search entities on incremental polls.
+ * Poll `GET /event/?object_type=<objectType>&action=deleted` (with
+ * `date_updated__gte=<since>` on page 1 when `since` is set) to emit
+ * soft-delete tombstones for Search entities on both incremental polls and
+ * full backfills (covering Close's 30-day event retention).
  */
 export async function* readDeleteEvents(
   options: ReadDeleteEventsOptions,
@@ -268,11 +282,13 @@ export async function* readDeleteEvents(
     const params: Record<string, unknown> = {
       object_type: options.objectType,
       action: "deleted",
-      date_updated__gte: options.since.toISOString(),
       _limit: limit,
     };
+    // Close `/event/` cursor calls take the other filters EXCEPT `date_updated__*`.
     if (cursor) {
       params._cursor = cursor;
+    } else if (options.since) {
+      params.date_updated__gte = options.since.toISOString();
     }
 
     const response = await options.api.get<CloseEventPageResponse>(

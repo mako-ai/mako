@@ -474,6 +474,11 @@ void test("custom_objects: deduplicates page events, tombstones 404s, skips bad 
     assert.equal(rows[1].is_deleted, true);
     assert.equal(rows[1]._mako_deleted_at, "2026-12-15T12:00:00.000Z");
     assert.equal(
+      rows[1].name,
+      undefined,
+      "404 on updated event must not spread stale previous_data",
+    );
+    assert.equal(
       calls.filter(u => u.includes("cobj_live1")).length,
       1,
       "deduplicated to 1 GET",
@@ -573,4 +578,185 @@ void test("leads: delete-tombstone polling via /event/?action=deleted reaches wa
     new Date(norm.deleted_at as string).toISOString(),
     "2026-10-25T12:00:00.000Z",
   );
+});
+
+void test("events: multi-page cursor_next omits date_updated__gte on page 2+, caps _limit<=50, parses naive UTC", async () => {
+  const seenUrls: string[] = [];
+  const srv = http.createServer((req, res) => {
+    const url = req.url ?? "/";
+    seenUrls.push(url);
+    const parsed = new URL(url, "http://close.local");
+    if (parsed.pathname === "/api/v1/event/") {
+      const limit = Number(parsed.searchParams.get("_limit"));
+      const cursor = parsed.searchParams.get("_cursor");
+      const hasSince = parsed.searchParams.has("date_updated__gte");
+      if (limit > 50 || (cursor && hasSince)) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "Close /event/ contract violated" }));
+        return;
+      }
+      const action = parsed.searchParams.get("action");
+      const objectType = parsed.searchParams.get("object_type");
+      res.writeHead(200, { "content-type": "application/json" });
+      if (objectType === "custom_object" && action === "updated") {
+        if (!cursor) {
+          res.end(
+            JSON.stringify({
+              data: [
+                {
+                  id: "ev_p1",
+                  object_type: "custom_object",
+                  object_id: "cobj_p1",
+                  action: "updated",
+                  date_updated: "2026-12-15T12:48:23.395000",
+                },
+              ],
+              cursor_next: "cur_page_2",
+            }),
+          );
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            data: [
+              {
+                id: "ev_p2",
+                object_type: "custom_object",
+                object_id: "cobj_p2",
+                action: "updated",
+                date_updated: "2026-12-15T12:40:00.000000",
+              },
+            ],
+            cursor_next: null,
+          }),
+        );
+        return;
+      }
+      if (objectType === "lead" && action === "deleted") {
+        if (!cursor) {
+          res.end(
+            JSON.stringify({
+              data: [
+                {
+                  id: "ev_d1",
+                  object_type: "lead",
+                  object_id: "lead_del1",
+                  action: "deleted",
+                  date_updated: "2026-12-15T12:48:23.395000",
+                },
+              ],
+              cursor_next: "del_page_2",
+            }),
+          );
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            data: [
+              {
+                id: "ev_d2",
+                object_type: "lead",
+                object_id: "lead_del2",
+                action: "deleted",
+                date_updated: "2026-12-15T11:00:00.000000",
+              },
+            ],
+            cursor_next: null,
+          }),
+        );
+        return;
+      }
+      res.end(JSON.stringify({ data: [], cursor_next: null }));
+      return;
+    }
+    const m = /^\/api\/v1\/custom_object\/(cobj_p[12])\/$/.exec(parsed.pathname);
+    if (m) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ id: m[1], name: `Obj ${m[1]}` }));
+      return;
+    }
+    res.writeHead(404, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: "Not found" }));
+  });
+  await new Promise<void>(resolve => srv.listen(0, "127.0.0.1", resolve));
+  const { port } = srv.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${port}/api/v1`;
+  try {
+    const api = client("api_test_cursor", baseUrl);
+    // 1. Custom objects: pass pageSize=100 (must clamp to 50) + since, resume mid-action!
+    const firstGen = readCustomObjectEvents({
+      api,
+      fillApi: api,
+      since: new Date("2026-12-12T00:00:00Z"),
+      pageSize: 100,
+      pause: async () => {},
+    });
+    const b0 = (await firstGen.next()).value; // created (empty) -> actionIndex 1
+    assert.ok(b0);
+    assert.deepEqual(b0.state, { actionIndex: 1 });
+    const b1 = (await firstGen.next()).value; // updated page 1 -> cursor cur_page_2
+    assert.ok(b1);
+    assert.equal(b1.records[0].id, "cobj_p1");
+    assert.deepEqual(b1.state, { actionIndex: 1, eventCursor: "cur_page_2" });
+
+    // Resume from saved chunk state { actionIndex: 1, eventCursor: "cur_page_2" }
+    const resumed: Row[] = [];
+    for await (const batch of readCustomObjectEvents({
+      api,
+      fillApi: api,
+      since: new Date("2026-12-12T00:00:00Z"),
+      pageSize: 100,
+      pause: async () => {},
+      startActionIndex: b1.state.actionIndex as number,
+      startCursor: b1.state.eventCursor as string,
+    })) {
+      resumed.push(...batch.records);
+    }
+    assert.deepEqual(
+      resumed.map(r => r.id),
+      ["cobj_p2"],
+    );
+
+    // 2. Delete events: multi-page cursor + naive UTC timestamp parsed as exact UTC.
+    const delGen = readDeleteEvents({
+      api,
+      entity: "leads",
+      objectType: "lead",
+      since: new Date("2026-12-12T00:00:00Z"),
+      pageSize: 100,
+      pause: async () => {},
+    });
+    const d1 = (await delGen.next()).value;
+    assert.ok(d1);
+    assert.equal(d1.hasMore, true);
+    assert.deepEqual(d1.state, { phase: "deletes", eventCursor: "del_page_2" });
+    assert.equal(d1.records[0]._mako_deleted_at, "2026-12-15T12:48:23.395Z");
+
+    const dResumed: Row[] = [];
+    for await (const batch of readDeleteEvents({
+      api,
+      entity: "leads",
+      objectType: "lead",
+      since: new Date("2026-12-12T00:00:00Z"),
+      pageSize: 100,
+      pause: async () => {},
+      startCursor: d1.state.eventCursor as string,
+    })) {
+      dResumed.push(...batch.records);
+    }
+    assert.deepEqual(
+      dResumed.map(r => r.id),
+      ["lead_del2"],
+    );
+    assert.equal(dResumed[0]._mako_deleted_at, "2026-12-15T11:00:00.000Z");
+
+    // Verify every /event/ call used _limit=50 and cursor calls omitted date_updated__gte.
+    const evUrls = seenUrls.filter(u => u.startsWith("/api/v1/event/"));
+    assert.ok(evUrls.every(u => u.includes("_limit=50")));
+    const cursorUrls = evUrls.filter(u => u.includes("_cursor="));
+    assert.equal(cursorUrls.length, 2);
+    assert.ok(cursorUrls.every(u => !u.includes("date_updated__gte")));
+  } finally {
+    await new Promise(resolve => srv.close(resolve));
+  }
 });

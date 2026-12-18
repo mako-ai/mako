@@ -596,14 +596,16 @@ export function buildDataset() {
   ];
   const deletedCustomObjectId = closeId("cobj", 3);
   const deletedLeadId = closeId("lead", 9999);
+  // Live Close `/event/` timestamps are naive UTC (no timezone suffix).
+  const eventTs = iso => iso.replace(/Z$/, "") + ".000000";
   const events = [
     {
       id: closeId("ev", 1),
       object_type: "custom_object",
       object_id: customObjects[0].id,
       action: "updated",
-      date_created: closeTs(T("2026-10-15T10:30:00Z")),
-      date_updated: closeTs(T("2026-10-15T10:30:00Z")),
+      date_created: eventTs("2026-10-15T10:30:00Z"),
+      date_updated: eventTs("2026-10-15T10:30:00Z"),
       data: { id: customObjects[0].id },
     },
     {
@@ -611,8 +613,8 @@ export function buildDataset() {
       object_type: "custom_object",
       object_id: customObjects[1].id,
       action: "created",
-      date_created: closeTs(T("2026-10-20T14:15:00Z")),
-      date_updated: closeTs(T("2026-10-20T14:15:00Z")),
+      date_created: eventTs("2026-10-20T14:15:00Z"),
+      date_updated: eventTs("2026-10-20T14:15:00Z"),
       data: { id: customObjects[1].id },
     },
     {
@@ -620,8 +622,8 @@ export function buildDataset() {
       object_type: "custom_object",
       object_id: deletedCustomObjectId,
       action: "deleted",
-      date_created: closeTs(T("2026-10-22T08:00:00Z")),
-      date_updated: closeTs(T("2026-10-22T08:00:00Z")),
+      date_created: eventTs("2026-10-22T08:00:00Z"),
+      date_updated: eventTs("2026-10-22T08:00:00Z"),
       previous_data: {
         id: deletedCustomObjectId,
         name: "Deleted Stack 003",
@@ -635,8 +637,8 @@ export function buildDataset() {
       object_type: "lead",
       object_id: deletedLeadId,
       action: "deleted",
-      date_created: closeTs(T("2026-10-25T12:00:00Z")),
-      date_updated: closeTs(T("2026-10-25T12:00:00Z")),
+      date_created: eventTs("2026-10-25T12:00:00Z"),
+      date_updated: eventTs("2026-10-25T12:00:00Z"),
       previous_data: {
         id: deletedLeadId,
         name: "Merged Away Lead",

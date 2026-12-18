@@ -8,14 +8,16 @@
  *
  * Read state per entity:
  * - Search API entities (leads, contacts, opportunities, 10 activity types):
- *   the in-process window position, see `search.ts`.
+ *   the in-process window position (see `search.ts`), followed by a
+ *   `phase: "deletes"` pass over `/event/?action=deleted` (see `events.ts`).
  * - Offset lists (users, groups, 5 lookups): `{ offset }`, see `lists.ts`.
  *   Users also get `is_active` from the organization's memberships, and a
  *   deactivated user is marked deleted (see `memberships.ts`).
  * - `custom_fields`: one batch, no state. Every custom-field type Close
  *   lists, activity and custom-object fields included (see `lists.ts`).
- * - `custom_objects`: nothing, as in-process (Close needs a lead id per
- *   request, so it is webhook-only).
+ * - `custom_objects`: `{ actionIndex, eventCursor }` over `/event/` for
+ *   `created`, `updated` and `deleted`, fetching live objects via
+ *   `GET /custom_object/{id}/` (see `events.ts`).
  *
  * `since` (ISO 8601) is the incremental anchor. It comes from
  * `state.mako.since`, which `SandboxedConnector` sets on every chunk (or a
@@ -271,7 +273,7 @@ function entity(
       }
 
       if (kind === "search") {
-        const startInDeletes = state.phase === "deletes" && since !== undefined;
+        const startInDeletes = state.phase === "deletes";
         if (!startInDeletes) {
           for await (const batch of readCloseSearch(
             {
@@ -289,7 +291,7 @@ function entity(
             state as SearchState,
             since,
           )) {
-            if (!batch.hasMore && since) {
+            if (!batch.hasMore) {
               yield {
                 ...batch,
                 hasMore: true,
@@ -300,21 +302,19 @@ function entity(
             }
           }
         }
-        if (since) {
-          for await (const batch of readDeleteEvents({
-            api: closeClient(ctx),
-            entity: name,
-            objectType: closeSearchObjectType(name),
-            since,
-            pageSize: eventPageSize(ctx.config.__page_size),
-            pause,
-            startCursor:
-              startInDeletes && typeof state.eventCursor === "string"
-                ? state.eventCursor
-                : undefined,
-          })) {
-            yield { ...batch, state: withSince(state, batch.state) };
-          }
+        for await (const batch of readDeleteEvents({
+          api: closeClient(ctx),
+          entity: name,
+          objectType: closeSearchObjectType(name),
+          since,
+          pageSize: eventPageSize(ctx.config.__page_size),
+          pause,
+          startCursor:
+            startInDeletes && typeof state.eventCursor === "string"
+              ? state.eventCursor
+              : undefined,
+        })) {
+          yield { ...batch, state: withSince(state, batch.state) };
         }
         return;
       }
