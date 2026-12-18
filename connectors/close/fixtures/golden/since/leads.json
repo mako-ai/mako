@@ -1295,5 +1295,13 @@
     "updated_by": "user_X7KYNGABai69doEmC5kLcAN07LmLJPZQX7KYNGABa",
     "updated_by_name": "User 0006",
     "url": null
+  },
+  {
+    "_mako_deleted_at": "2026-10-25T12:00:00.000Z",
+    "date_updated": "2026-10-25T12:00:00.000Z",
+    "id": "lead_OFxed6qmBSeKoickN6y3sTURbevvYmjlOFxed6qmB",
+    "is_deleted": true,
+    "name": "Merged Away Lead",
+    "organization_id": "orga_fixture000000000000000000000000000000"
   }
 ]

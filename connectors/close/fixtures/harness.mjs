@@ -389,6 +389,41 @@ function emulate(dataset, method, rawUrl, body) {
   if (method === "POST" && route === "/data/search/") {
     return search(dataset, body ?? {});
   }
+  if (method === "GET" && route === "/event/") {
+    // Live Close requires BOTH `object_type` and `action` together (returns 400 otherwise).
+    if (!query.object_type || !query.action) {
+      return closeError(400, {
+        error: "Both object_type and action are required on /event/",
+      });
+    }
+    const all = (dataset.events ?? []).filter(ev => {
+      if (ev.object_type !== query.object_type) {
+        return false;
+      }
+      if (ev.action !== query.action) {
+        return false;
+      }
+      if (query.date_updated__gte) {
+        const ts = new Date(ev.date_updated ?? ev.date_created).getTime();
+        if (ts < new Date(query.date_updated__gte).getTime()) return false;
+      }
+      return true;
+    });
+    const limit = Math.min(Number(query._limit) || 100, 100);
+    const offset = query._cursor ? Number(query._cursor) || 0 : 0;
+    const data = all.slice(offset, offset + limit);
+    const next =
+      offset + data.length < all.length ? String(offset + data.length) : null;
+    return { status: 200, body: { data, cursor_next: next } };
+  }
+  const cobjMatch = /^\/custom_object\/([a-z]+_[A-Za-z0-9]+)\/$/.exec(route);
+  if (method === "GET" && cobjMatch) {
+    const found = (dataset.customObjects ?? []).find(
+      item => item.id === cobjMatch[1],
+    );
+    if (!found) return closeError(404, { error: "Not found" });
+    return { status: 200, body: found };
+  }
   const list = dataset.lists[route];
   if (method === "GET" && list) return listPage(route, list, query);
   return closeError(404, { error: `Unknown route ${method} ${route}` });

@@ -51,6 +51,33 @@ let readAllCustomFields: (
   api: Client,
   log: (message: string) => void,
 ) => Promise<Row[]>;
+let readCustomObjectEvents: (options: {
+  api: Client;
+  fillApi: Client;
+  since?: Date;
+  pageSize: number;
+  pause: () => Promise<void>;
+  startActionIndex?: number;
+  startCursor?: string;
+  log?: (message: string) => void;
+}) => AsyncGenerator<{
+  records: Row[];
+  state: Record<string, unknown>;
+  hasMore: boolean;
+}>;
+let readDeleteEvents: (options: {
+  api: Client;
+  entity: string;
+  objectType: string;
+  since: Date;
+  pageSize: number;
+  pause: () => Promise<void>;
+  startCursor?: string;
+}) => AsyncGenerator<{
+  records: Row[];
+  state: Record<string, unknown>;
+  hasMore: boolean;
+}>;
 let closeJsonSchema: (entity: string) => Record<string, unknown>;
 
 type Server = Awaited<ReturnType<typeof startRecordingServer>>;
@@ -71,6 +98,7 @@ before(async () => {
   ({ readMembershipStatus, withMembershipStatus } =
     await load("memberships.ts"));
   ({ readAllCustomFields } = await load("lists.ts"));
+  ({ readCustomObjectEvents, readDeleteEvents } = await load("events.ts"));
   ({ closeJsonSchema } = await load("schema.ts"));
   server = await startRecordingServer(dataset);
 });
@@ -282,4 +310,267 @@ void test("the harness holds the folder's extras apart and requires them", () =>
   );
   assert.equal(cf.folderOnly?.ok, true);
   assert.equal(withoutFolderOnly("groups", folder).folderOnly, undefined);
+});
+
+void test("custom_objects: polls /event/ + GET /custom_object/{id}/ and emits tombstones", async () => {
+  const api = client("api_test_custom_objects");
+  const batches: Array<{
+    records: Row[];
+    state: Record<string, unknown>;
+    hasMore: boolean;
+  }> = [];
+  for await (const batch of readCustomObjectEvents({
+    api,
+    fillApi: api,
+    pageSize: 2,
+    pause: async () => {},
+  })) {
+    batches.push(batch);
+  }
+  // 3 actions walked in order: created (1 row), updated (1 row), deleted (1 tombstone).
+  assert.equal(batches.length, 3);
+  assert.equal(batches[0].hasMore, true);
+  assert.deepEqual(batches[0].state, { actionIndex: 1 });
+  assert.equal(batches[1].hasMore, true);
+  assert.deepEqual(batches[1].state, { actionIndex: 2 });
+  assert.equal(batches[2].hasMore, false);
+  assert.deepEqual(batches[2].state, {});
+
+  const rows = batches.flatMap(b => b.records);
+  assert.equal(rows.length, 3);
+  // First 2 are live objects (created -> Stack 002, updated -> Stack 001).
+  assert.equal(rows[0].name, "Commercial Stack 002");
+  assert.equal(rows[0]._mako_deleted_at, null);
+  assert.equal(rows[0].is_deleted, undefined);
+  assert.equal(rows[1].name, "Commercial Stack 001");
+  assert.equal(rows[1]._mako_deleted_at, null);
+  // 3rd is a deleted tombstone with previous_data preserved.
+  assert.equal(rows[2].name, "Deleted Stack 003");
+  assert.equal(rows[2].is_deleted, true);
+  assert.equal(rows[2]._mako_deleted_at, "2026-10-22T08:00:00.000Z");
+  assert.equal(rows[2].date_updated, "2026-10-22T08:00:00.000Z");
+
+  // Every /event/ request passed BOTH object_type and action.
+  const eventReqs = server
+    .requests("api_test_custom_objects")
+    .filter(r => r.startsWith("GET /event/"));
+  assert.equal(eventReqs.length, 3);
+  assert.ok(
+    eventReqs.every(
+      r => r.includes("object_type=custom_object") && r.includes("action="),
+    ),
+  );
+
+  // Verify warehouse schema normalization for both live and tombstone rows.
+  const schema = jsonSchemaToEntitySchema("custom_objects", {
+    name: "custom_objects",
+    json_schema: closeJsonSchema("custom_objects"),
+  } as any);
+  const liveNorm = normalizePayloadBySchema(rows[0], schema).payload;
+  assert.equal(liveNorm.is_deleted, false);
+  assert.equal(liveNorm._mako_deleted_at, null);
+  const delNorm = normalizePayloadBySchema(rows[2], schema).payload;
+  assert.equal(delNorm.is_deleted, true);
+  assert.equal(
+    new Date(delNorm._mako_deleted_at as string).toISOString(),
+    "2026-10-22T08:00:00.000Z",
+  );
+  assert.equal(
+    new Date(delNorm.deleted_at as string).toISOString(),
+    "2026-10-22T08:00:00.000Z",
+  );
+});
+
+void test("custom_objects: deduplicates page events, tombstones 404s, skips bad ids, throws on 500", async () => {
+  const calls: string[] = [];
+  const srv = http.createServer((req, res) => {
+    const url = req.url ?? "/";
+    calls.push(url);
+    if (url.startsWith("/api/v1/event/")) {
+      const parsed = new URL(url, "http://close.local");
+      const action = parsed.searchParams.get("action");
+      res.writeHead(200, { "content-type": "application/json" });
+      if (action === "updated") {
+        res.end(
+          JSON.stringify({
+            data: [
+              // Older edit + newer edit of same object -> only 1 GET
+              {
+                id: "ev_a",
+                object_type: "custom_object",
+                object_id: "cobj_live1",
+                action: "updated",
+                date_updated: "2026-12-15T10:00:00Z",
+              },
+              {
+                id: "ev_b",
+                object_type: "custom_object",
+                object_id: "cobj_live1",
+                action: "updated",
+                date_updated: "2026-12-15T11:00:00Z",
+              },
+              // Object deleted between event and GET -> 404 becomes tombstone
+              {
+                id: "ev_c",
+                object_type: "custom_object",
+                object_id: "cobj_gone404",
+                action: "updated",
+                date_updated: "2026-12-15T12:00:00Z",
+                previous_data: { id: "cobj_gone404", name: "Gone" },
+              },
+              // Invalid path-traversal object_id -> skipped, never fetched
+              {
+                id: "ev_d",
+                object_type: "custom_object",
+                object_id: "../lead/lead_evil",
+                action: "updated",
+                date_updated: "2026-12-15T12:30:00Z",
+              },
+            ],
+            cursor_next: null,
+          }),
+        );
+      } else {
+        res.end(JSON.stringify({ data: [], cursor_next: null }));
+      }
+      return;
+    }
+    if (url === "/api/v1/custom_object/cobj_live1/") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "cobj_live1",
+          name: "Live 1",
+          "custom.cf_abc": "val",
+        }),
+      );
+      return;
+    }
+    res.writeHead(404, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: "Not found" }));
+  });
+  await new Promise<void>(resolve => srv.listen(0, "127.0.0.1", resolve));
+  const { port } = srv.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${port}/api/v1`;
+  const logs: string[] = [];
+  try {
+    const api = client("api_test_cobj_edge", baseUrl);
+    const rows: Row[] = [];
+    for await (const batch of readCustomObjectEvents({
+      api,
+      fillApi: api,
+      since: new Date("2026-12-12T00:00:00Z"),
+      pageSize: 100,
+      pause: async () => {},
+      log: m => logs.push(m),
+    })) {
+      rows.push(...batch.records);
+    }
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].id, "cobj_live1");
+    assert.equal(rows[0].custom_cf_abc, "val");
+    assert.equal(rows[0]._mako_deleted_at, null);
+    assert.equal(rows[1].id, "cobj_gone404");
+    assert.equal(rows[1].is_deleted, true);
+    assert.equal(rows[1]._mako_deleted_at, "2026-12-15T12:00:00.000Z");
+    assert.equal(
+      calls.filter(u => u.includes("cobj_live1")).length,
+      1,
+      "deduplicated to 1 GET",
+    );
+    assert.equal(
+      calls.some(u => u.includes("lead_evil")),
+      false,
+      "invalid object_id never fetched",
+    );
+    assert.ok(logs.some(m => m.includes("unexpected object_id")));
+  } finally {
+    await new Promise(resolve => srv.close(resolve));
+  }
+
+  // Non-404 failure (e.g. 403) must fail the chunk, never silently tombstone.
+  const errSrv = http.createServer((req, res) => {
+    if ((req.url ?? "").startsWith("/api/v1/event/")) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          data: [
+            {
+              id: "ev_e",
+              object_type: "custom_object",
+              object_id: "cobj_err403",
+              action: "updated",
+              date_updated: "2026-12-15T12:00:00Z",
+            },
+          ],
+          cursor_next: null,
+        }),
+      );
+      return;
+    }
+    res.writeHead(403, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: "Forbidden" }));
+  });
+  await new Promise<void>(resolve => errSrv.listen(0, "127.0.0.1", resolve));
+  const errPort = (errSrv.address() as { port: number }).port;
+  try {
+    const api = client(
+      "api_test_cobj_403",
+      `http://127.0.0.1:${errPort}/api/v1`,
+    );
+    await assert.rejects(async () => {
+      for await (const _ of readCustomObjectEvents({
+        api,
+        fillApi: api,
+        pageSize: 100,
+        pause: async () => {},
+      })) {
+        // should throw
+      }
+    }, /403/);
+  } finally {
+    await new Promise(resolve => errSrv.close(resolve));
+  }
+});
+
+void test("leads: delete-tombstone polling via /event/?action=deleted reaches warehouse columns", async () => {
+  const api = client("api_test_lead_deletes");
+  const batches: Array<{
+    records: Row[];
+    state: Record<string, unknown>;
+    hasMore: boolean;
+  }> = [];
+  for await (const batch of readDeleteEvents({
+    api,
+    entity: "leads",
+    objectType: "lead",
+    since: new Date("2026-09-01T00:00:00Z"),
+    pageSize: 100,
+    pause: async () => {},
+  })) {
+    batches.push(batch);
+  }
+  assert.equal(batches.length, 1);
+  assert.equal(batches[0].hasMore, false);
+  assert.equal(batches[0].records.length, 1);
+  const row = batches[0].records[0];
+  assert.equal(row.name, "Merged Away Lead");
+  assert.equal(row.is_deleted, true);
+  assert.equal(row._mako_deleted_at, "2026-10-25T12:00:00.000Z");
+  assert.equal(row.date_updated, "2026-10-25T12:00:00.000Z");
+
+  const schema = jsonSchemaToEntitySchema("leads", {
+    name: "leads",
+    json_schema: closeJsonSchema("leads"),
+  } as any);
+  const norm = normalizePayloadBySchema(row, schema).payload;
+  assert.equal(norm.is_deleted, true);
+  assert.equal(
+    new Date(norm._mako_deleted_at as string).toISOString(),
+    "2026-10-25T12:00:00.000Z",
+  );
+  assert.equal(
+    new Date(norm.deleted_at as string).toISOString(),
+    "2026-10-25T12:00:00.000Z",
+  );
 });
