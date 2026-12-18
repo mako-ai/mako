@@ -217,6 +217,30 @@ describe("MCP send_feedback (mcp_feedback table + rate limits)", () => {
     });
   });
 
+  it("persists sanitized intent on mcp_feedback rows", async () => {
+    const res = await submitMcpFeedback(
+      {
+        category: "missing_feature",
+        tool_name: "create_connection",
+        what_tried: "Tried to add ClickHouse DB connection",
+        intent: "Connect data-bm ClickHouse using Bearer tok_secret_123456789",
+      },
+      { workspaceId: wsId, userId: user1Uuid },
+      { db },
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+
+    const [row] = await db
+      .select()
+      .from(mcpFeedback)
+      .where(eq(mcpFeedback.id, res.id));
+    expect(row.intent).toBe(
+      "Connect data-bm ClickHouse using Bearer ***REDACTED***",
+    );
+    expect(row.intent).not.toContain("tok_secret_123456789");
+  });
+
   it("rejects empty what_tried and overlong fields at schema validation", () => {
     expect(
       sendFeedbackInputSchema.safeParse({ category: "bug", what_tried: "   " })

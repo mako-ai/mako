@@ -32,9 +32,11 @@ vi.mock("../observability/langfuse", () => ({
 }));
 
 import {
+  MCP_INTENT_MAX_CHARS,
   instrumentMcpTool,
   recordMcpToolRejection,
   resolveMcpClient,
+  sanitizeMcpIntent,
   sanitizeMcpPayload,
   type McpObservabilityContext,
 } from "./observability";
@@ -442,5 +444,86 @@ describe("MCP tool observability", () => {
     });
     expect(JSON.stringify(sanitizedMap)).not.toContain("cf_id_map_val");
     expect(JSON.stringify(sanitizedMap)).not.toContain("x_auth_map_val");
+  });
+
+  it("sanitizes, masks secrets, and caps caller intent strings", () => {
+    expect(sanitizeMcpIntent(undefined)).toBeUndefined();
+    expect(sanitizeMcpIntent(42)).toBeUndefined();
+    expect(sanitizeMcpIntent("   \n\t  ")).toBeUndefined();
+
+    expect(sanitizeMcpIntent("  Investigate\nQ4\tchurn\0spike  ")).toBe(
+      "Investigate Q4 churnspike",
+    );
+
+    const withSecret = sanitizeMcpIntent(
+      "Debug auth using Bearer secret_tok_1234567890 and revops_abc123456789",
+    );
+    expect(withSecret).toBe(
+      "Debug auth using Bearer ***REDACTED*** and ***REDACTED_API_KEY***",
+    );
+    expect(withSecret).not.toContain("secret_tok_1234567890");
+    expect(withSecret).not.toContain("revops_abc123456789");
+
+    const overlong = sanitizeMcpIntent("a".repeat(500));
+    expect(overlong).toHaveLength(MCP_INTENT_MAX_CHARS);
+  });
+
+  it("persists mcp_intent onto wide events, rejections, and Langfuse metadata", async () => {
+    langfuseMocks.isLangfuseEnabled.mockReturnValue(true);
+    const longIntent = `Check monthly ARR breakdown for board deck ${"x".repeat(230)}`;
+
+    const reqCtx: RequestContext = {
+      requestId: "req_intent_1",
+      traceId: "trace_intent_1",
+      method: "POST",
+      path: "/api/mcp",
+      startTime: Date.now(),
+      wideEvent: {},
+    };
+
+    await requestContextStorage.run(reqCtx, () =>
+      instrumentMcpTool({
+        toolName: "query_metric",
+        input: { metrics: ["arr"] },
+        context: baseContext,
+        intent: longIntent,
+        execute: async () => ({ rows: [] }),
+      }),
+    );
+
+    expect(reqCtx.wideEvent?.mcp_intent).toBe(longIntent);
+
+    // Langfuse propagated metadata is clamped to 200 chars; observation metadata keeps up to 300 chars
+    expect(langfuseMocks.propagateAttributes).toHaveBeenCalledTimes(1);
+    const propagatedArg = langfuseMocks.propagateAttributes.mock
+      .calls[0][0] as {
+      metadata: Record<string, string>;
+    };
+    expect(propagatedArg.metadata.mcp_intent).toBe(longIntent.slice(0, 200));
+
+    const obsUpdateArg = langfuseMocks.obsUpdate.mock.calls[0][0] as {
+      metadata: Record<string, unknown>;
+    };
+    expect(obsUpdateArg.metadata.mcp_intent).toBe(longIntent);
+
+    // Rejections also carry mcp_intent on the wide event
+    const rejCtx: RequestContext = {
+      requestId: "req_intent_rej",
+      traceId: "trace_intent_rej",
+      method: "POST",
+      path: "/api/mcp",
+      startTime: Date.now(),
+      wideEvent: {},
+    };
+    requestContextStorage.run(rejCtx, () =>
+      recordMcpToolRejection({
+        toolName: "bad_tool",
+        context: baseContext,
+        outcome: "unknown_tool",
+        reason: "Unknown tool: bad_tool",
+        intent: "Check churn rate",
+      }),
+    );
+    expect(rejCtx.wideEvent?.mcp_intent).toBe("Check churn rate");
   });
 });
