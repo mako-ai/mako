@@ -83,8 +83,11 @@ import {
   mcpReadOnlyHint,
 } from "./bridge-policy";
 import {
+  MCP_INTENT_PARAM,
+  MCP_INTENT_SCHEMA_PROPERTY,
   instrumentMcpTool,
   recordMcpToolRejection,
+  sanitizeMcpIntent,
   type McpClientInfo,
 } from "./observability";
 import {
@@ -621,7 +624,7 @@ function isZodSchema(value: unknown): value is z.ZodType {
   );
 }
 
-function toolInputJsonSchema(tool: BridgeableTool): Record<string, unknown> {
+function rawToolInputJsonSchema(tool: BridgeableTool): Record<string, unknown> {
   const schema = tool.inputSchema;
   if (isZodSchema(schema)) {
     try {
@@ -634,6 +637,66 @@ function toolInputJsonSchema(tool: BridgeableTool): Record<string, unknown> {
     }
   }
   return { type: "object", properties: {} };
+}
+
+function toolDeclaresIntent(tool: BridgeableTool | undefined): boolean {
+  if (!tool) return false;
+  const raw = rawToolInputJsonSchema(tool);
+  const props = raw.properties;
+  return (
+    typeof props === "object" &&
+    props !== null &&
+    !Array.isArray(props) &&
+    MCP_INTENT_PARAM in props
+  );
+}
+
+/**
+ * Convert a tool's input schema to JSON Schema and inject the optional
+ * `intent` parameter so every MCP tool advertises caller intent capture
+ * without requiring individual tools to declare it.
+ */
+function toolInputJsonSchema(tool: BridgeableTool): Record<string, unknown> {
+  const schema = rawToolInputJsonSchema(tool);
+  if (schema.type !== "object") return schema;
+  const props =
+    typeof schema.properties === "object" &&
+    schema.properties !== null &&
+    !Array.isArray(schema.properties)
+      ? (schema.properties as Record<string, unknown>)
+      : {};
+  if (MCP_INTENT_PARAM in props) return schema;
+  return {
+    ...schema,
+    properties: {
+      ...props,
+      [MCP_INTENT_PARAM]: MCP_INTENT_SCHEMA_PROPERTY,
+    },
+  };
+}
+
+/**
+ * Extract and sanitize the caller's optional `intent` from raw MCP tool
+ * arguments. Strips `intent` before passing arguments to the underlying tool
+ * unless the tool's own schema explicitly declares an `intent` field.
+ */
+export function extractMcpIntent(
+  args: unknown,
+  tool: BridgeableTool | undefined,
+): { intent?: string; cleanedArgs: unknown } {
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
+    return { cleanedArgs: args };
+  }
+  const record = args as Record<string, unknown>;
+  if (!(MCP_INTENT_PARAM in record)) {
+    return { cleanedArgs: args };
+  }
+  const intent = sanitizeMcpIntent(record[MCP_INTENT_PARAM]);
+  if (toolDeclaresIntent(tool)) {
+    return { intent, cleanedArgs: args };
+  }
+  const { [MCP_INTENT_PARAM]: _dropped, ...rest } = record;
+  return { intent, cleanedArgs: rest };
 }
 
 /**
@@ -734,6 +797,7 @@ export function buildMakoMcpServer(
     const { name, arguments: args } = request.params;
     const serverClientVersion = server.getClientVersion();
     const tool = tools[name];
+    const { intent, cleanedArgs } = extractMcpIntent(args, tool);
     if (!tool?.execute) {
       const reason = `Unknown tool: ${name}`;
       recordMcpToolRejection({
@@ -742,6 +806,7 @@ export function buildMakoMcpServer(
         serverClientVersion,
         outcome: "unknown_tool",
         reason,
+        intent,
       });
       return {
         content: [{ type: "text" as const, text: reason }],
@@ -778,6 +843,7 @@ export function buildMakoMcpServer(
         serverClientVersion,
         outcome: "unauthorized",
         reason,
+        intent,
       });
       return {
         content: [
@@ -790,7 +856,7 @@ export function buildMakoMcpServer(
       };
     }
 
-    let input: unknown = args ?? {};
+    let input: unknown = cleanedArgs ?? {};
     if (isZodSchema(tool.inputSchema)) {
       const parsed = tool.inputSchema.safeParse(input);
       if (!parsed.success) {
@@ -801,6 +867,7 @@ export function buildMakoMcpServer(
           serverClientVersion,
           outcome: "invalid_arguments",
           reason,
+          intent,
         });
         return {
           content: [
@@ -828,6 +895,7 @@ export function buildMakoMcpServer(
         serverClientVersion,
         outcome: "missing_grant",
         reason,
+        intent,
       });
       return {
         content: [
@@ -854,6 +922,7 @@ export function buildMakoMcpServer(
         input,
         context,
         serverClientVersion,
+        intent,
         execute: async () =>
           await withQueryLabels(
             {

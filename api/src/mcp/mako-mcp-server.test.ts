@@ -24,7 +24,11 @@ import {
   type CapabilityGrant,
 } from "@mako/agent-tools";
 import { z } from "zod";
-import { buildMakoMcpServer, type BridgeableTool } from "./mako-mcp-server";
+import {
+  buildMakoMcpServer,
+  extractMcpIntent,
+  type BridgeableTool,
+} from "./mako-mcp-server";
 import { createChatGptConnectorTools } from "./chatgpt-connector-tools";
 import { StatelessMcpTransport } from "./stateless-transport";
 import {
@@ -38,7 +42,7 @@ import {
 import { parseMcpOAuthScopes } from "../auth/mcp-oauth.service";
 import { mcpOAuthWellKnownRoutes } from "../routes/mcp-oauth.routes";
 import { effectiveSqlQueryAccess } from "../agent-lib/tools/sql-tools";
-import { requestContextStorage } from "../logging/context";
+import { requestContextStorage, type RequestContext } from "../logging/context";
 import { sqlReadOnlyAccessError } from "../services/read-only-query.service";
 import {
   assertBridgePolicyCovers,
@@ -1660,6 +1664,111 @@ async function main() {
       { jsonrpc: "2.0", method: "notifications/initialized" },
     ]);
     assert.equal(responses.length, 0);
+  }
+
+  // 10. MCP intent capture: injected as optional schema property, stripped
+  // before strict Zod validation, and persisted onto wideEvent.mcp_intent.
+  {
+    let receivedInput: unknown;
+    const strictTool = {
+      description: "Test tool with strict schema",
+      inputSchema: z.object({ query: z.string() }).strict(),
+      execute: async (input: unknown) => {
+        receivedInput = input;
+        return { ok: true };
+      },
+    };
+    const server = buildMakoMcpServer(
+      {
+        workspaceId: new Types.ObjectId().toString(),
+        userId: "user_intent",
+        memberRole: "owner",
+        scopes: ["mcp", "query:read"],
+      },
+      { strict_intent_probe: strictTool },
+    );
+    const transport = new StatelessMcpTransport();
+    await server.connect(transport);
+    try {
+      const [listRes] = (await transport.handle(
+        [{ jsonrpc: "2.0", id: "intent-list", method: "tools/list" }],
+        5_000,
+      )) as Array<{ result?: unknown }>;
+      const listedTools = (
+        listRes.result as {
+          tools: Array<{
+            name: string;
+            inputSchema: {
+              properties?: Record<
+                string,
+                { type?: string; maxLength?: number }
+              >;
+              required?: string[];
+            };
+          }>;
+        }
+      ).tools;
+      const probe = listedTools.find(t => t.name === "strict_intent_probe");
+      assert.ok(probe, "strict_intent_probe should be listed");
+      assert.equal(probe.inputSchema.properties?.intent?.type, "string");
+      assert.equal(probe.inputSchema.properties?.intent?.maxLength, 300);
+      assert.ok(
+        !(probe.inputSchema.required ?? []).includes("intent"),
+        "intent must stay optional",
+      );
+
+      // Call with intent on a .strict() Zod schema: succeeds and records mcp_intent
+      const reqCtx: RequestContext = {
+        requestId: "req_mcp_intent",
+        traceId: "trace_mcp_intent",
+        method: "POST",
+        path: "/api/mcp",
+        startTime: Date.now(),
+        wideEvent: {},
+      };
+      const [callRes] = (await requestContextStorage.run(reqCtx, () =>
+        transport.handle(
+          [
+            {
+              jsonrpc: "2.0",
+              id: "intent-call",
+              method: "tools/call",
+              params: {
+                name: "strict_intent_probe",
+                arguments: {
+                  query: "SELECT 1",
+                  intent: "Verify ClickHouse Lakehouse connectivity",
+                },
+              },
+            },
+          ],
+          5_000,
+        ),
+      )) as Array<{ result?: unknown }>;
+      const callResult = callRes.result as { isError?: boolean };
+      assert.notEqual(
+        callResult.isError,
+        true,
+        "strict Zod tool must not reject injected intent param",
+      );
+      assert.deepEqual(receivedInput, { query: "SELECT 1" });
+      assert.equal(
+        reqCtx.wideEvent?.mcp_intent,
+        "Verify ClickHouse Lakehouse connectivity",
+      );
+
+      // extractMcpIntent preserves intent when a tool declares its own intent field
+      const ownIntentTool = {
+        description: "Declares intent",
+        inputSchema: z.object({ intent: z.string().optional() }),
+        execute: async () => ({ ok: true }),
+      };
+      const preserved = extractMcpIntent({ intent: "Keep me" }, ownIntentTool);
+      assert.equal(preserved.intent, "Keep me");
+      assert.deepEqual(preserved.cleanedArgs, { intent: "Keep me" });
+    } finally {
+      await server.close();
+    }
   }
 
   // eslint-disable-next-line no-console

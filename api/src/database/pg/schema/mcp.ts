@@ -272,6 +272,7 @@ export const mcpFeedback = pgTable(
     whatTried: text("what_tried").notNull(),
     errorText: text("error_text"),
     suggestion: text("suggestion"),
+    intent: text("intent"),
     clientName: text("client_name"),
     clientVersion: text("client_version"),
     requestId: text("request_id"),
@@ -302,6 +303,10 @@ export const mcpFeedback = pgTable(
     check(
       "mcp_feedback_suggestion_len_check",
       sql`${table.suggestion} IS NULL OR char_length(${table.suggestion}) <= 1000`,
+    ),
+    check(
+      "mcp_feedback_intent_len_check",
+      sql`${table.intent} IS NULL OR char_length(${table.intent}) <= 300`,
     ),
   ],
 );

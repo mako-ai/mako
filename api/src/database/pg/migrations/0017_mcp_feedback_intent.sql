@@ -1,0 +1,2 @@
+ALTER TABLE "mcp_feedback" ADD COLUMN "intent" text;--> statement-breakpoint
+ALTER TABLE "mcp_feedback" ADD CONSTRAINT "mcp_feedback_intent_len_check" CHECK ("mcp_feedback"."intent" IS NULL OR char_length("mcp_feedback"."intent") <= 300);

@@ -39,6 +39,40 @@ const MAX_OBJECT_KEYS = 40;
 /** Langfuse `propagateAttributes` enforces a 200-char ceiling on scalar fields. */
 const MAX_PROPAGATED_ATTR_CHARS = 200;
 
+/** Canonical MCP parameter name for caller-declared intent on tool calls. */
+export const MCP_INTENT_PARAM = "intent";
+/** Max length for a captured MCP intent string after trimming and masking. */
+export const MCP_INTENT_MAX_CHARS = 300;
+/** JSON Schema property injected into MCP tool schemas (always optional). */
+export const MCP_INTENT_SCHEMA_PROPERTY = {
+  type: "string",
+  maxLength: MCP_INTENT_MAX_CHARS,
+  description:
+    "Optional short description (<=300 chars) of why you are calling this tool and what user goal it serves, for observability and analytics. Never include secrets or PII.",
+} as const;
+
+/**
+ * Sanitize and cap a caller-supplied MCP `intent` string before persisting it
+ * to VictoriaLogs wide events, Langfuse metadata, or Postgres.
+ * - Rejects non-strings and whitespace-only values (returns `undefined`).
+ * - Strips NUL bytes and collapses newlines/tabs into single spaces.
+ * - Masks obvious secrets/tokens/connection strings via `maskSensitiveString`.
+ * - Caps length at `MCP_INTENT_MAX_CHARS`.
+ */
+export function sanitizeMcpIntent(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const normalized = raw
+    .replace(/\0/g, "")
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  if (!normalized) return undefined;
+  const masked = maskSensitiveString(normalized);
+  return masked.length <= MCP_INTENT_MAX_CHARS
+    ? masked
+    : masked.slice(0, MCP_INTENT_MAX_CHARS);
+}
+
 const SENSITIVE_KEY_PATTERN =
   /password|passwd|passphrase|secret|token|api[-_]?key|authorization|cookie|private[-_]?key|connection[-_]?string|credential|dsn|client[-_]?secret|service[-_]?account/i;
 
@@ -329,6 +363,7 @@ function emitWideEvent(params: {
   context: McpObservabilityContext;
   outcome: McpToolOutcome;
   durationMs: number;
+  intent?: string;
 }): void {
   addWideEventFields({
     event_type: "mcp.tool_call",
@@ -337,6 +372,9 @@ function emitWideEvent(params: {
     ...(params.client.version
       ? { mcp_client_version: params.client.version }
       : {}),
+    // Always write mcp_intent (null when absent) so a batched JSON-RPC request
+    // never carries an earlier call's intent onto a later call's wide event.
+    mcp_intent: params.intent ?? null,
     mcp_outcome: params.outcome,
     mcp_duration_ms: params.durationMs,
     workspace_id: params.context.workspaceId,
@@ -355,8 +393,10 @@ export function recordMcpToolRejection(params: {
   serverClientVersion?: McpClientInfo;
   outcome: Exclude<McpToolOutcome, "ok" | "error">;
   reason: string;
+  intent?: string;
 }): void {
   const client = resolveMcpClient(params.context, params.serverClientVersion);
+  const safeIntent = sanitizeMcpIntent(params.intent);
   incrementWideEventCounter("mcp_tool_calls", 1);
   emitWideEvent({
     toolName: params.toolName,
@@ -364,6 +404,7 @@ export function recordMcpToolRejection(params: {
     context: params.context,
     outcome: params.outcome,
     durationMs: 0,
+    ...(safeIntent ? { intent: safeIntent } : {}),
   });
   recordWideEventError(params.reason, params.outcome);
 }
@@ -373,6 +414,7 @@ export interface InstrumentMcpToolParams<T> {
   input: unknown;
   context: McpObservabilityContext;
   serverClientVersion?: McpClientInfo;
+  intent?: string;
   execute: () => Promise<T>;
 }
 
@@ -386,6 +428,7 @@ export async function instrumentMcpTool<T>(
   params: InstrumentMcpToolParams<T>,
 ): Promise<T> {
   const { toolName, input, context, serverClientVersion, execute } = params;
+  const safeIntent = sanitizeMcpIntent(params.intent);
   const client = resolveMcpClient(context, serverClientVersion);
   const startTime = Date.now();
 
@@ -403,6 +446,7 @@ export async function instrumentMcpTool<T>(
           context,
           outcome: "error",
           durationMs,
+          ...(safeIntent ? { intent: safeIntent } : {}),
         });
         recordWideEventError(failure.message, failure.code);
       } else {
@@ -412,6 +456,7 @@ export async function instrumentMcpTool<T>(
           context,
           outcome: "ok",
           durationMs,
+          ...(safeIntent ? { intent: safeIntent } : {}),
         });
       }
       return result;
@@ -423,6 +468,7 @@ export async function instrumentMcpTool<T>(
         context,
         outcome: "error",
         durationMs,
+        ...(safeIntent ? { intent: safeIntent } : {}),
       });
       recordWideEventError(error);
       throw error;
@@ -451,6 +497,7 @@ export async function instrumentMcpTool<T>(
       ? { mcp_client_version: clampAttr(client.version) }
       : {}),
     ...(context.userId ? { user_id: clampAttr(context.userId) } : {}),
+    ...(safeIntent ? { mcp_intent: clampAttr(safeIntent) } : {}),
   };
 
   const observationMetadata: Record<string, unknown> = {
@@ -460,6 +507,7 @@ export async function instrumentMcpTool<T>(
     user_id: context.userId,
     workspace_id: context.workspaceId,
     ...(context.workspaceName ? { workspace_name: context.workspaceName } : {}),
+    ...(safeIntent ? { mcp_intent: safeIntent } : {}),
     auth_type: resolveAuthType(context),
     surface: context.acpDesktop ? "desktop-acp" : "external-mcp",
   };

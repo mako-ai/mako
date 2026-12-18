@@ -19,6 +19,7 @@ import {
   type McpFeedbackCategory,
 } from "../database/pg/schema/mcp";
 import { getRequestContext, loggers } from "../logging";
+import { sanitizeMcpIntent } from "./observability";
 
 const logger = loggers.api("mcp-feedback");
 
@@ -76,6 +77,13 @@ export const sendFeedbackInputSchema = z.object({
     .describe(
       "Optional concrete suggestion for what tool, field, error message, or doc would have unblocked the task.",
     ),
+  intent: z
+    .string()
+    .trim()
+    .optional()
+    .describe(
+      "Optional short description (<=300 chars; longer values are truncated) of the overarching user goal or task you were trying to accomplish.",
+    ),
 });
 
 export type SendFeedbackInput = z.infer<typeof sendFeedbackInputSchema>;
@@ -92,6 +100,7 @@ export interface SubmitMcpFeedbackContext {
   clientName?: string | null;
   clientVersion?: string | null;
   requestId?: string | null;
+  intent?: string | null;
 }
 
 export type SubmitMcpFeedbackResult =
@@ -178,6 +187,7 @@ export async function submitMcpFeedback(
   const toolName = capString(input.tool_name, 128);
   const errorText = capString(input.error_text, 2000);
   const suggestion = capString(input.suggestion, 1000);
+  const intent = sanitizeMcpIntent(input.intent ?? context.intent) ?? null;
 
   const txResult = await db.transaction(async tx => {
     // Serialize count + insert per workspace across concurrent pods/agents
@@ -234,6 +244,7 @@ export async function submitMcpFeedback(
         whatTried,
         errorText,
         suggestion,
+        intent,
         clientName,
         clientVersion,
         requestId,
