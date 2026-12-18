@@ -239,6 +239,27 @@ describe("MCP send_feedback (mcp_feedback table + rate limits)", () => {
       "Connect data-bm ClickHouse using Bearer ***REDACTED***",
     );
     expect(row.intent).not.toContain("tok_secret_123456789");
+
+    // Overlong intent (>300 chars) is truncated rather than rejecting the report
+    const parsedLong = sendFeedbackInputSchema.safeParse({
+      category: "bug",
+      what_tried: "Long intent test",
+      intent: "z".repeat(400),
+    });
+    expect(parsedLong.success).toBe(true);
+    if (!parsedLong.success) return;
+    const longRes = await submitMcpFeedback(
+      parsedLong.data,
+      { workspaceId: wsId, userId: user1Uuid },
+      { db },
+    );
+    expect(longRes.ok).toBe(true);
+    if (!longRes.ok) return;
+    const [longRow] = await db
+      .select()
+      .from(mcpFeedback)
+      .where(eq(mcpFeedback.id, longRes.id));
+    expect(longRow.intent).toHaveLength(300);
   });
 
   it("rejects empty what_tried and overlong fields at schema validation", () => {

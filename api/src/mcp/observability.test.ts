@@ -525,5 +525,17 @@ describe("MCP tool observability", () => {
       }),
     );
     expect(rejCtx.wideEvent?.mcp_intent).toBe("Check churn rate");
+
+    // Batched call without intent clears earlier call's mcp_intent
+    await requestContextStorage.run(reqCtx, () =>
+      instrumentMcpTool({
+        toolName: "list_metrics",
+        input: {},
+        context: baseContext,
+        execute: async () => ({ metrics: [] }),
+      }),
+    );
+    expect(reqCtx.wideEvent?.mcp_tool).toBe("list_metrics");
+    expect(reqCtx.wideEvent?.mcp_intent).toBeNull();
   });
 });

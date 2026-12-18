@@ -19,7 +19,7 @@ import {
   type McpFeedbackCategory,
 } from "../database/pg/schema/mcp";
 import { getRequestContext, loggers } from "../logging";
-import { MCP_INTENT_MAX_CHARS, sanitizeMcpIntent } from "./observability";
+import { sanitizeMcpIntent } from "./observability";
 
 const logger = loggers.api("mcp-feedback");
 
@@ -80,10 +80,9 @@ export const sendFeedbackInputSchema = z.object({
   intent: z
     .string()
     .trim()
-    .max(MCP_INTENT_MAX_CHARS)
     .optional()
     .describe(
-      "Optional short description (<=300 chars) of the overarching user goal or task you were trying to accomplish.",
+      "Optional short description (<=300 chars; longer values are truncated) of the overarching user goal or task you were trying to accomplish.",
     ),
 });
 

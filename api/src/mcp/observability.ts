@@ -372,7 +372,9 @@ function emitWideEvent(params: {
     ...(params.client.version
       ? { mcp_client_version: params.client.version }
       : {}),
-    ...(params.intent ? { mcp_intent: params.intent } : {}),
+    // Always write mcp_intent (null when absent) so a batched JSON-RPC request
+    // never carries an earlier call's intent onto a later call's wide event.
+    mcp_intent: params.intent ?? null,
     mcp_outcome: params.outcome,
     mcp_duration_ms: params.durationMs,
     workspace_id: params.context.workspaceId,
