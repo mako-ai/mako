@@ -1,12 +1,28 @@
 {
   "chunks": [
     {
+      "hasMore": true,
+      "position": {
+        "actionIndex": 1
+      },
+      "recordBytes": 687,
+      "records": 1
+    },
+    {
+      "hasMore": true,
+      "position": {
+        "actionIndex": 2
+      },
+      "recordBytes": 685,
+      "records": 1
+    },
+    {
       "hasMore": false,
       "position": {},
-      "recordBytes": 0,
-      "records": 0
+      "recordBytes": 475,
+      "records": 1
     }
   ],
-  "rowCount": 0,
-  "rowsSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  "rowCount": 3,
+  "rowsSha256": "fb436545442f3598dc1f0d7fe1a9cda0cd14bffbe2c480bea934c38a8337b3ff"
 }

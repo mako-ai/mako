@@ -389,6 +389,54 @@ function emulate(dataset, method, rawUrl, body) {
   if (method === "POST" && route === "/data/search/") {
     return search(dataset, body ?? {});
   }
+  if (method === "GET" && route === "/event/") {
+    // Live Close requires BOTH `object_type` and `action`, caps `_limit` at 50,
+    // and forbids `date_updated__*` when `_cursor` is supplied.
+    if (!query.object_type || !query.action) {
+      return closeError(400, {
+        error: "Both object_type and action are required on /event/",
+      });
+    }
+    if (query._limit && Number(query._limit) > 50) {
+      return closeError(400, { error: "_limit must be <= 50 on /event/" });
+    }
+    if (query._cursor && query.date_updated__gte) {
+      return closeError(400, {
+        error: "Do not pass date_updated__gte with _cursor on /event/",
+      });
+    }
+    const parseUtc = raw =>
+      new Date(
+        /(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw) ? raw : `${raw}Z`,
+      ).getTime();
+    const all = (dataset.events ?? []).filter(ev => {
+      if (ev.object_type !== query.object_type) {
+        return false;
+      }
+      if (ev.action !== query.action) {
+        return false;
+      }
+      if (query.date_updated__gte) {
+        const ts = parseUtc(ev.date_updated ?? ev.date_created);
+        if (ts < parseUtc(query.date_updated__gte)) return false;
+      }
+      return true;
+    });
+    const limit = Math.min(Number(query._limit) || 50, 50);
+    const offset = query._cursor ? Number(query._cursor) || 0 : 0;
+    const data = all.slice(offset, offset + limit);
+    const next =
+      offset + data.length < all.length ? String(offset + data.length) : null;
+    return { status: 200, body: { data, cursor_next: next } };
+  }
+  const cobjMatch = /^\/custom_object\/([a-z]+_[A-Za-z0-9]+)\/$/.exec(route);
+  if (method === "GET" && cobjMatch) {
+    const found = (dataset.customObjects ?? []).find(
+      item => item.id === cobjMatch[1],
+    );
+    if (!found) return closeError(404, { error: "Not found" });
+    return { status: 200, body: found };
+  }
   const list = dataset.lists[route];
   if (method === "GET" && list) return listPage(route, list, query);
   return closeError(404, { error: `Unknown route ${method} ${route}` });

@@ -39,7 +39,7 @@ export const CLOSE_ACTIVITY_TYPES = [
 
 /** Entity name, label, and how it is read. Same order as in-process. */
 export type ReadKind =
-  "search" | "users" | "groups" | "lookup" | "custom_fields" | "webhook_only";
+  "search" | "users" | "groups" | "lookup" | "custom_fields" | "custom_objects";
 
 export const CLOSE_BASE_ENTITIES: Array<[string, string, ReadKind]> = [
   ["leads", "Leads", "search"],
@@ -49,7 +49,7 @@ export const CLOSE_BASE_ENTITIES: Array<[string, string, ReadKind]> = [
   ["custom_fields", "Custom Fields", "custom_fields"],
   ["custom_activity_types", "Custom Activity Types", "lookup"],
   ["custom_object_types", "Custom Object Types", "lookup"],
-  ["custom_objects", "Custom Objects", "webhook_only"],
+  ["custom_objects", "Custom Objects", "custom_objects"],
   ["lead_statuses", "Lead Statuses", "lookup"],
   ["opportunity_statuses", "Opportunity Statuses", "lookup"],
   ["outcomes", "Outcomes", "lookup"],

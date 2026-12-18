@@ -565,8 +565,92 @@ export function buildDataset() {
     inactive_memberships: users.slice(5).map((u, i) => membership(u, i + 5)),
   };
 
+  // Synthetic custom objects (2 live + 1 deleted via /event/) and a deleted
+  // lead event after SINCE so the Close folder's /event/ polling is covered
+  // by the replay cassettes and golden files.
+  const customObjects = [
+    {
+      id: closeId("cobj", 1),
+      name: "Commercial Stack 001",
+      custom_object_type_id: customObjectTypes[0].id,
+      lead_id: leads[0].id,
+      organization_id: ORG,
+      created_by: users[0].id,
+      updated_by: users[0].id,
+      date_created: closeTs(T("2026-10-01T09:00:00Z")),
+      date_updated: closeTs(T("2026-10-15T10:30:00Z")),
+      [`custom.${customFields.custom_object_type[0].id}`]: "Pro Tier",
+    },
+    {
+      id: closeId("cobj", 2),
+      name: "Commercial Stack 002",
+      custom_object_type_id: customObjectTypes[0].id,
+      lead_id: leads[1].id,
+      organization_id: ORG,
+      created_by: users[1].id,
+      updated_by: users[1].id,
+      date_created: closeTs(T("2026-10-05T11:00:00Z")),
+      date_updated: closeTs(T("2026-10-20T14:15:00Z")),
+      [`custom.${customFields.custom_object_type[0].id}`]: "Enterprise",
+    },
+  ];
+  const deletedCustomObjectId = closeId("cobj", 3);
+  const deletedLeadId = closeId("lead", 9999);
+  // Live Close `/event/` timestamps are naive UTC (no timezone suffix).
+  const eventTs = iso => iso.replace(/Z$/, "") + ".000000";
+  const events = [
+    {
+      id: closeId("ev", 1),
+      object_type: "custom_object",
+      object_id: customObjects[0].id,
+      action: "updated",
+      date_created: eventTs("2026-10-15T10:30:00Z"),
+      date_updated: eventTs("2026-10-15T10:30:00Z"),
+      data: { id: customObjects[0].id },
+    },
+    {
+      id: closeId("ev", 2),
+      object_type: "custom_object",
+      object_id: customObjects[1].id,
+      action: "created",
+      date_created: eventTs("2026-10-20T14:15:00Z"),
+      date_updated: eventTs("2026-10-20T14:15:00Z"),
+      data: { id: customObjects[1].id },
+    },
+    {
+      id: closeId("ev", 3),
+      object_type: "custom_object",
+      object_id: deletedCustomObjectId,
+      action: "deleted",
+      date_created: eventTs("2026-10-22T08:00:00Z"),
+      date_updated: eventTs("2026-10-22T08:00:00Z"),
+      previous_data: {
+        id: deletedCustomObjectId,
+        name: "Deleted Stack 003",
+        custom_object_type_id: customObjectTypes[0].id,
+        lead_id: leads[2].id,
+        organization_id: ORG,
+      },
+    },
+    {
+      id: closeId("ev", 4),
+      object_type: "lead",
+      object_id: deletedLeadId,
+      action: "deleted",
+      date_created: eventTs("2026-10-25T12:00:00Z"),
+      date_updated: eventTs("2026-10-25T12:00:00Z"),
+      previous_data: {
+        id: deletedLeadId,
+        name: "Merged Away Lead",
+        organization_id: ORG,
+      },
+    },
+  ];
+
   return {
     organization,
+    customObjects,
+    events,
     me: {
       id: users[0].id,
       first_name: "User",

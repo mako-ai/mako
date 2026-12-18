@@ -145,14 +145,16 @@
       "records": 1
     },
     {
-      "hasMore": false,
+      "hasMore": true,
       "position": {
-        "lastSeenWindowValue": "2026-11-05T07:55:48.058Z",
-        "pageCursor": null,
-        "windowEnd": "2026-11-25T12:18:15.546Z",
-        "windowField": "date_created",
-        "windowStart": "2026-11-18T12:18:15.546Z"
+        "phase": "deletes"
       },
+      "recordBytes": 0,
+      "records": 0
+    },
+    {
+      "hasMore": false,
+      "position": {},
       "recordBytes": 0,
       "records": 0
     }

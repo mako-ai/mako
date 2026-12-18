@@ -4,6 +4,15 @@ Releases of `mako/close`. Not released yet: no tag, no registry entry.
 
 ## 1.0.0 (unreleased)
 
+- `custom_objects` now polls Close's `/event/` log across `created`, `updated`
+  and `deleted` (`_limit <= 50`, cursor-paginated) and fetches live objects via
+  `GET /custom_object/{id}/` (emitting soft-delete tombstones on `deleted`
+  events and `404`s), with `incremental: "native"` support.
+- Search entities (`leads`, `contacts`, `opportunities`, 10 activity types) run a
+  trailing `phase: "deletes"` pass over `GET /event/?object_type=<type>&action=deleted`
+  on both incremental polls and full backfills so deleted and merged-away rows
+  receive soft-delete tombstones (`is_deleted = true`, `_mako_deleted_at`)
+  without webhooks.
 - The former in-process Close connector (deleted) ported to
   `@makoai/connector-sdk`, with the same 22 entities, schemas, cursors,
   pagination and rate-limit policy, and the webhook mapping as a `webhook`

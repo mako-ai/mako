@@ -119,12 +119,11 @@ void test("the folder reads the cassettes into the golden files, byte for byte",
   }
 });
 
-void test("every entity's default read has rows, custom_objects aside", async () => {
+void test("every entity's default read has rows, custom_objects included", async () => {
   const { goldenFile } = await loadGolden();
   for (const { name } of streams) {
     const rows = await golden(goldenFile(name));
-    // custom_objects reads nothing: Close needs a lead id per object.
-    if (name !== "custom_objects") assert.ok(rows.length > 0, name);
+    assert.ok(rows.length > 0, name);
   }
 });
 
@@ -133,7 +132,8 @@ void test("an incremental read from SINCE returns only newer rows, and fewer tha
   const { SINCE } =
     await import("../../../connectors/close/fixtures/harness.mjs");
   const expected: Record<string, [number, number]> = {
-    leads: [35, 215],
+    // 35 updated live leads + 1 deleted lead tombstone; full read also includes the tombstone (215 + 1)
+    leads: [36, 216],
     contacts: [11, 80],
     opportunities: [5, 50],
     "activities:Call": [45, 231],
@@ -153,8 +153,8 @@ void test("an incremental read from SINCE returns only newer rows, and fewer tha
 
 void test("one page per chunk reads every row in more than one chunk, and ends", async () => {
   const leads = await golden("chunked/leads.json");
-  assert.equal(leads.rowCount, 215);
-  assert.equal(leads.chunks.length, 12);
+  assert.equal(leads.rowCount, 216);
+  assert.equal(leads.chunks.length, 13);
   assert.equal(leads.chunks.at(-1).hasMore, false);
   assert.ok(leads.chunks.slice(0, -1).every((c: any) => c.hasMore));
   const { goldenFile } = await loadGolden();

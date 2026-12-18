@@ -1,1 +1,38 @@
-[]
+[
+  {
+    "_mako_deleted_at": null,
+    "created_by": "user_1PZkoDAFFKzMQKr2ccKA3VVcxe8j9oTh1PZkoDAFF",
+    "custom_cf_7LhBV0dFT4u8QO7dclCufUMVe90uabhn7LhBV0dFT": "Enterprise",
+    "custom_object_type_id": "cotype_pcqAA3KjmsQ17gDvIzm15F6XAaIRWW11pcqAA3Kjm",
+    "date_created": "2026-10-05T11:00:00.000000+00:00",
+    "date_updated": "2026-10-20T14:15:00.000000+00:00",
+    "id": "cobj_HmJ4lkRxRmuAMpvZMvCpg5E44YtJqZxbHmJ4lkRxR",
+    "lead_id": "lead_RIBVJRBflK15yGr2hjtB7Xvt1x5f9m1ORIBVJRBfl",
+    "name": "Commercial Stack 002",
+    "organization_id": "orga_fixture000000000000000000000000000000",
+    "updated_by": "user_1PZkoDAFFKzMQKr2ccKA3VVcxe8j9oTh1PZkoDAFF"
+  },
+  {
+    "_mako_deleted_at": null,
+    "created_by": "user_l9ezENF9Ug1WcC9UjnjvOmXOgPniDEzql9ezENF9U",
+    "custom_cf_7LhBV0dFT4u8QO7dclCufUMVe90uabhn7LhBV0dFT": "Pro Tier",
+    "custom_object_type_id": "cotype_pcqAA3KjmsQ17gDvIzm15F6XAaIRWW11pcqAA3Kjm",
+    "date_created": "2026-10-01T09:00:00.000000+00:00",
+    "date_updated": "2026-10-15T10:30:00.000000+00:00",
+    "id": "cobj_Wy1ca5EHPAK9sNshGswCPDhazS3olcUeWy1ca5EHP",
+    "lead_id": "lead_X93D4GdztnNeq2B8rXoHaAe3rUfdSiF3X93D4Gdzt",
+    "name": "Commercial Stack 001",
+    "organization_id": "orga_fixture000000000000000000000000000000",
+    "updated_by": "user_l9ezENF9Ug1WcC9UjnjvOmXOgPniDEzql9ezENF9U"
+  },
+  {
+    "_mako_deleted_at": "2026-10-22T08:00:00.000Z",
+    "custom_object_type_id": "cotype_pcqAA3KjmsQ17gDvIzm15F6XAaIRWW11pcqAA3Kjm",
+    "date_updated": "2026-10-22T08:00:00.000Z",
+    "id": "cobj_bHW5BA0H6unzQBrZ26sXYHhZ2jQhVjAcbHW5BA0H6",
+    "is_deleted": true,
+    "lead_id": "lead_gbSxBpnl50OtPeldwKR3V0ho5lgMjte3gbSxBpnl5",
+    "name": "Deleted Stack 003",
+    "organization_id": "orga_fixture000000000000000000000000000000"
+  }
+]

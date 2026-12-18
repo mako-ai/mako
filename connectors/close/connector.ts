@@ -8,14 +8,16 @@
  *
  * Read state per entity:
  * - Search API entities (leads, contacts, opportunities, 10 activity types):
- *   the in-process window position, see `search.ts`.
+ *   the in-process window position (see `search.ts`), followed by a
+ *   `phase: "deletes"` pass over `/event/?action=deleted` (see `events.ts`).
  * - Offset lists (users, groups, 5 lookups): `{ offset }`, see `lists.ts`.
  *   Users also get `is_active` from the organization's memberships, and a
  *   deactivated user is marked deleted (see `memberships.ts`).
  * - `custom_fields`: one batch, no state. Every custom-field type Close
  *   lists, activity and custom-object fields included (see `lists.ts`).
- * - `custom_objects`: nothing, as in-process (Close needs a lead id per
- *   request, so it is webhook-only).
+ * - `custom_objects`: `{ actionIndex, eventCursor }` over `/event/` for
+ *   `created`, `updated` and `deleted`, fetching live objects via
+ *   `GET /custom_object/{id}/` (see `events.ts`).
  *
  * `since` (ISO 8601) is the incremental anchor. It comes from
  * `state.mako.since`, which `SandboxedConnector` sets on every chunk (or a
@@ -41,10 +43,16 @@ import {
   CLOSE_ACTIVITY_TYPES,
   CLOSE_BASE_ENTITIES,
   CLOSE_LOOKUP_ENDPOINTS,
+  closeSearchObjectType,
   type ReadKind,
 } from "./catalog.ts";
 import { type CloseClient, createCloseClient } from "./client.ts";
 import { CloseCustomFieldCache } from "./custom-fields.ts";
+import {
+  eventPageSize,
+  readCustomObjectEvents,
+  readDeleteEvents,
+} from "./events.ts";
 import { readAllCustomFields, readOffsetList } from "./lists.ts";
 import { readMembershipStatus, withMembershipStatus } from "./memberships.ts";
 import { closeBaseFields, closeJsonSchema } from "./schema.ts";
@@ -206,13 +214,15 @@ function entity(
 ): EntityDefinition<CloseConfig> {
   const fields = closeBaseFields(name);
   if (!fields) throw new Error(`No schema for ${name}`);
-  const incremental = kind === "search" || INCREMENTAL.has(name);
+  const incremental =
+    kind === "search" || kind === "custom_objects" || INCREMENTAL.has(name);
   return {
     label,
     ...(description ? { description } : {}),
     primaryKey: ["id"],
     // `native` where in-process reports it: the Search entities filter on
-    // `date_updated`; users and custom_fields report it but re-read all.
+    // `date_updated`; custom_objects polls `/event/`; users and custom_fields
+    // report it but re-read all.
     ...(incremental
       ? { cursorField: "date_updated", incremental: "native" as const }
       : {}),
@@ -232,11 +242,25 @@ function entity(
       const since = sinceOf(state);
       const pause = () => sleep(rateLimitDelay(ctx.config));
 
-      if (kind === "webhook_only") {
-        ctx.log(
-          "Skipping custom_objects: backfill requires lead_id, use webhooks instead",
-        );
-        yield { records: [], state: withSince(state, {}), hasMore: false };
+      if (kind === "custom_objects") {
+        for await (const batch of readCustomObjectEvents({
+          api: closeClient(ctx),
+          fillApi: webhookFillClient(ctx),
+          since,
+          pageSize: eventPageSize(ctx.config.__page_size),
+          pause,
+          startActionIndex:
+            typeof state.actionIndex === "number"
+              ? state.actionIndex
+              : undefined,
+          startCursor:
+            typeof state.eventCursor === "string"
+              ? state.eventCursor
+              : undefined,
+          log: message => ctx.log(message),
+        })) {
+          yield { ...batch, state: withSince(state, batch.state) };
+        }
         return;
       }
 
@@ -249,22 +273,47 @@ function entity(
       }
 
       if (kind === "search") {
-        for await (const batch of readCloseSearch(
-          {
-            api: closeClient(ctx),
-            customFields: customFields(ctx),
-            log: message => ctx.log(message),
-            pause: () =>
-              sleep(
-                Math.max(MIN_REQUEST_SPACING_MS, rateLimitDelay(ctx.config)),
-              ),
-            selectorBudget,
-            pageSize: searchPageSize(ctx.config.__page_size),
-          },
-          name,
-          state as SearchState,
+        const startInDeletes = state.phase === "deletes";
+        if (!startInDeletes) {
+          for await (const batch of readCloseSearch(
+            {
+              api: closeClient(ctx),
+              customFields: customFields(ctx),
+              log: message => ctx.log(message),
+              pause: () =>
+                sleep(
+                  Math.max(MIN_REQUEST_SPACING_MS, rateLimitDelay(ctx.config)),
+                ),
+              selectorBudget,
+              pageSize: searchPageSize(ctx.config.__page_size),
+            },
+            name,
+            state as SearchState,
+            since,
+          )) {
+            if (!batch.hasMore) {
+              yield {
+                ...batch,
+                hasMore: true,
+                state: withSince(state, { phase: "deletes" }),
+              };
+            } else {
+              yield { ...batch, state: withSince(state, batch.state) };
+            }
+          }
+        }
+        for await (const batch of readDeleteEvents({
+          api: closeClient(ctx),
+          entity: name,
+          objectType: closeSearchObjectType(name),
           since,
-        )) {
+          pageSize: eventPageSize(ctx.config.__page_size),
+          pause,
+          startCursor:
+            startInDeletes && typeof state.eventCursor === "string"
+              ? state.eventCursor
+              : undefined,
+        })) {
           yield { ...batch, state: withSince(state, batch.state) };
         }
         return;

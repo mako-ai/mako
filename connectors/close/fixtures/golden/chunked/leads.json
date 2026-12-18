@@ -133,18 +133,20 @@
       "records": 1
     },
     {
-      "hasMore": false,
+      "hasMore": true,
       "position": {
-        "lastSeenWindowValue": "2026-07-13T18:33:33.741Z",
-        "pageCursor": null,
-        "windowEnd": "2026-08-01T05:04:09.047Z",
-        "windowField": "date_created",
-        "windowStart": "2026-07-25T05:04:09.047Z"
+        "phase": "deletes"
       },
       "recordBytes": 0,
       "records": 0
+    },
+    {
+      "hasMore": false,
+      "position": {},
+      "recordBytes": 331,
+      "records": 1
     }
   ],
-  "rowCount": 215,
-  "rowsSha256": "10bc92047934150e43d988d71de23229c426e1a2c7a3244d38e2ffce389d9d3e"
+  "rowCount": 216,
+  "rowsSha256": "309468ba3849265890f790b515c613bac1d2fa155957419bc55f9a650c809026"
 }
