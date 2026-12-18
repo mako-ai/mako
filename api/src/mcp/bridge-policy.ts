@@ -262,6 +262,11 @@ export const MCP_BRIDGE_POLICY: Readonly<Record<string, McpBridgeEntry>> = {
   // grant) and refused below the member role, both enforced from the
   // capability registry at listing and at execution.
   create_connection: bridge({ openWorldHint: true }),
+  // Database connection create/update (ClickHouse, Trino, Postgres, BigQuery,
+  // DuckDB Iceberg, etc.): both can run a live connection verification test
+  // against the target database before saving (openWorldHint).
+  create_database_connection: bridge({ openWorldHint: true }),
+  update_database_connection: bridge({ openWorldHint: true }),
   // Change or remove an existing source connection: the same grant and role,
   // plus being one of its managers (checked in the tools, as the app's
   // routes do). Neither reaches the platform behind it.

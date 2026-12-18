@@ -10,8 +10,8 @@ const langfuseMocks = vi.hoisted(() => {
       _opts?: unknown,
     ) => fn({ update: obsUpdate }),
   );
-  const propagateAttributes = vi.fn(
-    (_params: unknown, fn: () => unknown) => fn(),
+  const propagateAttributes = vi.fn((_params: unknown, fn: () => unknown) =>
+    fn(),
   );
   const isLangfuseEnabled = vi.fn(() => false);
   return {
@@ -185,7 +185,9 @@ describe("MCP tool observability", () => {
     };
 
     const err = Object.assign(
-      new Error("Failed connecting to postgres://alice:supersecret@db.local/prod"),
+      new Error(
+        "Failed connecting to postgres://alice:supersecret@db.local/prod",
+      ),
       { code: "ECONNREFUSED" },
     );
 
@@ -292,9 +294,9 @@ describe("MCP tool observability", () => {
       resolveMcpClient(baseContext, { name: "cursor", version: "0.49.0" }),
     ).toEqual({ client: "cursor", version: "0.49.0" });
 
-    expect(
-      resolveMcpClient({ workspaceId: "ws_1", acpDesktop: true }),
-    ).toEqual({ client: "desktop-acp" });
+    expect(resolveMcpClient({ workspaceId: "ws_1", acpDesktop: true })).toEqual(
+      { client: "desktop-acp" },
+    );
 
     expect(
       resolveMcpClient({
@@ -386,5 +388,59 @@ describe("MCP tool observability", () => {
       execute: async () => ({ metrics: [] }),
     });
     expect(outside).toEqual({ metrics: [] });
+  });
+
+  it("redacts secret httpHeaders values in sanitized MCP payloads", () => {
+    const sanitized = sanitizeMcpPayload({
+      type: "clickhouse",
+      connection: {
+        host: "https://clickhouse.example.com",
+        password: "secret_password_123",
+        httpHeaders: [
+          {
+            name: "CF-Access-Client-Id",
+            value: "cf_id_value",
+            secret: true,
+          },
+          {
+            name: "CF-Access-Client-Secret",
+            value: "cf_secret_value",
+            secret: false,
+          },
+          {
+            name: "X-Custom-Tag",
+            value: "analytics",
+            secret: false,
+          },
+        ],
+      },
+    }) as { connection: Record<string, unknown> };
+
+    expect(sanitized.connection.password).toBe("[REDACTED]");
+    expect(sanitized.connection.httpHeaders).toEqual([
+      { name: "CF-Access-Client-Id", secret: true, value: "[REDACTED]" },
+      { name: "CF-Access-Client-Secret", secret: true, value: "[REDACTED]" },
+      { name: "X-Custom-Tag", secret: false, value: "analytics" },
+    ]);
+    const serialized = JSON.stringify(sanitized);
+    expect(serialized).not.toContain("secret_password_123");
+    expect(serialized).not.toContain("cf_id_value");
+    expect(serialized).not.toContain("cf_secret_value");
+
+    // Map-form httpHeaders: every value redacted
+    const sanitizedMap = sanitizeMcpPayload({
+      connection: {
+        httpHeaders: {
+          "CF-Access-Client-Id": "cf_id_map_val",
+          "X-Auth": "x_auth_map_val",
+        },
+      },
+    }) as { connection: Record<string, unknown> };
+    expect(sanitizedMap.connection.httpHeaders).toEqual({
+      "CF-Access-Client-Id": "[REDACTED]",
+      "X-Auth": "[REDACTED]",
+    });
+    expect(JSON.stringify(sanitizedMap)).not.toContain("cf_id_map_val");
+    expect(JSON.stringify(sanitizedMap)).not.toContain("x_auth_map_val");
   });
 });

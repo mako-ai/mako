@@ -18,6 +18,7 @@ import {
   toolFailureFromOutput,
   toolFailureFromThrown,
 } from "../agent-lib/tool-failure";
+import { isSensitiveHeaderName } from "../databases/http-headers";
 import {
   addWideEventFields,
   incrementWideEventCounter,
@@ -39,7 +40,7 @@ const MAX_OBJECT_KEYS = 40;
 const MAX_PROPAGATED_ATTR_CHARS = 200;
 
 const SENSITIVE_KEY_PATTERN =
-  /password|passwd|secret|token|api[-_]?key|authorization|cookie|private[-_]?key|connection[-_]?string|credential|dsn|client[-_]?secret/i;
+  /password|passwd|passphrase|secret|token|api[-_]?key|authorization|cookie|private[-_]?key|connection[-_]?string|credential|dsn|client[-_]?secret|service[-_]?account/i;
 
 export interface McpClientInfo {
   name?: string;
@@ -200,9 +201,7 @@ function sanitizeValue(
     return "[Circular]";
   }
   if (depth >= MAX_DEPTH) {
-    return Array.isArray(value)
-      ? `[Array(${value.length})]`
-      : "[Object]";
+    return Array.isArray(value) ? `[Array(${value.length})]` : "[Object]";
   }
 
   seen.add(value);
@@ -239,6 +238,39 @@ function sanitizeValue(
       const key = keys[i];
       if (SENSITIVE_KEY_PATTERN.test(key)) {
         out[key] = "[REDACTED]";
+      } else if (key === "httpHeaders" && Array.isArray(record[key])) {
+        out[key] = (record[key] as unknown[])
+          .slice(0, MAX_ARRAY_ITEMS)
+          .map(entry => {
+            if (!entry || typeof entry !== "object") return entry;
+            const item = entry as {
+              name?: unknown;
+              value?: unknown;
+              secret?: unknown;
+            };
+            const headerName = typeof item.name === "string" ? item.name : "";
+            const shouldRedact =
+              item.secret !== false || isSensitiveHeaderName(headerName);
+            return {
+              name: headerName,
+              secret: shouldRedact,
+              value: shouldRedact
+                ? "[REDACTED]"
+                : sanitizeValue(item.value, depth + 1, seen),
+            };
+          });
+      } else if (
+        key === "httpHeaders" &&
+        record[key] !== null &&
+        typeof record[key] === "object"
+      ) {
+        const redactedMap: Record<string, string> = {};
+        for (const headerName of Object.keys(
+          record[key] as Record<string, unknown>,
+        ).slice(0, MAX_OBJECT_KEYS)) {
+          redactedMap[headerName] = "[REDACTED]";
+        }
+        out[key] = redactedMap;
       } else {
         out[key] = sanitizeValue(record[key], depth + 1, seen);
       }
@@ -359,9 +391,7 @@ export async function instrumentMcpTool<T>(
 
   incrementWideEventCounter("mcp_tool_calls", 1);
 
-  const runWithWideEvent = async (
-    runner: () => Promise<T>,
-  ): Promise<T> => {
+  const runWithWideEvent = async (runner: () => Promise<T>): Promise<T> => {
     try {
       const result = await runner();
       const durationMs = Date.now() - startTime;

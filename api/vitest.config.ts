@@ -41,6 +41,7 @@ export default defineConfig({
       "src/routes/source-connection-key-link.test.ts",
       "src/routes/connector-catalog-tenancy.test.ts",
       "src/agent-lib/tools/dbt-*.test.ts",
+      "src/agent-lib/tools/database-connection-write-tools.test.ts",
       // Connections: credential types, the proxy, writers on source connections.
       "src/connections/callable.test.ts",
       // A write an agent's run records: the request whole, credential redacted.

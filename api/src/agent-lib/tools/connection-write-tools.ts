@@ -87,6 +87,7 @@ import { loggers } from "../../logging";
 import { workspaceService } from "../../services/workspace.service";
 import { syncConnectorRegistry } from "../../sync/connector-registry";
 import { sourceConnectionAccess } from "./connector-tools";
+import { createDatabaseConnectionWriteTools } from "./database-connection-write-tools";
 
 const logger = loggers.api("connection-write-tools");
 
@@ -325,6 +326,7 @@ export function createConnectionWriteTools(
   userId?: string,
 ) {
   return {
+    ...createDatabaseConnectionWriteTools(workspaceId, userId),
     create_connection: tool({
       description: [
         "Create a new SOURCE connection: a credential configured with a connector (built-in like `stripe`, or workspace-authored like `ws:sway`), so flows and probe_connection can use it.",
