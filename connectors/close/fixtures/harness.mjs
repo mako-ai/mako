@@ -390,8 +390,8 @@ function emulate(dataset, method, rawUrl, body) {
     return search(dataset, body ?? {});
   }
   if (method === "GET" && route === "/event/") {
-    // Live Close requires BOTH `object_type` and `action`, caps `_limit` at 50,
-    // and forbids `date_updated__*` when `_cursor` is supplied.
+    // Live Close requires BOTH `object_type` and `action` and caps `_limit` at 50.
+    // Page 2+ with `_cursor` + `date_updated__gte` returns HTTP 200 and keeps the date bound.
     if (!query.object_type || !query.action) {
       return closeError(400, {
         error: "Both object_type and action are required on /event/",
@@ -399,11 +399,6 @@ function emulate(dataset, method, rawUrl, body) {
     }
     if (query._limit && Number(query._limit) > 50) {
       return closeError(400, { error: "_limit must be <= 50 on /event/" });
-    }
-    if (query._cursor && query.date_updated__gte) {
-      return closeError(400, {
-        error: "Do not pass date_updated__gte with _cursor on /event/",
-      });
     }
     const parseUtc = raw =>
       new Date(
