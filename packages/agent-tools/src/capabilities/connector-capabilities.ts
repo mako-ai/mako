@@ -114,6 +114,30 @@ export const CONNECTOR_CAPABILITIES = [
     surfaces: EXTERNAL_MCP_ONLY,
     resultKind: "data",
   }),
+  // Create a SQL/NoSQL database connection (ClickHouse, Trino, Postgres,
+  // BigQuery, DuckDB Iceberg, etc.). Same grant & minimum role as
+  // create_connection and POST /databases.
+  define({
+    name: "create_database_connection",
+    pack: "connector-admin",
+    risk: "write",
+    requiredGrant: "connections-write",
+    minimumWorkspaceRole: "member",
+    surfaces: EXTERNAL_MCP_ONLY,
+    resultKind: "data",
+  }),
+  // Update an existing database connection (rename or merge config fields;
+  // access policy stays on set_connection_access). Same grant & minimum role
+  // as update_connection and PUT /databases/{id}.
+  define({
+    name: "update_database_connection",
+    pack: "connector-admin",
+    risk: "write",
+    requiredGrant: "connections-manage",
+    minimumWorkspaceRole: "member",
+    surfaces: EXTERNAL_MCP_ONLY,
+    resultKind: "data",
+  }),
   // Renames, describes, disables, or changes plain config. Secrets and where
   // the key is sent stay in the app; access is set_connection_access.
   define({
