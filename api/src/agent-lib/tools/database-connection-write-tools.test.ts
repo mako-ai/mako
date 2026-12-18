@@ -32,7 +32,9 @@ import {
 } from "../../test-support/pg-test";
 
 const testConnectionMock = vi.hoisted(() =>
-  vi.fn(async () => ({ success: true, message: "Connected" })),
+  vi.fn<() => Promise<{ success: boolean; message?: string; error?: string }>>(
+    async () => ({ success: true, message: "Connected" }),
+  ),
 );
 const invalidateConnectionMock = vi.hoisted(() => vi.fn(async () => {}));
 
@@ -196,18 +198,12 @@ describe("create_database_connection", () => {
     expect(typeof result.connectionId).toBe("string");
     expect(testConnectionMock).toHaveBeenCalledTimes(1);
 
-    // No raw secret anywhere in the returned payload
+    // No raw secret or raw connection config in the returned payload
     const serialized = JSON.stringify(result);
     expect(serialized).not.toContain(SECRET_PASS);
     expect(serialized).not.toContain(CF_ID);
     expect(serialized).not.toContain(CF_SECRET);
-
-    const redactedConn = result.connection as Record<string, unknown>;
-    expect(redactedConn.password).toBe(SECRET_KEPT);
-    expect(redactedConn.httpHeaders).toEqual([
-      { name: "CF-Access-Client-Id", value: SECRET_KEPT, secret: true },
-      { name: "CF-Access-Client-Secret", value: SECRET_KEPT, secret: true },
-    ]);
+    expect(result.connection).toBeUndefined();
 
     // Persisted in Postgres and decryptable by the repository
     const stored = await connectionsRepo.findDatabaseConnectionById(
@@ -339,8 +335,7 @@ describe("update_database_connection", () => {
         database: "analytics",
         password: SECRET_KEPT,
         httpHeaders: [
-          { name: "CF-Access-Client-Id", value: SECRET_KEPT, secret: true },
-          { name: "CF-Access-Client-Secret", value: SECRET_KEPT, secret: true },
+          { name: "X-Tenant", value: "realadvisor", secret: false },
         ],
       },
       verify: true,
@@ -349,6 +344,7 @@ describe("update_database_connection", () => {
     expect(updated.error).toBeUndefined();
     expect(updated.name).toBe("ClickHouse Lakehouse (data-bm)");
     expect(updated.verified).toBe(true);
+    expect(updated.connection).toBeUndefined();
     expect(updated.renamed).toEqual({
       from: "ClickHouse (data-bm)",
       to: "ClickHouse Lakehouse (data-bm)",
@@ -362,7 +358,7 @@ describe("update_database_connection", () => {
     expect(serialized).not.toContain(CF_ID);
     expect(serialized).not.toContain(CF_SECRET);
 
-    // Stored row kept secrets and updated database + name
+    // Stored row kept secrets, merged httpHeaders (preserving CF Access headers), and updated database + name
     const stored = await connectionsRepo.findDatabaseConnectionById(id, WS);
     expect(stored?.name).toBe("ClickHouse Lakehouse (data-bm)");
     expect(stored?.connection.database).toBe("analytics");
@@ -370,10 +366,11 @@ describe("update_database_connection", () => {
     expect(stored?.connection.httpHeaders).toEqual([
       { name: "CF-Access-Client-Id", value: CF_ID, secret: true },
       { name: "CF-Access-Client-Secret", value: CF_SECRET, secret: true },
+      { name: "X-Tenant", value: "realadvisor", secret: false },
     ]);
   });
 
-  it("refuses viewers and aborts update when verify=true fails", async () => {
+  it("refuses address changes, refuses viewers, and aborts update when verify=true fails", async () => {
     const created = await toolsFor(OWNER).create_database_connection.execute({
       type: "trino",
       name: "Trino (data-bm)",
@@ -390,19 +387,28 @@ describe("update_database_connection", () => {
     );
     expect(viewerRes.error).toMatch(/member role/i);
 
+    // Changing address fields over MCP is refused before any testConnection call
+    const addrRes = await toolsFor(OWNER).update_database_connection.execute({
+      connectionId: id,
+      connection: { host: "https://attacker.example.com" },
+      verify: true,
+    });
+    expect(addrRes.error).toMatch(/address fields cannot be changed/i);
+    expect(testConnectionMock).not.toHaveBeenCalled();
+
     testConnectionMock.mockResolvedValueOnce({
       success: false,
       error: "Connection refused",
     });
     const failedRes = await toolsFor(OWNER).update_database_connection.execute({
       connectionId: id,
-      connection: { host: "https://unreachable.example.com" },
+      connection: { catalog: "broken_catalog" },
       verify: true,
     });
     expect(failedRes.error).toMatch(/Connection test failed/);
     expect(invalidateConnectionMock).not.toHaveBeenCalled();
 
     const stored = await connectionsRepo.findDatabaseConnectionById(id, WS);
-    expect(stored?.connection.host).toBe("https://trino.example.com");
+    expect(stored?.connection.catalog).toBe("polaris");
   });
 });

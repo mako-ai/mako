@@ -46,15 +46,76 @@ import {
 import { recordConnectionVerification } from "../../services/connection-verification.service";
 import { databaseConnectionService } from "../../services/database-connection.service";
 import { workspaceService } from "../../services/workspace.service";
-import {
-  redactConnectionSecrets,
-  restoreKeptSecrets,
-} from "../../utils/connection-secrets";
+import { restoreKeptSecrets } from "../../utils/connection-secrets";
 import { authorizeConnectionCreator } from "./connection-write-tools";
 
 const logger = loggers.api("database-connection-write-tools");
 
 const OBJECT_ID_HEX = /^[a-f0-9]{24}$/i;
+
+/**
+ * Config keys that control WHERE a stored credential is sent (host, port, URL,
+ * connection string, Cloud SQL instance, SSH tunnel, OAuth token endpoint).
+ * Changing any of these while reusing stored secrets would let an MCP caller
+ * redirect a saved password/header to an attacker-controlled host during
+ * verification or querying. Refused on update_database_connection, matching
+ * update_connection's address guard.
+ */
+const ADDRESS_FIELD_KEY =
+  /^(host|port|url|catalogUrl|oauth2ServerUri|connectionString|instanceConnectionName|instance_connection_name|domainName|domain_name|sshTunnel)$|url|uri|endpoint|host|domain|address|server|origin|region|subdomain/i;
+
+/**
+ * Merge incoming `httpHeaders` onto stored `httpHeaders` by case-insensitive
+ * header name so updating or adding one header does not silently drop existing
+ * headers (e.g. Cloudflare Access headers).
+ */
+export function mergeHttpHeaders(
+  previous: unknown,
+  incoming: unknown,
+): HttpHeaderEntry[] | undefined {
+  const toEntries = (raw: unknown): HttpHeaderEntry[] => {
+    if (Array.isArray(raw)) {
+      return raw
+        .filter(
+          (item): item is Partial<HttpHeaderEntry> =>
+            !!item && typeof item === "object" && !Array.isArray(item),
+        )
+        .filter(
+          item =>
+            typeof item.name === "string" && typeof item.value === "string",
+        )
+        .map(item => ({
+          name: (item.name as string).trim(),
+          value: (item.value as string).trim(),
+          secret:
+            item.secret !== false || isSensitiveHeaderName(item.name as string),
+        }))
+        .filter(item => item.name !== "" || item.value !== "");
+    }
+    if (raw && typeof raw === "object") {
+      return Object.entries(raw as Record<string, unknown>)
+        .filter(([, v]) => typeof v === "string")
+        .map(([k, v]) => ({
+          name: k.trim(),
+          value: (v as string).trim(),
+          secret: true,
+        }))
+        .filter(item => item.name !== "" || item.value !== "");
+    }
+    return [];
+  };
+
+  const prevList = toEntries(previous);
+  const nextList = toEntries(incoming);
+  const byLower = new Map<string, HttpHeaderEntry>();
+  for (const entry of prevList) {
+    byLower.set(entry.name.toLowerCase(), entry);
+  }
+  for (const entry of nextList) {
+    byLower.set(entry.name.toLowerCase(), entry);
+  }
+  return [...byLower.values()];
+}
 
 const NOT_FOUND =
   'Database connection not found in this workspace. Call list_connections({ kind: "database" }) for ids and names.';
@@ -332,7 +393,6 @@ export function createDatabaseConnectionWriteTools(
             name: created.name,
             type: created.type,
             verified: verify,
-            connection: redactConnectionSecrets(created.connection),
             next: `Query it with sql_execute_query({ connectionId: "${connectionId}", query: "SELECT 1" }) or inspect its schema with list_databases / list_tables.`,
           };
         } catch (error) {
@@ -352,9 +412,10 @@ export function createDatabaseConnectionWriteTools(
 
     update_database_connection: tool({
       description: [
-        "Update an existing DATABASE connection: rename it or update its connection configuration (host, port, database, catalog, ssl, credentials, httpHeaders, etc.).",
+        "Update an existing DATABASE connection: rename it or update non-address configuration (database, catalog, schema, ssl, timeouts, sessionProperties, credentials, httpHeaders).",
         "For API/SaaS source connections, use update_connection instead. To change who may write to a database connection (`allowAgentWrites`, `writers`), use set_connection_access.",
-        "Partial updates are supported: fields omitted from `connection` (or set to `__mako_secret_kept__`, including inside `httpHeaders`) keep their existing stored values. Secrets are never returned in responses.",
+        "Address fields (`host`, `port`, `url`, `catalogUrl`, `connectionString`, `sshTunnel`, etc.) cannot be changed over MCP on an existing connection (so stored credentials cannot be redirected to another host); change them in the Mako UI or create a new connection.",
+        "Partial updates are supported: fields omitted from `connection` keep their stored values, and `httpHeaders` merges by case-insensitive header name so adding a header preserves existing ones. Secrets are never returned in responses.",
         "By default (`verify: true`), when `connection` is changed Mako tests the merged configuration before saving; if the test fails, nothing is changed. Pooled clients are invalidated automatically after a connection config update.",
         "Requires the connections:manage grant and at least the member role in the workspace.",
       ].join("\n"),
@@ -437,13 +498,28 @@ export function createDatabaseConnectionWriteTools(
               return { error: "connection must be a JSON object." };
             }
             if (Object.keys(connection).length > 0) {
+              const addressKeys = Object.keys(connection).filter(key =>
+                ADDRESS_FIELD_KEY.test(key),
+              );
+              if (addressKeys.length > 0) {
+                return {
+                  error: `${addressKeys.join(", ")}: connection address fields cannot be changed over MCP (to prevent redirecting stored credentials to another host). Edit the address in the Mako UI or create a new database connection.`,
+                };
+              }
               const previous = (row.connection || {}) as Record<
                 string,
                 unknown
               >;
+              const restored = restoreKeptSecrets(connection, previous);
+              if (connection.httpHeaders !== undefined) {
+                restored.httpHeaders = mergeHttpHeaders(
+                  previous.httpHeaders,
+                  restored.httpHeaders,
+                );
+              }
               const merged = {
                 ...previous,
-                ...restoreKeptSecrets(connection, previous),
+                ...restored,
               };
               const normalized = normalizeDatabaseConnectionConfig(merged);
               if (!normalized.ok) return { error: normalized.error };
@@ -513,7 +589,6 @@ export function createDatabaseConnectionWriteTools(
             type: finalRow.type,
             changed,
             verified,
-            connection: redactConnectionSecrets(finalRow.connection),
             ...(patch.name
               ? { renamed: { from: oldName, to: patch.name } }
               : {}),

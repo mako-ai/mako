@@ -259,6 +259,18 @@ function sanitizeValue(
                 : sanitizeValue(item.value, depth + 1, seen),
             };
           });
+      } else if (
+        key === "httpHeaders" &&
+        record[key] !== null &&
+        typeof record[key] === "object"
+      ) {
+        const redactedMap: Record<string, string> = {};
+        for (const headerName of Object.keys(
+          record[key] as Record<string, unknown>,
+        ).slice(0, MAX_OBJECT_KEYS)) {
+          redactedMap[headerName] = "[REDACTED]";
+        }
+        out[key] = redactedMap;
       } else {
         out[key] = sanitizeValue(record[key], depth + 1, seen);
       }

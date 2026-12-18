@@ -426,5 +426,21 @@ describe("MCP tool observability", () => {
     expect(serialized).not.toContain("secret_password_123");
     expect(serialized).not.toContain("cf_id_value");
     expect(serialized).not.toContain("cf_secret_value");
+
+    // Map-form httpHeaders: every value redacted
+    const sanitizedMap = sanitizeMcpPayload({
+      connection: {
+        httpHeaders: {
+          "CF-Access-Client-Id": "cf_id_map_val",
+          "X-Auth": "x_auth_map_val",
+        },
+      },
+    }) as { connection: Record<string, unknown> };
+    expect(sanitizedMap.connection.httpHeaders).toEqual({
+      "CF-Access-Client-Id": "[REDACTED]",
+      "X-Auth": "[REDACTED]",
+    });
+    expect(JSON.stringify(sanitizedMap)).not.toContain("cf_id_map_val");
+    expect(JSON.stringify(sanitizedMap)).not.toContain("x_auth_map_val");
   });
 });
