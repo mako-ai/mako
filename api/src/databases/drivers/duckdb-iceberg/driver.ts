@@ -8,9 +8,13 @@
  */
 import type { IDatabaseConnection } from "../../../database/workspace-schema";
 import type {
+  BatchWriteResult,
+  ColumnDefinition,
   DatabaseDriver,
   DatabaseDriverMetadata,
   DatabaseTreeNode,
+  InsertOptions,
+  UpsertOptions,
 } from "../../driver";
 import type { QueryEngine } from "../../engine";
 import type {
@@ -26,6 +30,11 @@ import {
   parseDuckDBIcebergConfig,
   quoteDuckDBIdentifier,
 } from "./config";
+import {
+  inferIcebergColumnsFromRows,
+  mapSourceTypeToIcebergSql,
+} from "./iceberg-types";
+import { DirectIcebergWriter } from "./iceberg-writer";
 import { getDuckDBQueryRunner, type DuckDBQueryRunner } from "./runner";
 
 const SYSTEM_SCHEMAS = new Set(["information_schema", "pg_catalog"]);
@@ -117,6 +126,157 @@ export class DuckDBIcebergDatabaseDriver
       return `${quoteDuckDBIdentifier(schema)}.${quoteDuckDBIdentifier(table)}`;
     }
     return quoteDuckDBIdentifier(table);
+  }
+
+  // ============ DESTINATION DIALECT & DIRECT ICEBERG WRITE CAPABILITIES ============
+
+  supportsWrites(): boolean {
+    return true;
+  }
+
+  requiresTypedColumns(): boolean {
+    return true;
+  }
+
+  mapColumnType(sourceType: string): string {
+    return mapSourceTypeToIcebergSql(sourceType);
+  }
+
+  inferSchema(rows: Record<string, unknown>[]): ColumnDefinition[] {
+    return inferIcebergColumnsFromRows(rows);
+  }
+
+  private createWriter(database: IDatabaseConnection): DirectIcebergWriter {
+    const config = parseDuckDBIcebergConfig(
+      database.connection as unknown as Record<string, unknown>,
+    );
+    return new DirectIcebergWriter(config);
+  }
+
+  async ensureSchema(
+    database: IDatabaseConnection,
+    schemaName: string,
+  ): Promise<{ success: boolean; created?: boolean; error?: string }> {
+    return this.createWriter(database).ensureSchema(schemaName);
+  }
+
+  async tableExists(
+    database: IDatabaseConnection,
+    tableName: string,
+    options?: InsertOptions,
+  ): Promise<boolean> {
+    const schema = options?.schema || "default";
+    return this.createWriter(database).tableExists(schema, tableName);
+  }
+
+  async createTable(
+    database: IDatabaseConnection,
+    tableName: string,
+    columns: ColumnDefinition[],
+    options?: InsertOptions,
+  ): Promise<{ success: boolean; error?: string }> {
+    const schema = options?.schema || "default";
+    return this.createWriter(database).createTable(
+      schema,
+      tableName,
+      columns,
+      options,
+    );
+  }
+
+  async addMissingColumns(
+    database: IDatabaseConnection,
+    tableName: string,
+    schemaName: string,
+    rows: Record<string, unknown>[],
+  ): Promise<void> {
+    await this.createWriter(database).addMissingColumns(
+      schemaName || "default",
+      tableName,
+      rows,
+    );
+  }
+
+  async insertBatch(
+    database: IDatabaseConnection,
+    tableName: string,
+    rows: Record<string, unknown>[],
+    options?: InsertOptions,
+  ): Promise<BatchWriteResult> {
+    const schema = options?.schema || "default";
+    return this.createWriter(database).insertBatch(schema, tableName, rows);
+  }
+
+  async upsertBatch(
+    database: IDatabaseConnection,
+    tableName: string,
+    rows: Record<string, unknown>[],
+    keyColumns: string[],
+    options?: UpsertOptions,
+  ): Promise<BatchWriteResult> {
+    const schema = options?.schema || "default";
+    return this.createWriter(database).upsertBatch(
+      schema,
+      tableName,
+      rows,
+      keyColumns,
+      options,
+    );
+  }
+
+  async deleteBatch(
+    database: IDatabaseConnection,
+    tableName: string,
+    keyFilters: Record<string, unknown>,
+    options?: InsertOptions,
+  ): Promise<BatchWriteResult> {
+    const schema = options?.schema || "default";
+    return this.createWriter(database).deleteBatch(
+      schema,
+      tableName,
+      keyFilters,
+    );
+  }
+
+  async createStagingTable(
+    database: IDatabaseConnection,
+    originalTableName: string,
+    stagingTableName: string,
+    options?: InsertOptions,
+  ): Promise<{ success: boolean; error?: string }> {
+    const primarySchema = options?.schema || "default";
+    const stagingSchema = options?.stagingSchema || primarySchema;
+    return this.createWriter(database).createStagingTable({
+      primarySchema,
+      stagingSchema,
+      originalTableName,
+      stagingTableName,
+    });
+  }
+
+  async swapStagingTable(
+    database: IDatabaseConnection,
+    originalTableName: string,
+    stagingTableName: string,
+    options?: InsertOptions,
+  ): Promise<{ success: boolean; error?: string }> {
+    const primarySchema = options?.schema || "default";
+    const stagingSchema = options?.stagingSchema || primarySchema;
+    return this.createWriter(database).swapStagingTable({
+      primarySchema,
+      stagingSchema,
+      originalTableName,
+      stagingTableName,
+    });
+  }
+
+  async dropTable(
+    database: IDatabaseConnection,
+    tableName: string,
+    options?: InsertOptions,
+  ): Promise<{ success: boolean; error?: string }> {
+    const schema = options?.schema || "default";
+    return this.createWriter(database).dropTable(schema, tableName, false);
   }
 
   async executeQuery(

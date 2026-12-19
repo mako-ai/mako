@@ -28,6 +28,7 @@ const OPTIONAL_STUBS = [
   "socks",
   "aws4",
   "gcp-metadata",
+  "@duckdb/node-api",
 ];
 
 const stubPlugin = {

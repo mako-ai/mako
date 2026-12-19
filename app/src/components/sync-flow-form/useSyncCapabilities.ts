@@ -146,7 +146,10 @@ export function useSyncCapabilities({
   const destType = selectedDestination?.type ?? editedFlowDestType;
   const isBigQueryDest = destType === "bigquery";
   const isCdcCapableDest = CDC_CAPABLE_TYPES.includes(destType || "");
-  const hasStagingDest = destType === "bigquery" || destType === "clickhouse";
+  const hasStagingDest =
+    destType === "bigquery" ||
+    destType === "clickhouse" ||
+    destType === "duckdb-iceberg";
   // Engine-agnostic layout hints map to each destination's native physical
   // layout: BigQuery/ClickHouse partition+cluster DDL; Postgres/Mongo
   // secondary indexes on the same fields.

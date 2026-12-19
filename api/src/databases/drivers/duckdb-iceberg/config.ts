@@ -35,6 +35,15 @@ export interface DuckDBIcebergConnectionConfig {
   httpHeaders?: Record<string, string>;
   memoryLimitMb?: number;
   catalogAlias: string;
+  // Direct object-storage overrides (Hetzner fsn1 S3, MinIO, R2, GCS)
+  s3Endpoint?: string;
+  s3Region?: string;
+  s3AccessKeyId?: string;
+  s3SecretAccessKey?: string;
+  s3SessionToken?: string;
+  s3ForcePathStyle?: boolean;
+  gcsCredentialsJson?: string;
+  gcsProjectId?: string;
 }
 
 export interface DuckDBIcebergRawConnection extends HttpHeadersConnectionInput {
@@ -54,6 +63,22 @@ export interface DuckDBIcebergRawConnection extends HttpHeadersConnectionInput {
   token?: string;
   memoryLimitMb?: number | string;
   memory_limit_mb?: number | string;
+  s3Endpoint?: string;
+  s3_endpoint?: string;
+  s3Region?: string;
+  s3_region?: string;
+  s3AccessKeyId?: string;
+  s3_access_key_id?: string;
+  s3SecretAccessKey?: string;
+  s3_secret_access_key?: string;
+  s3SessionToken?: string;
+  s3_session_token?: string;
+  s3ForcePathStyle?: boolean | string;
+  s3_force_path_style?: boolean | string;
+  gcsCredentialsJson?: string;
+  gcs_credentials_json?: string;
+  gcsProjectId?: string;
+  gcs_project_id?: string;
 }
 
 function assertNoNullBytes(value: string, label: string): void {
@@ -211,6 +236,43 @@ export function parseDuckDBIcebergConfig(
   );
   const memoryLimitMb = readMemoryLimitMb(raw);
 
+  const s3EndpointRaw = readString(raw, "s3Endpoint", "s3_endpoint");
+  const s3Endpoint = s3EndpointRaw
+    ? normalizeHttpUrl(s3EndpointRaw, "s3Endpoint")
+    : undefined;
+  const s3Region = readString(raw, "s3Region", "s3_region");
+  if (s3Region) assertNoNullBytes(s3Region, "s3Region");
+  const s3AccessKeyId = readString(raw, "s3AccessKeyId", "s3_access_key_id");
+  if (s3AccessKeyId) assertNoNullBytes(s3AccessKeyId, "s3AccessKeyId");
+  const s3SecretAccessKey = readString(
+    raw,
+    "s3SecretAccessKey",
+    "s3_secret_access_key",
+  );
+  if (s3SecretAccessKey) {
+    assertNoNullBytes(s3SecretAccessKey, "s3SecretAccessKey");
+  }
+  const s3SessionToken = readString(raw, "s3SessionToken", "s3_session_token");
+  if (s3SessionToken) assertNoNullBytes(s3SessionToken, "s3SessionToken");
+  const rawPathStyle = raw.s3ForcePathStyle ?? raw.s3_force_path_style;
+  let s3ForcePathStyle: boolean | undefined;
+  if (typeof rawPathStyle === "boolean") {
+    s3ForcePathStyle = rawPathStyle;
+  } else if (typeof rawPathStyle === "string" && rawPathStyle.trim()) {
+    s3ForcePathStyle = rawPathStyle.trim().toLowerCase() !== "false";
+  }
+
+  const gcsCredentialsJson = readString(
+    raw,
+    "gcsCredentialsJson",
+    "gcs_credentials_json",
+  );
+  if (gcsCredentialsJson) {
+    assertNoNullBytes(gcsCredentialsJson, "gcsCredentialsJson");
+  }
+  const gcsProjectId = readString(raw, "gcsProjectId", "gcs_project_id");
+  if (gcsProjectId) assertNoNullBytes(gcsProjectId, "gcsProjectId");
+
   return {
     catalogUrl,
     warehouse,
@@ -222,6 +284,14 @@ export function parseDuckDBIcebergConfig(
     ...(token ? { token } : {}),
     ...(httpHeaders ? { httpHeaders } : {}),
     ...(memoryLimitMb !== undefined ? { memoryLimitMb } : {}),
+    ...(s3Endpoint ? { s3Endpoint } : {}),
+    ...(s3Region ? { s3Region } : {}),
+    ...(s3AccessKeyId ? { s3AccessKeyId } : {}),
+    ...(s3SecretAccessKey ? { s3SecretAccessKey } : {}),
+    ...(s3SessionToken ? { s3SessionToken } : {}),
+    ...(s3ForcePathStyle !== undefined ? { s3ForcePathStyle } : {}),
+    ...(gcsCredentialsJson ? { gcsCredentialsJson } : {}),
+    ...(gcsProjectId ? { gcsProjectId } : {}),
     catalogAlias: ICEBERG_CATALOG_ALIAS,
   };
 }
@@ -324,6 +394,9 @@ export function redactConfigSecrets(
   const secrets: string[] = [];
   if (config.clientSecret) secrets.push(config.clientSecret);
   if (config.token) secrets.push(config.token);
+  if (config.s3SecretAccessKey) secrets.push(config.s3SecretAccessKey);
+  if (config.s3SessionToken) secrets.push(config.s3SessionToken);
+  if (config.gcsCredentialsJson) secrets.push(config.gcsCredentialsJson);
   if (config.httpHeaders) {
     for (const [name, value] of Object.entries(config.httpHeaders)) {
       if (value && isSensitiveHeaderName(name)) {

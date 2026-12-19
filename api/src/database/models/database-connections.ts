@@ -132,6 +132,15 @@ export interface IDatabaseConnection extends Document {
     oauth2Scope?: string;
     token?: string;
     memoryLimitMb?: number;
+    // Direct object-storage credentials for Iceberg EL writes (Hetzner fsn1 S3, MinIO, GCS)
+    s3Endpoint?: string;
+    s3Region?: string;
+    s3AccessKeyId?: string;
+    s3SecretAccessKey?: string;
+    s3SessionToken?: string;
+    s3ForcePathStyle?: boolean;
+    gcsCredentialsJson?: string;
+    gcsProjectId?: string;
     // @deprecated Legacy Cloudflare Access Service Token fields (ClickHouse PR #1632)
     cf_access_client_id?: string;
     cf_access_client_secret?: string;
