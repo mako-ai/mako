@@ -10,6 +10,7 @@ import { ClickHouseDestinationAdapter } from "./clickhouse";
 import { MongoDbDestinationAdapter } from "./mongodb";
 import { PostgreSqlDestinationAdapter } from "./postgresql";
 import { MySqlDestinationAdapter } from "./mysql";
+import { DuckDBIcebergDestinationAdapter } from "./duckdb-iceberg";
 import { withQueryLabels } from "../../services/bigquery-labels";
 import type { CdcMergePath } from "../table-write-lease";
 
@@ -218,6 +219,15 @@ export function resolveCdcDestinationAdapter(params: {
     });
   }
 
+  if (normalizedType === "duckdb-iceberg") {
+    return new DuckDBIcebergDestinationAdapter({
+      destinationDatabaseId: params.destinationDatabaseId,
+      workspaceId: params.workspaceId,
+      destinationDatabaseName: params.destinationDatabaseName,
+      tableDestination: params.tableDestination,
+    });
+  }
+
   throw new Error(
     `No CDC destination adapter registered for type '${params.destinationType}'`,
   );
@@ -231,7 +241,8 @@ export function hasCdcDestinationAdapter(destinationType?: string): boolean {
     normalizedType === "clickhouse" ||
     normalizedType === "postgresql" ||
     normalizedType === "mysql" ||
-    normalizedType === "mongodb"
+    normalizedType === "mongodb" ||
+    normalizedType === "duckdb-iceberg"
   );
 }
 

@@ -6,6 +6,7 @@ import { MySQLDatabaseDriver } from "./mysql/driver";
 import { RedshiftDatabaseDriver } from "./redshift/driver";
 import { ClickHouseDatabaseDriver } from "./clickhouse/driver";
 import { MongoDatabaseDriver } from "./mongodb/driver";
+import { DuckDBIcebergDatabaseDriver } from "./duckdb-iceberg/driver";
 import { BIGQUERY_WORKING_DATASET } from "../../utils/bigquery-working-dataset";
 import {
   runDestinationContract,
@@ -212,6 +213,47 @@ const cases: Array<[DatabaseDriver, DestinationContractExpectations]> = [
       mapColumnType: { absent: true },
       formatTableRef: { absent: true },
       // Redshift has no cheap metadata row-count path → callers skip counting.
+      rowCountBatchQuery: { absent: true },
+      quoteIdentifier: {
+        cases: [
+          ["_syncedAt", '"_syncedAt"'],
+          ['weird"name', '"weird""name"'],
+        ],
+      },
+    },
+  ],
+  [
+    new DuckDBIcebergDatabaseDriver(),
+    {
+      type: "duckdb-iceberg",
+      stagingSchema: { absent: true },
+      softDeleteForCdc: { absent: true },
+      typedColumns: { value: true },
+      mapColumnType: {
+        cases: [
+          ["text", "VARCHAR"],
+          ["VARCHAR(255)", "VARCHAR"],
+          ["integer", "BIGINT"],
+          ["bigint", "BIGINT"],
+          ["double precision", "DOUBLE"],
+          ["numeric(10,2)", "DOUBLE"],
+          ["boolean", "BOOLEAN"],
+          ["timestamp", "TIMESTAMPTZ"],
+          ["date", "DATE"],
+          ["bytea", "BLOB"],
+          ["jsonb", "VARCHAR"],
+        ],
+      },
+      formatTableRef: {
+        cases: [
+          {
+            schema: "raw_stripe",
+            table: "charges",
+            expected: '"raw_stripe"."charges"',
+          },
+          { schema: undefined, table: "charges", expected: '"charges"' },
+        ],
+      },
       rowCountBatchQuery: { absent: true },
       quoteIdentifier: {
         cases: [

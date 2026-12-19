@@ -923,6 +923,75 @@ const DATABASE_SCHEMAS: Record<string, DatabaseSchemaResponse> = {
         helperText:
           "DuckDB memory_limit in MB on the gVisor worker pod (default 2048)",
       },
+      {
+        name: "s3Endpoint",
+        label: "S3 Endpoint",
+        type: "string",
+        required: false,
+        advanced: true,
+        group: "Object Storage (EL Writes)",
+        placeholder: "https://fsn1.your-objectstorage.com",
+        helperText:
+          "Optional custom S3-compatible endpoint (e.g. Hetzner fsn1, MinIO, R2). Leave blank for AWS S3 or Polaris vended credentials.",
+      },
+      {
+        name: "s3Region",
+        label: "S3 Region",
+        type: "string",
+        required: false,
+        advanced: true,
+        group: "Object Storage (EL Writes)",
+        placeholder: "fsn1",
+      },
+      {
+        name: "s3AccessKeyId",
+        label: "S3 Access Key ID",
+        type: "string",
+        required: false,
+        advanced: true,
+        group: "Object Storage (EL Writes)",
+        helperText:
+          "Optional static S3 access key for non-STS object stores (e.g. Hetzner S3).",
+      },
+      {
+        name: "s3SecretAccessKey",
+        label: "S3 Secret Access Key",
+        type: "password",
+        required: false,
+        advanced: true,
+        group: "Object Storage (EL Writes)",
+        helperText:
+          "Stored encrypted and write-only. Required when using static S3 credentials.",
+      },
+      {
+        name: "s3ForcePathStyle",
+        label: "S3 Path-Style Access",
+        type: "boolean",
+        required: false,
+        advanced: true,
+        group: "Object Storage (EL Writes)",
+        default: true,
+        helperText:
+          "Use path-style URLs (<endpoint>/<bucket>/<key>). Required for Hetzner S3 and MinIO.",
+      },
+      {
+        name: "gcsCredentialsJson",
+        label: "GCS Service Account JSON",
+        type: "textarea",
+        required: false,
+        advanced: true,
+        group: "Object Storage (EL Writes)",
+        helperText:
+          "Optional GCS service account JSON for gs:// warehouses when Polaris does not vend GCS OAuth tokens. Stored encrypted and write-only.",
+      },
+      {
+        name: "gcsProjectId",
+        label: "GCS Project ID",
+        type: "string",
+        required: false,
+        advanced: true,
+        group: "Object Storage (EL Writes)",
+      },
     ],
   },
 };

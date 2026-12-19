@@ -136,7 +136,8 @@ export function supportedCdcWriteModesForDestination(
     destinationType === "bigquery" ||
     destinationType === "postgresql" ||
     destinationType === "mongodb" ||
-    destinationType === "mysql"
+    destinationType === "mysql" ||
+    destinationType === "duckdb-iceberg"
   ) {
     return ["append_dedup", "append", "overwrite"];
   }

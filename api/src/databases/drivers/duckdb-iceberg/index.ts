@@ -14,6 +14,19 @@ export {
   type DuckDBIcebergRawConnection,
 } from "./config";
 export { DuckDBIcebergDatabaseDriver } from "./driver";
+export { DirectIcebergWriter, type IcebergWriterDeps } from "./iceberg-writer";
+export {
+  PolarisConflictError,
+  PolarisHttpError,
+  PolarisRestClient,
+} from "./polaris-client";
+export {
+  createObjectStorageClient,
+  parseObjectUri,
+  resolveS3Config,
+  signS3Request,
+  type ObjectStorageClient,
+} from "./object-storage";
 export {
   buildDuckDBPodSpec,
   DUCKDB_POD_COMPONENT_LABEL,

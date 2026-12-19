@@ -112,7 +112,13 @@ describe("mongodb layout mapping — hints → secondary indexes", () => {
 
 describe("supportedCdcWriteModes — Airbyte-style destination capability", () => {
   it("full-capability destinations support all three write modes", () => {
-    for (const type of ["postgresql", "mysql", "mongodb", "bigquery"]) {
+    for (const type of [
+      "postgresql",
+      "mysql",
+      "mongodb",
+      "bigquery",
+      "duckdb-iceberg",
+    ]) {
       expect(supportedCdcWriteModes(type)).toEqual([
         "append_dedup",
         "append",
