@@ -79,6 +79,7 @@ export const CDC_CAPABLE_TYPES = [
   "clickhouse",
   "mongodb",
   "mysql",
+  "duckdb-iceberg",
 ];
 
 /**
