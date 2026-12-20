@@ -60,7 +60,7 @@ For connectors that can look a subscription up by URL (Stripe, Wise), saving a s
 
 In the sync form the three controls sit side by side, with a status line (last poll, last resync, webhook state) and a **Backfill now** button.
 
-Connector syncs always use the CDC engine (the legacy sync engine was removed): a connector sync needs a table destination in a database with a CDC adapter (BigQuery, PostgreSQL, ClickHouse or MongoDB). Database-source syncs (query → table) keep their own write path.
+Connector syncs always use the CDC engine (the legacy sync engine was removed): a connector sync needs a table destination in a database with a CDC adapter (BigQuery, PostgreSQL, MySQL, ClickHouse, MongoDB or DuckDB Iceberg). Database-source syncs (query → table) keep their own write path.
 
 ### Scoped Resync Schedules
 

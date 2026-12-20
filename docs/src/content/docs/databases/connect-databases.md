@@ -14,6 +14,8 @@ Mako connects to your databases directly — no data leaves your infrastructure.
 | **MongoDB**              | MongoDB protocol     | MongoDB queries |
 | **BigQuery**             | Google Cloud API     | SQL             |
 | **ClickHouse**           | HTTP / native        | SQL             |
+| **Trino**                | HTTP(S)              | SQL             |
+| **DuckDB (Iceberg)**     | Iceberg REST catalog | SQL             |
 | **Amazon Redshift**      | TCP (port 5439)      | SQL             |
 | **Cloud SQL (Postgres)** | Cloud SQL Auth Proxy | SQL             |
 | **Cloudflare D1**        | Cloudflare API       | SQL             |
@@ -102,6 +104,12 @@ postgresql://user:password@host:5432/database
 
 Works with any Postgres-compatible database (Supabase, Neon, etc.). SSL connections are supported.
 
+**TLS options:**
+
+- **Use SSL/TLS** (`ssl`): encrypts the connection but does not verify the server certificate.
+- **CA Certificate (PEM)** (`sslCa`, optional): when set, Mako verifies the server certificate chain against this CA (`rejectUnauthorized: true`). Any `sslmode` in a connection string is ignored in this case.
+- **TLS Server Name (SNI)** (`sslServername`, optional): hostname used for SNI and SAN certificate verification, for example when connecting by IP address to a database whose certificate is issued for a DNS name.
+
 ### MySQL
 
 Standard connection string format:
@@ -152,7 +160,24 @@ Requires a Google Cloud service account with BigQuery access. Upload the service
 
 ### ClickHouse
 
-Connects over HTTP. Default port is `8123` (HTTP) or `9000` (native). Cloud-hosted ClickHouse (e.g. ClickHouse Cloud) is supported.
+Connects over HTTP. Default port is `8123` (HTTP) or `9000` (native). Cloud-hosted ClickHouse (e.g. ClickHouse Cloud) is supported. A connection can also carry custom HTTP headers (for example Cloudflare Access `CF-Access-Client-Id` / `CF-Access-Client-Secret` when the server sits behind Cloudflare Access); header values are stored encrypted and never shown again after saving. The schema browser lists `DataLakeCatalog` databases (such as Iceberg REST catalogs) and their tables.
+
+### Trino
+
+Connects over HTTP(S) with a host (or full URL), port, username (default `mako`) and optional password. Set a default `catalog` and `schema` if you want unqualified table names to resolve, and add session properties or custom HTTP headers if your cluster needs them. Queries time out after 5 minutes by default (`requestTimeoutMs`). One statement per query.
+
+### DuckDB (Iceberg)
+
+Queries an Apache Iceberg REST catalog (Polaris, Unity Catalog, AWS Glue Iceberg REST, Tabular and similar) with DuckDB. You provide the catalog URL, the warehouse name and an auth method: `oauth2` (client ID, secret, optional token endpoint and scope), `bearer` token, or `none`; custom HTTP headers are supported. The catalog is attached as `lake`. Queries run in an isolated gVisor pod on Kubernetes (see [Deployment](/deployment/#duckdb-iceberg-worker)), with a 5-minute query timeout and a 10,000-row result cap by default.
+
+The same connection can also be a sync **destination**. Mako writes Iceberg v2 tables directly to the catalog: it creates the namespace and table through the Polaris REST API, writes ZSTD Parquet data files and Avro manifests to object storage itself, and commits through the catalog without going through Trino SQL. Destination syncs support the `append_dedup`, `append` and `overwrite` write modes, and new columns are added to the table schema as they appear. Writes to the catalog retry on commit conflicts (HTTP 409).
+
+Writes need access to the warehouse's object storage. Under **Object Storage (EL Writes)** in the connection form you can set:
+
+- **S3** (AWS S3, MinIO, Hetzner and other S3-compatible stores): endpoint, region, access key ID, secret access key and path-style access (on by default). Static keys work on stores without STS. The secret is stored encrypted and never shown again.
+- **GCS**: a service account JSON (stored encrypted) and a project ID, for `gs://` warehouses where the catalog does not hand out GCS tokens.
+
+If the catalog vends storage credentials (S3 session tokens or a GCS OAuth token), Mako uses those. Otherwise it falls back to the keys on the connection.
 
 ### Amazon Redshift
 
