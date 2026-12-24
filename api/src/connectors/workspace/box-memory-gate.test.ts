@@ -172,12 +172,34 @@ let ctx = { sessionKey: "connector-sync:v2:gate-0" };
 
 describe("a refused run in the box", () => {
   beforeEach(() => {
+    sandbox.supportsRunUsers = true;
     sandbox.exec.mockReset();
     sandbox.writeFiles.mockReset();
     sandbox.readFile.mockReset();
     n++;
     ctx = { sessionKey: `connector-sync:v2:gate-${n}` };
     forgetPreparedBox(ctx.sessionKey);
+  });
+
+  it("a shared-box chunk (k8s gVisor) runs the memory gate and throws ConnectorBoxLowMemoryError", async () => {
+    sandbox.supportsRunUsers = false;
+    sandbox.exec.mockImplementation(async (_ctx, script: string) => {
+      expect(script).toContain("/proc/meminfo");
+      expect(script).toContain("MAKO_BOUNDED_OUTPUT low-memory");
+      return result("MAKO_BOUNDED_OUTPUT low-memory 95\n");
+    });
+    const error = await runConnectorCommand({
+      ctx,
+      runtimeId: "rt1",
+      connectorDir: "/scratch/connector-runtime/connectors/x@1",
+      command: "read",
+      config: { apiKey: "secret" },
+    }).catch(e => e);
+    expect(error).toBeInstanceOf(ConnectorBoxLowMemoryError);
+    expect(error.availableMb).toBe(95);
+    // Single exec call (no separate cleanup round trip since the gate removed runDir).
+    expect(sandbox.exec).toHaveBeenCalledTimes(1);
+    expect(sandbox.readFile).not.toHaveBeenCalled();
   });
 
   it("a chunk throws ConnectorBoxLowMemoryError, with no extra round trip", async () => {
