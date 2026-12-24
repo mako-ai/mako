@@ -35,6 +35,7 @@ import {
   ISOLATED_ROOT,
   ISOLATED_RUNTIME,
   lowMemoryMb,
+  memoryGateScript,
   prepareBoxScript,
   resultPath,
   runLayout,
@@ -1239,8 +1240,10 @@ async function abandonRun(
 }
 
 /**
- * The run where the provider has one user (local development): a plain run
- * directory, the same three round trips.
+ * The run where the provider has one user (k8s gVisor pods with runAsNonRoot,
+ * or local development): a plain run directory, the same three round trips,
+ * gated by `memoryGateScript` so concurrent flows back off before OOMing the
+ * shared pod.
  */
 async function runShared(
   input: RunInput,
@@ -1266,15 +1269,18 @@ async function runShared(
   // directory may hold a credential, and the cleanup below must finish
   // before this function returns.
   let inputsDeleted = false;
+  let dirRemoved = false;
   try {
     // Round trip 1: every input in one request.
     await writeAll(ctx, files);
 
-    // Round trip 2: run, delete the inputs, bound the output, report its
-    // size. `head` makes an immutable snapshot of at most limit + 1 bytes,
-    // even if connector code left a child process appending to stdout.
+    // Round trip 2: check box memory first, then run, delete the inputs,
+    // bound the output, report its size. `head` makes an immutable snapshot
+    // of at most limit + 1 bytes, even if connector code left a child process
+    // appending to stdout.
     const inputPaths = files.map(file => shellQuote(file.path)).join(" ");
     const script = [
+      memoryGateScript(BOUNDED_MARKER, shellQuote(runDir)),
       `mkdir -p ${shellQuote(runDir)}`,
       `${argv(runDir)} > ${shellQuote(outputPath)}`,
       `status=$?`,
@@ -1303,9 +1309,16 @@ async function runShared(
       };
     }
     const marker = lastMarker(result.stdout, BOUNDED_MARKER);
-    // The marker is printed after `rm -f` of the inputs. Without it, the
-    // script may have died before deleting them, so the cleanup is awaited.
+    // The marker is printed after `rm -f` of the inputs (or after the memory
+    // gate removed `runDir`). Without it, the script may have died before
+    // deleting them, so the cleanup is awaited.
     inputsDeleted = marker !== undefined;
+    const lowMb = lowMemoryMb(marker);
+    if (lowMb !== null) {
+      // The memory gate already removed `runDir` before exiting.
+      dirRemoved = true;
+      throw connectorBoxLowMemory(ctx, result.sandboxId, lowMb, "chunk");
+    }
     const outputBytes = marker === "missing" ? 0 : boundedSize(marker ?? "");
     // Round trip 3: the bounded snapshot.
     const raw =
@@ -1316,15 +1329,17 @@ async function runShared(
           );
     return parseProtocol(raw, input.command, result);
   } finally {
-    const cleanup = provider
-      .exec(ctx, `rm -rf ${shellQuote(runDir)}`, { timeoutMs: 30_000 })
-      .catch(error =>
-        logger.error("Failed to clean a connector run directory", {
-          error,
-          runDir,
-        }),
-      );
-    if (!inputsDeleted) await cleanup;
+    if (!dirRemoved) {
+      const cleanup = provider
+        .exec(ctx, `rm -rf ${shellQuote(runDir)}`, { timeoutMs: 30_000 })
+        .catch(error =>
+          logger.error("Failed to clean a connector run directory", {
+            error,
+            runDir,
+          }),
+        );
+      if (!inputsDeleted) await cleanup;
+    }
   }
 }
 
